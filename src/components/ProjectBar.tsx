@@ -1,6 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ProjectInfo } from "../lib/types.ts";
 import { api, getErrorMessage } from "../lib/api.ts";
+import { readDraft, writeDraft } from "../lib/draft.ts";
+
+const PATH_DRAFT_KEY = "uim:draft:project-path";
+const COMMAND_DRAFT_KEY = "uim:draft:run-command";
 
 interface Props {
   info: ProjectInfo | null;
@@ -26,10 +30,13 @@ export function ProjectBar({
   selectMode,
   setSelectMode,
 }: Props) {
-  const [value, setValue] = useState("");
-  const [runCommand, setRunCommand] = useState("");
+  const [value, setValue] = useState(() => readDraft(PATH_DRAFT_KEY));
+  const [runCommand, setRunCommand] = useState(() => readDraft(COMMAND_DRAFT_KEY));
   // 「起動中…」は開く/clone 操作中だけ。停止など他操作の busy では出さない
   const [opening, setOpening] = useState(false);
+
+  useEffect(() => writeDraft(PATH_DRAFT_KEY, value), [value]);
+  useEffect(() => writeDraft(COMMAND_DRAFT_KEY, runCommand), [runCommand]);
 
   const isRepo = /^(https?:\/\/|ssh:\/\/|git:\/\/|git@)/.test(value.trim());
 
@@ -175,7 +182,10 @@ export function ProjectBar({
               停止
             </button>
           </div>
-          <span className="truncate px-0.5 text-[10px] text-neutral-500">
+          <span
+            title={`${info.name} · ${info.framework}`}
+            className="truncate px-0.5 text-[10px] text-neutral-500"
+          >
             {info.name} · {info.framework}
           </span>
         </>

@@ -1,0 +1,181 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { Chat } from "./Chat";
+import { api } from "../lib/api";
+import type { DomDescriptor, EditProposal } from "../lib/types";
+
+vi.mock("../lib/api", () => ({
+  api: {
+    getModels: vi.fn(),
+    status: vi.fn(),
+    editStream: vi.fn(),
+    editCandidate: vi.fn(),
+    applyEdit: vi.fn(),
+    rejectEdit: vi.fn(),
+    undoEdit: vi.fn(),
+    redoEdit: vi.fn(),
+  },
+  getErrorMessage: (error: unknown) =>
+    error instanceof Error && error.message ? error.message : String(error),
+}));
+
+const descriptor: DomDescriptor = {
+  tag: "button",
+  id: "btn",
+  classes: [],
+  attrs: {},
+  textSnippet: "Click",
+  domPath: "html>body>button",
+};
+const proposal: EditProposal = {
+  ok: true,
+  proposalId: "p1",
+  diff: "+a\n-b",
+  relFile: "src/App.tsx",
+  confidence: "high",
+};
+
+async function propose(user: ReturnType<typeof userEvent.setup>) {
+  vi.mocked(api.editStream).mockResolvedValue(proposal);
+  await user.type(screen.getByRole("textbox", { name: "編集指示" }), "赤く");
+  await user.click(screen.getByRole("button", { name: /差分を生成/ }));
+  await screen.findByRole("button", { name: "承認して適用" });
+}
+
+describe("Chat project switching safety", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    sessionStorage.clear();
+    vi.mocked(api.getModels).mockResolvedValue({ models: [], default: "" });
+    vi.mocked(api.status).mockResolvedValue({
+      info: null,
+      hasKey: true,
+      logs: [],
+      undoDepth: 1,
+      redoDepth: 1,
+    });
+  });
+  afterEach(cleanup);
+
+  it("disables send, apply, reject, undo and redo while the project is being opened", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<Chat selected={descriptor} hasKey={true} projectBusy={false} />);
+    await propose(user);
+    await screen.findByRole("button", { name: /undo/ });
+    await screen.findByRole("button", { name: /redo/ });
+
+    rerender(<Chat selected={descriptor} hasKey={true} projectBusy={true} />);
+    for (const name of [/承認して適用/, /却下/, /undo/, /redo/, /差分を生成/]) {
+      expect((screen.getByRole("button", { name }) as HTMLButtonElement).disabled, String(name)).toBe(true);
+    }
+    expect((screen.getByRole("textbox", { name: "編集指示" }) as HTMLTextAreaElement).disabled).toBe(true);
+  });
+
+  it("does not fire uim:applied or log when an apply resolves after unmount", async () => {
+    const user = userEvent.setup();
+    let resolveApply!: (v: any) => void;
+    vi.mocked(api.applyEdit).mockReturnValue(new Promise((r) => (resolveApply = r)));
+    const applied = vi.fn();
+    window.addEventListener("uim:applied", applied);
+    const { unmount } = render(<Chat selected={descriptor} hasKey={true} />);
+    await propose(user);
+    await user.click(screen.getByRole("button", { name: "承認して適用" }));
+    unmount();
+    await act(async () => {
+      resolveApply({ ok: true, relFile: "src/App.tsx", undoDepth: 2 });
+    });
+    window.removeEventListener("uim:applied", applied);
+    expect(applied).not.toHaveBeenCalled();
+  });
+
+  it("does not fire uim:applied when undo / redo resolve after unmount", async () => {
+    const user = userEvent.setup();
+    let resolveUndo!: (v: any) => void;
+    let resolveRedo!: (v: any) => void;
+    vi.mocked(api.undoEdit).mockReturnValue(new Promise((r) => (resolveUndo = r)));
+    vi.mocked(api.redoEdit).mockReturnValue(new Promise((r) => (resolveRedo = r)));
+    const applied = vi.fn();
+    window.addEventListener("uim:applied", applied);
+    const first = render(<Chat selected={descriptor} hasKey={true} />);
+    await user.click(await screen.findByRole("button", { name: /undo/ }));
+    first.unmount();
+    await act(async () => {
+      resolveUndo({ ok: true, relFile: "a", undoDepth: 0, redoDepth: 2 });
+    });
+    cleanup();
+    render(<Chat selected={descriptor} hasKey={true} />);
+    await user.click(await screen.findByRole("button", { name: /redo/ }));
+    cleanup();
+    await act(async () => {
+      resolveRedo({ ok: true, relFile: "a", undoDepth: 1, redoDepth: 0 });
+    });
+    window.removeEventListener("uim:applied", applied);
+    expect(applied).not.toHaveBeenCalled();
+  });
+});
+
+describe("Chat instruction draft", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    sessionStorage.clear();
+    vi.mocked(api.getModels).mockResolvedValue({ models: [], default: "" });
+    vi.mocked(api.status).mockResolvedValue({ info: null, hasKey: true, logs: [] });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("restores an unsent instruction after a reload (remount) for the same project", async () => {
+    const user = userEvent.setup();
+    const first = render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    await user.type(screen.getByRole("textbox", { name: "編集指示" }), "下書き");
+    first.unmount();
+    render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    expect((screen.getByRole("textbox", { name: "編集指示" }) as HTMLTextAreaElement).value).toBe("下書き");
+  });
+
+  it("does not leak a draft into another project and clears it after sending", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.editStream).mockResolvedValue(proposal);
+    const first = render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    await user.type(screen.getByRole("textbox", { name: "編集指示" }), "下書き");
+    first.unmount();
+    render(<Chat selected={descriptor} hasKey={true} root="/b" />);
+    expect((screen.getByRole("textbox", { name: "編集指示" }) as HTMLTextAreaElement).value).toBe("");
+    cleanup();
+    render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    await user.click(screen.getByRole("button", { name: /差分を生成/ }));
+    await screen.findByRole("button", { name: "承認して適用" });
+    cleanup();
+    render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    expect((screen.getByRole("textbox", { name: "編集指示" }) as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it("still works when sessionStorage throws", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    const user = userEvent.setup();
+    render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    await user.type(screen.getByRole("textbox", { name: "編集指示" }), "x");
+    expect((screen.getByRole("textbox", { name: "編集指示" }) as HTMLTextAreaElement).value).toBe("x");
+  });
+
+  it("wraps long unbroken log text instead of overflowing", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.editStream).mockResolvedValue({ ok: false, error: "x".repeat(300) });
+    render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    await user.type(screen.getByRole("textbox", { name: "編集指示" }), "a");
+    await user.click(screen.getByRole("button", { name: /差分を生成/ }));
+    const el = await waitFor(() => screen.getByText(/xxxxxxxx/));
+    expect(el.className).toContain("break-words");
+  });
+});

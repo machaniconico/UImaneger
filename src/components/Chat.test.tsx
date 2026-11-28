@@ -69,6 +69,7 @@ describe("Chat", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    sessionStorage.clear();
     vi.mocked(api.getModels).mockResolvedValue({
       models: [
         { id: "claude-opus-4-8", label: "Opus 4.8", note: "高品質(既定)" },

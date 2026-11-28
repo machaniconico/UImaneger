@@ -5,6 +5,7 @@ import type {
   EditProposal,
 } from "../lib/types.ts";
 import { api, getErrorMessage } from "../lib/api.ts";
+import { readDraft, writeDraft } from "../lib/draft.ts";
 import type { EditModel } from "../lib/api.ts";
 import { DiffView } from "./DiffView.tsx";
 import { Candidates } from "./Candidates.tsx";
@@ -20,6 +21,10 @@ interface Props {
   hasKey: boolean;
   selectionModeActive?: boolean;
   onDeselect?: () => void;
+  /** プロジェクトを開く/clone/停止している間は旧プロジェクトへの操作を止める */
+  projectBusy?: boolean;
+  /** 指示文の下書きをプロジェクトごとに退避するためのキー */
+  root?: string;
 }
 
 function descriptorLabel(d: DomDescriptor) {
@@ -41,8 +46,20 @@ export function Chat({
   hasKey,
   selectionModeActive = false,
   onDeselect,
+  projectBusy = false,
+  root = "",
 }: Props) {
-  const [instruction, setInstruction] = useState("");
+  const draftKey = `uim:draft:instruction:${root}`;
+  const [instruction, setInstruction] = useState(() => readDraft(draftKey));
+  // unmount(= プロジェクト切替)後に届いた応答で状態・イベントを動かさない
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  useEffect(() => writeDraft(draftKey, instruction), [draftKey, instruction]);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [busy, setBusy] = useState(false);
   const [proposal, setProposal] = useState<EditProposal | null>(null);
@@ -194,7 +211,7 @@ export function Chat({
 
   async function send() {
     const text = instruction.trim();
-    if (!text || !selected || busy) return;
+    if (!text || !selected || busy || projectBusy) return;
     const previousProposal = proposal;
     const previousEditDescriptor = editDescriptor;
     setInstruction("");
@@ -262,7 +279,7 @@ export function Chat({
 
   async function pickCandidate(c: Candidate) {
     const desc = editDescriptor ?? selected;
-    if (!desc || busy) return;
+    if (!desc || busy || projectBusy) return;
     setBusy(true);
     const ac = beginAbortable();
     try {
@@ -286,10 +303,11 @@ export function Chat({
   }
 
   async function apply() {
-    if (!proposal?.proposalId || busy) return;
+    if (!proposal?.proposalId || busy || projectBusy) return;
     setBusy(true);
     try {
       const res = await api.applyEdit(proposal.proposalId);
+      if (!aliveRef.current) return;
       if (res.ok) {
         log({
           role: "system",
@@ -307,6 +325,7 @@ export function Chat({
         // proposal を保持したまま → 再試行可能
       }
     } catch (e) {
+      if (!aliveRef.current) return;
       log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
       // proposal を保持したまま → 再試行可能
     } finally {
@@ -315,7 +334,7 @@ export function Chat({
   }
 
   async function reject() {
-    if (busy) return; // apply とのレースを防ぐ
+    if (busy || projectBusy) return; // apply とのレースを防ぐ
     setBusy(true);
     try {
       if (proposal?.proposalId) {
@@ -330,10 +349,11 @@ export function Chat({
   }
 
   async function undo() {
-    if (busy || undoDepth <= 0) return;
+    if (busy || projectBusy || undoDepth <= 0) return;
     setBusy(true);
     try {
       const res = await api.undoEdit();
+      if (!aliveRef.current) return;
       if (res.ok) {
         log({
           role: "system",
@@ -366,10 +386,11 @@ export function Chat({
   }
 
   async function redo() {
-    if (busy || redoDepth <= 0) return;
+    if (busy || projectBusy || redoDepth <= 0) return;
     setBusy(true);
     try {
       const res = await api.redoEdit();
+      if (!aliveRef.current) return;
       if (res.ok) {
         log({
           role: "system",
@@ -461,7 +482,7 @@ export function Chat({
             <button
               type="button"
               onClick={undo}
-              disabled={busy}
+              disabled={busy || projectBusy}
               className="cursor-pointer rounded-md border border-neutral-700 bg-neutral-800 px-2 py-0.5 text-xs text-neutral-300 transition-colors duration-150 hover:border-neutral-600 hover:bg-neutral-700 disabled:cursor-default disabled:opacity-50"
             >
               ↩ undo ({undoDepth})
@@ -471,7 +492,7 @@ export function Chat({
             <button
               type="button"
               onClick={redo}
-              disabled={busy}
+              disabled={busy || projectBusy}
               className="cursor-pointer rounded-md border border-neutral-700 bg-neutral-800 px-2 py-0.5 text-xs text-neutral-300 transition-colors duration-150 hover:border-neutral-600 hover:bg-neutral-700 disabled:cursor-default disabled:opacity-50"
             >
               ↪ redo ({redoDepth})
@@ -485,7 +506,7 @@ export function Chat({
         {selected ? (
           <div className="space-y-1.5 rounded-lg border border-neutral-800 bg-neutral-900 p-2.5 shadow-sm">
             <div className="flex items-center justify-between gap-2">
-              <div className="truncate font-mono text-accent-300">
+              <div className="truncate font-mono text-accent-300" title={descriptorLabel(selected)}>
                 &lt;{selected.tag}
                 {selected.id ? ` #${selected.id}` : ""}&gt;
               </div>
@@ -500,12 +521,12 @@ export function Chat({
               </span>
             </div>
             {selected.textSnippet && (
-              <div className="truncate text-neutral-400">
+              <div className="truncate text-neutral-400" title={selected.textSnippet}>
                 “{selected.textSnippet}”
               </div>
             )}
             {selected.classes.length > 0 && (
-              <div className="truncate text-neutral-500">
+              <div className="truncate text-neutral-500" title={`.${selected.classes.join(" .")}`}>
                 .{selected.classes.join(" .")}
               </div>
             )}
@@ -538,7 +559,7 @@ export function Chat({
           {msgs.map((m, i) => (
             <div
               key={i}
-              className={
+              className={`break-words [overflow-wrap:anywhere] ${
                 m.role === "user"
                   ? "ml-8 rounded-lg rounded-br-sm bg-neutral-800 px-2.5 py-1.5 text-neutral-200"
                   : m.ok === true
@@ -546,7 +567,7 @@ export function Chat({
                   : m.ok === false
                   ? "mr-8 rounded-lg rounded-bl-sm bg-red-500/10 px-2.5 py-1.5 text-red-400"
                   : "mr-8 rounded-lg rounded-bl-sm bg-neutral-900 px-2.5 py-1.5 text-neutral-400"
-              }
+              }`}
             >
               {m.text}
             </div>
@@ -607,7 +628,7 @@ export function Chat({
         )}
 
         {candidates.length > 0 && (
-          <Candidates candidates={candidates} busy={busy} onPick={pickCandidate} />
+          <Candidates candidates={candidates} busy={busy || projectBusy} onPick={pickCandidate} />
         )}
 
         {proposal && proposal.diff && (
@@ -615,7 +636,7 @@ export function Chat({
             diff={proposal.diff}
             relFile={proposal.relFile}
             confidence={proposal.confidence}
-            busy={busy}
+            busy={busy || projectBusy}
             onApply={apply}
             onReject={reject}
           />
@@ -645,13 +666,13 @@ export function Chat({
                 ? "例: この見出しを大きく赤くして / 余白を広げて / 角を丸く"
                 : "先に要素を選択"
             }
-            disabled={!selected || busy}
+            disabled={!selected || busy || projectBusy}
             rows={3}
             className="w-full resize-none border-0 bg-transparent px-2.5 py-2 text-sm outline-none disabled:opacity-50"
           />
           <button
             onClick={send}
-            disabled={!selected || busy || !instruction.trim()}
+            disabled={!selected || busy || projectBusy || !instruction.trim()}
             className="w-full border-t border-accent-500/30 bg-accent-600 py-1.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-accent-500 disabled:bg-neutral-800 disabled:text-neutral-500 disabled:opacity-70"
           >
             差分を生成 (⌘/Ctrl+Enter)
