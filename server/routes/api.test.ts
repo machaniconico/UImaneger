@@ -22,6 +22,7 @@ import { pathToFileURL } from "node:url";
 import {
   api,
   __stores,
+  __limits,
   clientErrorMessage,
   redactLocalPaths,
   isSafeGitRepoUrl,
@@ -777,6 +778,47 @@ describe("edit proposal API", () => {
       relFile: "src/App.tsx",
     });
     expect(typeof events[3].proposalId).toBe("string");
+  });
+
+  describe("in-memory store byte cap", () => {
+    const originalLimit = __limits.storeMaxBytes;
+    afterEach(() => {
+      __limits.storeMaxBytes = originalLimit;
+    });
+    const variant = (n: number) =>
+      originalContent.replace('const label = "Save now";', `const label = "Variant ${n}";`);
+
+    it("drops the oldest proposals once total bytes exceed the cap, keeping the newest", async () => {
+      const first = await requestProposal(variant(1));
+      const entrySize =
+        __stores.proposalStore.get(first.proposalId)!.originalBytes.length * 3;
+      __limits.storeMaxBytes = Math.floor(entrySize * 2.5);
+      const ids = [first.proposalId];
+      for (let i = 2; i <= 5; i++) ids.push((await requestProposal(variant(i))).proposalId);
+      expect(__stores.proposalStore.size).toBeLessThanOrEqual(2);
+      expect(__stores.proposalStore.has(ids[0])).toBe(false);
+      expect(__stores.proposalStore.has(ids[4])).toBe(true);
+    });
+
+    it("drops the oldest undo entries first, exactly like the count cap", async () => {
+      const applied: string[] = [];
+      for (let i = 1; i <= 4; i++) {
+        const p = await requestProposal(variant(i));
+        if (i === 1) {
+          const e = __stores.proposalStore.get(p.proposalId)!;
+          // undo 1 件 ≒ previous + applied。2.8 件分まで許す(履歴の分を含め undo は 2 件が残る)。
+          __limits.storeMaxBytes = Math.floor((e.original.length + e.proposed.length) * 2.8);
+        }
+        const { res } = await postJson("/api/edit/apply", { proposalId: p.proposalId });
+        expect(res.status).toBe(200);
+        applied.push(p.proposalId);
+      }
+      expect(__stores.undoStack.length).toBe(2);
+      expect(__stores.undoStack.map((u) => u.proposalId)).toEqual(applied.slice(-2));
+      const undone = await postJson("/api/edit/undo", {});
+      expect(undone.res.status).toBe(200);
+      expect(readFileSync(filePath, "utf8")).toBe(variant(3));
+    });
   });
 
   it("propagates a client disconnect on /edit/stream to the generation as an abort", async () => {

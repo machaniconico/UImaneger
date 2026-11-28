@@ -109,6 +109,10 @@ const GIT_CLONE_TIMEOUT_MS = 120_000;
 const GIT_OPERATION_TIMEOUT_MS = 30_000;
 const PACKAGE_INSTALL_TIMEOUT_MS = 300_000;
 const HISTORY_MAX = 100;
+// メモリ上ストア(proposal・undo/redo・history)の合計バイト上限。超えたら古いものから捨てる。
+const STORE_MAX_BYTES = 64 * 1024 * 1024;
+// テスト用に上限を差し替えられるようにする(本番は既定値のまま)。
+export const __limits = { storeMaxBytes: STORE_MAX_BYTES };
 
 const proposalStore = new Map<string, ProposalEntry>();
 const undoStack: UndoEntry[] = [];
@@ -678,22 +682,69 @@ function pruneProposals(): void {
   }
 }
 
-/** undo スタックへ積みつつ件数上限(UNDO_MAX)を維持。古いものから破棄。 */
+const proposalBytes = (e: ProposalEntry): number =>
+  e.originalBytes.byteLength + e.original.length + e.proposed.length;
+const undoEntryBytes = (e: UndoEntry): number =>
+  e.previousContent.length + e.appliedContent.length;
+const historyEntryBytes = (e: HistoryEntry): number =>
+  (e.summary?.length ?? 0) + (e.instruction?.length ?? 0) + e.relFile.length;
+
+/**
+ * ストア全体の合計バイトが上限を超えたら古いものから捨てる。
+ * 順序: 提案(一時的・処理中と keepProposalId は除外) → redo → undo → history。
+ * undo の破棄は件数上限と同じく古い順の shift。
+ */
+function enforceStoreByteLimit(keepProposalId?: string): void {
+  const sum = (items: Iterable<number>) => {
+    let n = 0;
+    for (const v of items) n += v;
+    return n;
+  };
+  const total = () =>
+    sum([...proposalStore.values()].map(proposalBytes)) +
+    sum(undoStack.map(undoEntryBytes)) +
+    sum(redoStack.map(undoEntryBytes)) +
+    sum(historyLog.map(historyEntryBytes));
+  let bytes = total();
+  const limit = __limits.storeMaxBytes;
+  if (bytes <= limit) return;
+  const oldestProposals = [...proposalStore.entries()]
+    .filter(([id]) => id !== keepProposalId && !inFlight.has(id))
+    .sort((a, b) => a[1].createdAt - b[1].createdAt);
+  for (const [id, entry] of oldestProposals) {
+    if (bytes <= limit) return;
+    proposalStore.delete(id);
+    bytes -= proposalBytes(entry);
+  }
+  for (const stack of [redoStack, undoStack]) {
+    while (bytes > limit && stack.length > 0) {
+      bytes -= undoEntryBytes(stack.shift()!);
+    }
+  }
+  while (bytes > limit && historyLog.length > 0) {
+    bytes -= historyEntryBytes(historyLog.shift()!);
+  }
+}
+
+/** undo スタックへ積みつつ件数上限(UNDO_MAX)・合計バイト上限を維持。古いものから破棄。 */
 function pushUndo(entry: UndoEntry): void {
   undoStack.push(entry);
   while (undoStack.length > UNDO_MAX) undoStack.shift();
+  enforceStoreByteLimit();
 }
 
-/** redo スタックへ積みつつ件数上限(UNDO_MAX)を維持。古いものから破棄。 */
+/** redo スタックへ積みつつ件数上限(UNDO_MAX)・合計バイト上限を維持。古いものから破棄。 */
 function pushRedo(entry: UndoEntry): void {
   redoStack.push(entry);
   while (redoStack.length > UNDO_MAX) redoStack.shift();
+  enforceStoreByteLimit();
 }
 
-/** 編集履歴へ記録しつつ件数上限(HISTORY_MAX)を維持。古いものから破棄。 */
+/** 編集履歴へ記録しつつ件数上限(HISTORY_MAX)・合計バイト上限を維持。古いものから破棄。 */
 function pushHistory(entry: HistoryEntry): void {
   historyLog.push(entry);
   while (historyLog.length > HISTORY_MAX) historyLog.shift();
+  enforceStoreByteLimit();
 }
 
 /**
@@ -1364,6 +1415,7 @@ async function buildProposalForFile(
     hadBom: decoded.hadBom,
   });
   pruneProposals();
+  enforceStoreByteLimit(proposalId);
 
   return {
     ok: true,
@@ -1505,6 +1557,8 @@ api.post("/edit/apply", async (c) => {
             409
           );
         }
+        // 同期区間内なので順序は挙動に影響しない。バイト上限判定で適用済み提案を二重計上しない。
+        proposalStore.delete(proposalId);
         pushUndo({
           file: p.file,
           relFile: p.relFile,
@@ -1521,7 +1575,6 @@ api.post("/edit/apply", async (c) => {
           appliedAt: new Date().toISOString(),
           kind: "apply",
         });
-        proposalStore.delete(proposalId);
         return c.json({
           ok: true,
           file: p.file,
