@@ -1024,7 +1024,24 @@ type EditRequestBody = {
   model?: string;
 };
 
+// 編集生成(Anthropic への課金・長時間ストリーム)の同時実行数の上限。
+const MAX_CONCURRENT_GENERATIONS = 2;
+const GENERATION_BUSY_MESSAGE =
+  "編集の生成が混み合っています。進行中の生成が終わってからやり直してください";
+let activeGenerations = 0;
+function acquireGenerationSlot(): (() => void) | null {
+  if (activeGenerations >= MAX_CONCURRENT_GENERATIONS) return null;
+  activeGenerations++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeGenerations--;
+  };
+}
+
 interface EditFlowHooks {
+  signal?: AbortSignal;
   onResolving?: () => void;
   onGenerating?: (relFile: string) => void;
   onProgress?: (info: { chars: number; tail: string }) => void;
@@ -1109,6 +1126,7 @@ async function runEditFlow(
       previousProposalId,
       model: chosenModel,
       projectEpoch: epoch,
+      signal: hooks.signal,
     }
   );
 
@@ -1131,13 +1149,18 @@ async function runEditFlow(
 }
 
 api.post("/edit", async (c) => {
+  let release: (() => void) | null = null;
   try {
     const request = await readJsonBody<EditRequestBody>(c);
     if (request instanceof Response) return request;
+    release = acquireGenerationSlot();
+    if (!release) return c.json({ error: GENERATION_BUSY_MESSAGE }, 429);
     const result = await runEditFlow(request);
     return c.json(result.body, result.status);
   } catch (e) {
     return serverError(c, e);
+  } finally {
+    release?.();
   }
 });
 
@@ -1145,16 +1168,25 @@ api.post("/edit/stream", async (c) => {
   // body の不正・過大はストリーム開始前に通常の JSON エラー (400/413) で返す
   const request = await readJsonBody<EditRequestBody>(c);
   if (request instanceof Response) return request;
+  const release = acquireGenerationSlot();
+  if (!release) return c.json({ error: GENERATION_BUSY_MESSAGE }, 429);
   return streamSSE(c, async (stream) => {
     let writes = Promise.resolve();
     const send = (event: Record<string, unknown>): void => {
-      writes = writes.then(() =>
-        stream.writeSSE({ data: JSON.stringify(event) })
-      );
+      writes = writes
+        .then(() => stream.writeSSE({ data: JSON.stringify(event) }))
+        .catch(() => {});
     };
+    // クライアント切断で生成(Anthropic ストリーム)を止める。
+    const abort = new AbortController();
+    const rawSignal = c.req.raw.signal;
+    if (rawSignal.aborted) abort.abort();
+    else rawSignal.addEventListener("abort", () => abort.abort(), { once: true });
+    stream.onAbort(() => abort.abort());
 
     try {
       const result = await runEditFlow(request, {
+        signal: abort.signal,
         onResolving: () => send({ type: "stage", stage: "resolving" }),
         onGenerating: (file) =>
           send({ type: "stage", stage: "generating", file }),
@@ -1167,6 +1199,8 @@ api.post("/edit/stream", async (c) => {
       });
     } catch (e) {
       send({ type: "result", ok: false, ...serverErrorPayload(c, e) });
+    } finally {
+      release();
     }
     await writes;
   });
@@ -1189,6 +1223,7 @@ async function buildProposalForFile(
     previousProposalId?: string;
     model?: string;
     projectEpoch?: number;
+    signal?: AbortSignal;
   } = {}
 ): Promise<
   | {
@@ -1266,6 +1301,7 @@ async function buildProposalForFile(
         maxTokens: 64000,
         model: chosenModel,
         adaptive: supportsAdaptiveThinking(chosenModel),
+        signal: options.signal,
       },
       options.onProgress
     );
@@ -1394,6 +1430,8 @@ api.post("/edit/candidate", async (c) => {
     : { tag: "", classes: [], attrs: {}, domPath: "" };
 
   const epoch = projectEpoch;
+  const release = acquireGenerationSlot();
+  if (!release) return c.json({ error: GENERATION_BUSY_MESSAGE }, 429);
   try {
     const result = await buildProposalForFile(
       root,
@@ -1407,6 +1445,8 @@ api.post("/edit/candidate", async (c) => {
     return c.json(result);
   } catch (e) {
     return serverError(c, e);
+  } finally {
+    release();
   }
 });
 

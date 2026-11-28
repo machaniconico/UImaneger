@@ -22,6 +22,8 @@ export interface CompleteOpts {
   system?: string;
   maxTokens?: number;
   allowTruncated?: boolean;
+  /** 中断シグナル。発火したら SDK のストリームを abort する。 */
+  signal?: AbortSignal;
 }
 
 const TRUNCATED_MESSAGE =
@@ -73,13 +75,20 @@ export async function streamComplete(
   onProgress?: (info: { chars: number; tail: string }) => void
 ): Promise<string> {
   const c = getClient();
-  const stream = c.messages.stream({
-    model: opts.model || env.editModel,
-    max_tokens: opts.maxTokens ?? 64000,
-    system: opts.system,
-    messages: [{ role: "user", content: prompt }],
-    ...(opts.adaptive ? { thinking: { type: "adaptive" as const } } : {}),
-  });
+  const { signal } = opts;
+  signal?.throwIfAborted();
+  const stream = c.messages.stream(
+    {
+      model: opts.model || env.editModel,
+      max_tokens: opts.maxTokens ?? 64000,
+      system: opts.system,
+      messages: [{ role: "user", content: prompt }],
+      ...(opts.adaptive ? { thinking: { type: "adaptive" as const } } : {}),
+    },
+    ...(signal ? [{ signal }] : [])
+  );
+  const onAbort = () => stream.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
 
   let accumulated = "";
   let lastProgressAt = 0;
@@ -97,7 +106,12 @@ export async function streamComplete(
     }
   });
 
-  const final = await stream.finalMessage();
+  let final;
+  try {
+    final = await stream.finalMessage();
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
   if (onProgress && lastReported !== accumulated) {
     onProgress({
       chars: accumulated.length,

@@ -294,3 +294,32 @@ describe("streamComplete", () => {
     ).resolves.toBe("partial");
   });
 });
+
+describe("streamComplete abort", () => {
+  it("passes the signal to the SDK stream and aborts the stream when it fires", async () => {
+    const abort = vi.fn();
+    let rejectFinal: (e: Error) => void = () => {};
+    anthropicMock.stream.mockReturnValue({
+      on: vi.fn(),
+      abort,
+      finalMessage: () => new Promise((_r, reject) => (rejectFinal = reject)),
+    });
+    const controller = new AbortController();
+    const pending = streamComplete("p", { signal: controller.signal });
+    expect(anthropicMock.stream).toHaveBeenCalledWith(
+      expect.objectContaining({ messages: expect.any(Array) }),
+      { signal: controller.signal }
+    );
+    controller.abort();
+    expect(abort).toHaveBeenCalled();
+    rejectFinal(new Error("aborted"));
+    await expect(pending).rejects.toThrow("aborted");
+  });
+
+  it("does not call the SDK when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(streamComplete("p", { signal: controller.signal })).rejects.toThrow();
+    expect(anthropicMock.stream).not.toHaveBeenCalled();
+  });
+});

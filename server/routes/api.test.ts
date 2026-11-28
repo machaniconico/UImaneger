@@ -779,6 +779,62 @@ describe("edit proposal API", () => {
     expect(typeof events[3].proposalId).toBe("string");
   });
 
+  it("propagates a client disconnect on /edit/stream to the generation as an abort", async () => {
+    const generationStarted = deferred();
+    let received: AbortSignal | undefined;
+    claudeMock.streamComplete.mockImplementation(
+      (_prompt: string, opts: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          received = opts.signal;
+          opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          generationStarted.resolve();
+        })
+    );
+    const controller = new AbortController();
+    const pending = app.request("/api/edit/stream", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        descriptor: descriptorFor(filePath),
+        instruction: "Change the button label.",
+      }),
+      signal: controller.signal,
+    });
+    await generationStarted.promise;
+    expect(received).toBeDefined();
+    expect(received!.aborted).toBe(false);
+    controller.abort();
+    await Promise.resolve(pending).catch(() => {});
+    await vi.waitFor(() => expect(received!.aborted).toBe(true));
+  });
+
+  it("rejects generations beyond the concurrency limit with 429 and frees the slot afterwards", async () => {
+    const release = deferred();
+    let started = 0;
+    claudeMock.complete.mockImplementation(async () => {
+      started++;
+      await release.promise;
+      return editedContent;
+    });
+    const body = {
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    };
+    const first = postJson("/api/edit", body);
+    const second = postJson("/api/edit", body);
+    await vi.waitFor(() => expect(started).toBe(2));
+    const third = await postJson<{ error: string }>("/api/edit", body);
+    expect(third.res.status).toBe(429);
+    expect(third.body.error).toContain("生成");
+    const streamed = await postSse("/api/edit/stream", body);
+    expect(streamed.res.status).toBe(429);
+    release.resolve();
+    expect((await first).res.status).toBe(200);
+    expect((await second).res.status).toBe(200);
+    claudeMock.complete.mockResolvedValue(editedContent);
+    expect((await postJson("/api/edit", body)).res.status).toBe(200);
+  });
+
   it("does not store completed generations after an A-B-A project switch", async () => {
     const bothGenerationsStarted = deferred();
     const releaseGenerations = deferred();
