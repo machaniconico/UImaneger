@@ -1,38 +1,56 @@
 import { serve } from "@hono/node-server";
-import { env } from "./lib/env.ts";
+import { homedir } from "node:os";
+import { env, dotenvPath, dotenvLoaded } from "./lib/env.ts";
 import { stopProject } from "./lib/state.ts";
 import { killAllChildrenSync } from "./lib/runner.ts";
 import { cleanupAllBefore, sweepStaleBeforeDirs } from "./lib/worktree.ts";
+import { reapOrphanedChildren } from "./lib/orphans.ts";
+import { describeListenError, validateStartupConfig } from "./lib/startup-config.ts";
 import { createApp, resolveSecurityPorts } from "./app.ts";
 import { allowedApiOrigins } from "./middleware/security.ts";
+
+// 設定を一括検証し、問題は 1 件 1 行で出して終了する(スタックトレースは出さない)。
+const config = validateStartupConfig();
+if (config.errors.length > 0) {
+  for (const message of config.errors) console.error(message);
+  process.exit(1);
+}
+for (const message of config.warnings) console.warn(message);
 
 const app = createApp();
 
 sweepStaleBeforeDirs();
+reapOrphanedChildren();
 
-const rawHost = process.env.UIM_HOST?.trim();
-const bindHost = rawHost ? rawHost : "127.0.0.1";
+const bindHost = config.host;
 const server = serve(
   { fetch: app.fetch, hostname: bindHost, port: env.serverPort },
   (info) => {
     console.log(`[UImaneger] server listening on http://${bindHost}:${info.port}`);
+    // ホーム配下は ~ に置き換えて出す(ユーザー名をログに残さない)
+    const home = homedir();
+    const shown = dotenvPath.startsWith(home) ? `~${dotenvPath.slice(home.length)}` : dotenvPath;
+    console.log(
+      dotenvLoaded
+        ? `[UImaneger] .env を読み込みました: ${shown}`
+        : `[UImaneger] .env は見つかりません(探した場所: ${shown})`
+    );
     const origins = allowedApiOrigins(resolveSecurityPorts());
     console.log(`[UImaneger] 許可 Origin: ${origins.join(", ")}`);
     if (!env.anthropicKey) {
       console.log(
-        "[UImaneger] 注意: ANTHROPIC_API_KEY 未設定。編集機能には .env が必要です。"
+        "[UImaneger] 注意: ANTHROPIC_API_KEY 未設定。編集機能には .env への設定が必要です。"
       );
     }
   }
 );
 
-// S5: ポート使用中(EADDRINUSE)は生スタックでなく一行の対処メッセージで終了。
+// listen 失敗(ポート使用中・ホスト名解決失敗など)は生スタックでなく一行の対処メッセージで終了。
 // vite.config.ts は触らない(別プロセス)。サーバ起動時点で弾けば十分。
 server.on("error", (e: NodeJS.ErrnoException) => {
-  if (e.code === "EADDRINUSE") {
-    console.error(
-      `[UImaneger] ポート ${env.serverPort} は使用中です。別のプロセスが起動していないか確認し、必要なら UIM_SERVER_PORT を変更してください。`
-    );
+  const message = describeListenError(e, bindHost, env.serverPort);
+  if (message) {
+    console.error(message);
     process.exit(1);
   }
   throw e;

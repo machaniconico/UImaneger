@@ -44,17 +44,17 @@ React の private `fiber._debugSource` は React/version/build 設定に依存�
 
 ## セットアップ
 
-前提は Node.js 22.18 以上 25 未満(TypeScript の型注釈除去を既定で使うため)、npm 10 以上です。対象プロジェクト側の runtime と依存関係は別途必要です。
+前提は Node.js 22.18 以上 25 未満(`package.json` の `engines` と同じ範囲)、npm 10 以上です。サーバは `tsx` 経由で TypeScript を実行するため、Node 組み込みの型注釈除去には依存しません。この範囲はこのリポジトリで検証している Node のバージョンです。対象プロジェクト側の runtime と依存関係は別途必要です。
 
 ```bash
 npm install
 npm run dev
 ```
 
-先に `.env.example` を `.env` へ複製してください。PowerShell では
+先に `.env.example` を `.env` へ複製してください。`.env` はリポジトリ直下のものを読み込みます(起動した場所には依存しません)。PowerShell では
 `Copy-Item .env.example .env`、bash では `cp .env.example .env` を使えます。
 
-`.env` に `ANTHROPIC_API_KEY` を設定し、ブラウザで [http://localhost:5173](http://localhost:5173) を開きます。同梱サンプルは次の絶対パスで開けます。
+`.env` に `ANTHROPIC_API_KEY` を設定し(空のままだと未設定扱いで、編集機能は使えません)、ブラウザで [http://localhost:5173](http://localhost:5173) を開きます。同梱サンプルは次の絶対パスで開けます。
 
 ```text
 <repository>/examples/sample-app
@@ -84,7 +84,7 @@ Clone URL は HTTPS、SSH URL、scp-like `git@host:path` のみ受け付けま�
 - プレビューを iframe に埋め込めるのは UI の origin だけです(開発時は `UIM_CLIENT_PORT`、本番は `UIM_SERVER_PORT`)。
 - 編集時は対象ファイル全体、指示、DOM の補助情報が Anthropic API へ送信されます。秘密、個人情報、契約上送信できないコードを対象にしないでください。
 - 想定する脅威、対策、受容したリスクは [THREAT_MODEL.md](./compliance/THREAT_MODEL.md) にまとめています。脆弱性の報告方法は [SECURITY.md](./SECURITY.md) を参照してください。
-- `UIM_HOST` による LAN 公開はサポート対象外です。認証やTLSなしで外部公開しないでください。
+- `UIM_HOST` による LAN 公開はサポート対象外です。ループバック以外(`0.0.0.0` など)を指定すると、`UIM_ALLOW_REMOTE=1` を併せて設定しない限り起動を拒否します。許可した場合も認証なしの API がネットワークに出るため、認証やTLSなしで外部公開しないでください。
 
 ## 開発と検証
 

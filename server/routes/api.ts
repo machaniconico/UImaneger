@@ -1,3 +1,4 @@
+import { isLoopbackBindHost } from "../lib/bind-host.ts";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -402,12 +403,7 @@ export function isTrustedRunCommandHost(
   );
 }
 
-export function isLoopbackBindHost(
-  rawHost: string | undefined = process.env.UIM_HOST
-): boolean {
-  const host = rawHost?.trim().toLowerCase() || "127.0.0.1";
-  return host === "localhost" || host === "127.0.0.1" || host === "::1";
-}
+export { isLoopbackBindHost };
 
 function normalizeRunCommand(
   value: unknown

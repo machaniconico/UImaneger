@@ -39,3 +39,31 @@ describe("parsePort", () => {
     expect(() => parsePort("0x10", 5174, "X")).toThrow();
   });
 });
+
+import { readFileSync } from "node:fs";
+import { normalizeApiKey } from "./env.ts";
+
+describe("normalizeApiKey (プレースホルダは未設定扱い)", () => {
+  it("x だけのプレースホルダ・空白のみ・未設定は空文字", () => {
+    expect(normalizeApiKey("sk-ant-xxxxxxxx")).toBe("");
+    expect(normalizeApiKey("sk-ant-x")).toBe("");
+    expect(normalizeApiKey("SK-ANT-XXXX")).toBe("");
+    expect(normalizeApiKey("   ")).toBe("");
+    expect(normalizeApiKey("")).toBe("");
+    expect(normalizeApiKey(undefined)).toBe("");
+  });
+
+  it("実キーらしい値は前後の空白だけ除いて返す", () => {
+    expect(normalizeApiKey(" sk-ant-api03-AbCdEf123 ")).toBe("sk-ant-api03-AbCdEf123");
+    expect(normalizeApiKey("sk-ant-xyz")).toBe("sk-ant-xyz");
+  });
+});
+
+describe(".env.example", () => {
+  it("ANTHROPIC_API_KEY は空で、取得先をコメントで案内する", () => {
+    const text = readFileSync(new URL("../../.env.example", import.meta.url), "utf8");
+    expect(text).toMatch(/^ANTHROPIC_API_KEY=$/m);
+    expect(text).not.toMatch(/sk-ant-x/);
+    expect(text).toMatch(/console\.anthropic\.com/);
+  });
+});

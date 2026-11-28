@@ -4,6 +4,7 @@ import { delimiter, join, resolve } from "node:path";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { buildChildEnv } from "./child-env.ts";
+import { recordChild, removeChildRecord } from "./orphans.ts";
 import {
   detectPackageManager,
   packageBinaryPlan,
@@ -502,8 +503,12 @@ const liveChildren = new Set<ChildProcess>();
 
 function registerChild(proc: ChildProcess): void {
   liveChildren.add(proc);
+  // SIGKILL/OOM で server ごと落ちても次回起動で孤児を掃除できるよう識別情報を残す。
+  const childPid = proc.pid;
+  if (typeof childPid === "number" && childPid > 0) recordChild(childPid);
   const unregister = () => {
     liveChildren.delete(proc);
+    if (typeof childPid === "number" && childPid > 0) removeChildRecord(childPid);
   };
   proc.once("exit", unregister);
   proc.once("close", unregister);
@@ -523,6 +528,7 @@ export function killAllChildrenSync(): void {
   for (const proc of Array.from(liveChildren)) {
     liveChildren.delete(proc);
     if (typeof proc.pid === "number" && proc.pid > 0) {
+      removeChildRecord(proc.pid);
       if (process.platform === "win32" && taskkill(proc.pid, true)) {
         continue;
       }
