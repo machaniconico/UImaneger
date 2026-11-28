@@ -9,6 +9,8 @@ interface Props {
   onReject: () => void;
 }
 
+const DIFF_LINE_LIMIT = 400;
+
 const confLabel: Record<string, string> = {
   high: "確度: 高",
   medium: "確度: 中",
@@ -31,7 +33,10 @@ export function DiffView({
 }: Props) {
   const [copied, setCopied] = useState(false);
   const copiedTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lines = diff.split("\n");
+  const [expanded, setExpanded] = useState(false);
+  const allLines = diff.split("\n");
+  const hidden = expanded ? 0 : Math.max(0, allLines.length - DIFF_LINE_LIMIT);
+  const lines = hidden > 0 ? allLines.slice(0, DIFF_LINE_LIMIT) : allLines;
 
   useEffect(() => {
     return () => {
@@ -59,7 +64,7 @@ export function DiffView({
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-neutral-700 bg-neutral-900 p-2.5 shadow-sm">
       <div className="flex items-center justify-between text-xs">
-        <span className="truncate font-mono text-neutral-300">{relFile}</span>
+        <span title={relFile} className="truncate font-mono text-neutral-300">{relFile}</span>
         <div className="flex shrink-0 items-center gap-2">
           {confidence && (
             <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ring-inset ${confColor[confidence]}`}>
@@ -96,6 +101,15 @@ export function DiffView({
           );
         })}
       </pre>
+      {hidden > 0 && (
+        <button
+          type="button"
+          onClick={() => setExpanded(true)}
+          className="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs text-neutral-300 hover:border-neutral-600 hover:bg-neutral-700"
+        >
+          残り {hidden} 行を表示
+        </button>
+      )}
 
       <div className="flex gap-2">
         <button

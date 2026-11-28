@@ -128,3 +128,23 @@ test("opens, selects, proposes, applies and undoes an edit with live HMR", async
     expect(prompt).toContain(app.original);
   });
 });
+
+test("keeps the instruction box and apply controls reachable in a short, narrow viewport", async ({ app, page }) => {
+  await page.setViewportSize({ width: 900, height: 600 });
+  await page.goto(app.url);
+  await expect(page.getByText("API key OK", { exact: true }).first()).toBeVisible();
+
+  const input = page.getByRole("textbox", { name: "編集指示" });
+  const generate = page.getByRole("button", { name: /^差分を生成/ });
+  // 側パネルは縦スクロールで届く。指示入力と生成ボタンが操作可能な位置に出せること
+  await input.scrollIntoViewIfNeeded();
+  await generate.scrollIntoViewIfNeeded();
+  await expect(input).toBeInViewport();
+  await expect(generate).toBeInViewport();
+  const box = await input.boundingBox();
+  expect(box?.height ?? 0).toBeGreaterThan(30);
+
+  // 狭い幅でもプレビューを潰さず、横スクロールで届く
+  const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+  expect(scrollWidth).toBeGreaterThanOrEqual(1000);
+});
