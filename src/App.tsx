@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { DomDescriptor, ProjectInfo } from "./lib/types.ts";
-import { api, getErrorMessage } from "./lib/api.ts";
+import { api, getErrorMessage, type StatusResp } from "./lib/api.ts";
 import { SERVER_UNREACHABLE_MESSAGE, isNetworkError } from "./lib/network.ts";
 import { ProjectBar } from "./components/ProjectBar.tsx";
 import { BeforePreview } from "./components/BeforePreview.tsx";
@@ -11,6 +11,7 @@ import { StatusPanel } from "./components/StatusPanel.tsx";
 import { HistoryPanel } from "./components/HistoryPanel.tsx";
 
 const STATUS_RETRY_DELAYS_MS = [500, 1000, 2000];
+const STATUS_POLL_MS = 3000;
 
 /** dev server が HMR で変更を反映するフレームワーク(server/lib/runner.ts の plan.framework と一致させる) */
 const HMR_FRAMEWORKS = new Set([
@@ -47,6 +48,48 @@ export function App() {
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<DomDescriptor | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  // ステータス取得はここ 1 か所(StatusPanel は props で受ける)。取得失敗中は offline
+  const [status, setStatus] = useState<StatusResp | null>(null);
+  const [offline, setOffline] = useState(false);
+  // 開く/clone/停止の最中は、開始前に取得した古い status で info を巻き戻さない
+  const busyRef = useRef(false);
+  busyRef.current = busy;
+
+  useEffect(() => {
+    let alive = true;
+    // 前回の取得が未完了(api 側のタイムアウト待ち)の間は次を発行しない。
+    // 未完了 GET の積み上がりと、応答順の逆転で古い成功が新しい失敗を消すのを防ぐ
+    let inFlight = false;
+    const tick = () => {
+      if (inFlight) return;
+      inFlight = true;
+      api
+        .status()
+        .then((s) => {
+          if (!alive) return;
+          setStatus(s);
+          setOffline(false);
+          setHasKey(s.hasKey);
+          if (busyRef.current) return;
+          // サーバ再起動・別タブでの切替・dev server 停止で root / port が変わったら追従する
+          setInfo((prev) =>
+            JSON.stringify(prev) === JSON.stringify(s.info) ? prev : s.info
+          );
+        })
+        .catch(() => {
+          if (alive) setOffline(true);
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+    // 初回取得は下の loadStatus(リトライ付き)が行うので、ここは 3 秒後から
+    const t = setInterval(tick, STATUS_POLL_MS);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -67,6 +110,8 @@ export function App() {
           const s = await api.status();
           if (!alive) return;
           setInfo(s.info);
+          setStatus(s);
+          setOffline(false);
           setHasKey(s.hasKey);
           setError("");
           setStartupFailed(false);
@@ -81,6 +126,7 @@ export function App() {
         }
       }
       if (alive) {
+        setOffline(true);
         setError(
           isNetworkError(lastError)
             ? SERVER_UNREACHABLE_MESSAGE
@@ -124,9 +170,9 @@ export function App() {
   }
 
   return (
-    <div className="flex h-full bg-base text-neutral-200">
+    <div className="flex h-full min-w-[1000px] bg-base text-neutral-200">
       {/* 左: GUI 操作パネル */}
-      <aside className="flex w-[340px] shrink-0 flex-col border-r border-neutral-800 bg-surface">
+      <aside className="flex w-[340px] shrink-0 flex-col overflow-y-auto border-r border-neutral-800 bg-surface">
         <ProjectBar
           info={info}
           hasKey={hasKey}
@@ -143,7 +189,7 @@ export function App() {
             role="alert"
             className="flex items-start justify-between gap-2 whitespace-pre-wrap border-b border-red-900 bg-red-950 px-3 py-2 text-xs text-red-300"
           >
-            <span>{error}</span>
+            <span className="min-w-0 break-words [overflow-wrap:anywhere]">{error}</span>
             {startupFailed && (
               <button
                 type="button"
@@ -162,14 +208,16 @@ export function App() {
         {warning && (
           <div
             role="status"
-            className="whitespace-pre-wrap border-b border-amber-900 bg-amber-950 px-3 py-2 text-xs text-amber-300"
+            className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-b border-amber-900 bg-amber-950 px-3 py-2 text-xs text-amber-300"
           >
             {warning}
           </div>
         )}
-        <div className="min-h-0 flex-1">
+        <div className="min-h-[420px] flex-1">
           <Chat
             key={info?.root ?? "none"}
+            root={info?.root}
+            projectBusy={busy}
             selected={selected}
             hasKey={hasKey}
             selectionModeActive={selectMode}
@@ -181,7 +229,7 @@ export function App() {
         </div>
         <GitPanel info={info} />
         <HistoryPanel root={info?.root} />
-        <StatusPanel />
+        <StatusPanel status={status} offline={offline} />
       </aside>
 
       {/* 中央: 編集前 */}
