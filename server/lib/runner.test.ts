@@ -10,6 +10,7 @@ import {
   extractPortForRunnerOutput,
   reduceDetectedPort,
   splitOutputChunk,
+  OUTPUT_LINE_MAX_CHARS,
   killGroup,
   readFacts,
   type ProjectFacts,
@@ -503,6 +504,28 @@ describe("splitOutputChunk", () => {
       "ready",
     ]);
     expect(second.remainder).toBe("");
+  });
+
+  it("caps a newline-less line and drops the rest until the next newline", () => {
+    let remainder = "";
+    // 改行なしで 1MB 流しても remainder は上限 + 省略記号を超えない
+    for (let i = 0; i < 64; i++) {
+      const split = splitOutputChunk(remainder, "x".repeat(16 * 1024));
+      expect(split.lines).toEqual([]);
+      remainder = split.remainder;
+      expect(remainder.length).toBeLessThanOrEqual(OUTPUT_LINE_MAX_CHARS + "…(省略)".length);
+    }
+    expect(remainder.endsWith("…(省略)")).toBe(true);
+    const done = splitOutputChunk(remainder, "yyy\nnext\n");
+    expect(done.lines).toHaveLength(2);
+    expect(done.lines[0]).toBe("x".repeat(OUTPUT_LINE_MAX_CHARS) + "…(省略)");
+    expect(done.lines[1]).toBe("next");
+    expect(done.remainder).toBe("");
+  });
+
+  it("truncates an over-long complete line too", () => {
+    const { lines } = splitOutputChunk("", "a".repeat(OUTPUT_LINE_MAX_CHARS + 100) + "\nok\n");
+    expect(lines).toEqual(["a".repeat(OUTPUT_LINE_MAX_CHARS) + "…(省略)", "ok"]);
   });
 });
 

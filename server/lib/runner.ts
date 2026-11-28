@@ -757,12 +757,32 @@ export function reduceDetectedPort(
   return p;
 }
 
+/** 子プロセス出力 1 行の上限。改行のない出力で remainder が無制限に伸びるのを防ぐ。 */
+export const OUTPUT_LINE_MAX_CHARS = 16 * 1024;
+const OUTPUT_LINE_TRUNCATED = "…(省略)";
+
+function capLine(line: string): string {
+  return line.length > OUTPUT_LINE_MAX_CHARS
+    ? line.slice(0, OUTPUT_LINE_MAX_CHARS) + OUTPUT_LINE_TRUNCATED
+    : line;
+}
+
 export function splitOutputChunk(
   remainder: string,
   chunk: Buffer | string
 ): { lines: string[]; remainder: string } {
-  const parts = (remainder + chunk.toString()).split(/\r?\n/);
-  return { lines: parts.slice(0, -1), remainder: parts.at(-1) ?? "" };
+  const pieces = chunk.toString().split(/\r?\n/);
+  // 既に上限で切り詰め済みの行は、次の改行までの続きを捨てる。
+  const alreadyCapped =
+    remainder.length > OUTPUT_LINE_MAX_CHARS &&
+    remainder.endsWith(OUTPUT_LINE_TRUNCATED);
+  const parts = alreadyCapped
+    ? [remainder, ...pieces.slice(1)]
+    : (remainder + chunk.toString()).split(/\r?\n/);
+  return {
+    lines: parts.slice(0, -1).map(capLine),
+    remainder: capLine(parts.at(-1) ?? ""),
+  };
 }
 
 /** 対象を起動し、ポートが listen するまで待つ。 */
