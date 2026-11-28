@@ -8,6 +8,7 @@ import {
   readFile,
   mkdir,
   rename,
+  rm,
   unlink,
   writeFile,
   open,
@@ -19,6 +20,7 @@ import { resolve, join, relative, isAbsolute, basename, dirname, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { env } from "../lib/env.ts";
 import { buildChildEnv } from "../lib/child-env.ts";
+import { execManaged } from "../lib/runner.ts";
 import {
   EDIT_MODELS,
   isAllowedEditModel,
@@ -56,6 +58,8 @@ import {
 } from "../lib/package-manager.ts";
 
 const pExecFile = promisify(execFile);
+// 実行中の clone の dest(同じ dest への並行 clone を 409 で拒否する)。
+const cloneLocks = new Set<string>();
 export const api = new Hono();
 
 // --- diff提案フロー の メモリストア (プロセス内) ---
@@ -882,34 +886,51 @@ api.post("/project/clone", async (c) => {
   if (!isSafeGitRepoUrl(repo))
     return c.json({ error: "対応していないリポジトリURL形式です" }, 400);
   let installError: string | null = null;
+  let lockedDest: string | null = null;
   try {
     const wsDir = resolve(env.workspacesDir);
     await mkdir(wsDir, { recursive: true });
     const dest = join(wsDir, cloneDirectoryName(repo));
-    if (!existsSync(dest)) {
-      await pExecFile(
-        "git",
-        [
-          "-c",
-          "protocol.ext.allow=never",
-          "clone",
-          "--depth",
-          "1",
-          "--",
-          repo,
-          dest,
-        ],
-        {
-          cwd: wsDir,
-          env: buildChildEnv({
-            GIT_ALLOW_PROTOCOL: "https:ssh",
-            GIT_TERMINAL_PROMPT: "0",
-          }),
-          maxBuffer: 8 * 1024 * 1024,
-          timeout: GIT_CLONE_TIMEOUT_MS,
-          windowsHide: true,
-        }
+    if (cloneLocks.has(dest)) {
+      return c.json(
+        { error: "同じリポジトリのクローンが進行中です。完了までお待ちください" },
+        409
       );
+    }
+    cloneLocks.add(dest);
+    lockedDest = dest;
+    if (!existsSync(dest)) {
+      // 同じ親ディレクトリの一時ディレクトリへ clone し、成功時だけ rename で確定する。
+      // 失敗・タイムアウトで不完全な dest が「クローン済み」と判定されるのを防ぐ。
+      const tmpDest = join(wsDir, `.clone-${randomUUID()}`);
+      try {
+        await execManaged(
+          "git",
+          [
+            "-c",
+            "protocol.ext.allow=never",
+            "clone",
+            "--depth",
+            "1",
+            "--",
+            repo,
+            tmpDest,
+          ],
+          {
+            cwd: wsDir,
+            env: buildChildEnv({
+              GIT_ALLOW_PROTOCOL: "https:ssh",
+              GIT_TERMINAL_PROMPT: "0",
+            }),
+            maxBuffer: 8 * 1024 * 1024,
+            timeout: GIT_CLONE_TIMEOUT_MS,
+          }
+        );
+        await rename(tmpDest, dest);
+      } catch (e) {
+        await rm(tmpDest, { recursive: true, force: true }).catch(() => {});
+        throw e;
+      }
     } else {
       if (!existsSync(join(dest, ".git"))) {
         throw new Error(
@@ -934,12 +955,10 @@ api.post("/project/clone", async (c) => {
     if (existsSync(join(dest, "package.json"))) {
       const packageManager = detectPackageManager(dest);
       const installPlan = packageInstallPlan(packageManager);
-      const { command, args, ...spawnOptions } = prepareCommandInvocation(
-        installPlan.command,
-        installPlan.args
-      );
+      const { command, args, detached: _detached, ...spawnOptions } =
+        prepareCommandInvocation(installPlan.command, installPlan.args);
       if (!hasInstalledDependencies(dest, packageManager.name)) {
-        await pExecFile(command, args, {
+        await execManaged(command, args, {
           ...spawnOptions,
           cwd: dest,
           env: buildChildEnv({
@@ -948,7 +967,6 @@ api.post("/project/clone", async (c) => {
           }),
           maxBuffer: 32 * 1024 * 1024,
           timeout: PACKAGE_INSTALL_TIMEOUT_MS,
-          windowsHide: true,
         }).catch((e: any) => {
           installError = `${packageManager.name}: ${String(
             e?.stderr || e?.message || e
@@ -980,6 +998,8 @@ api.post("/project/clone", async (c) => {
       );
     }
     return serverError(c, e);
+  } finally {
+    if (lockedDest) cloneLocks.delete(lockedDest);
   }
 });
 

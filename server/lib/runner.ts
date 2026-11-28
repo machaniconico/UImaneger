@@ -615,6 +615,80 @@ export async function killGroup(
 }
 
 /**
+ * 外部コマンド(git clone / パッケージインストール)を実行する。
+ * POSIX では detached(独立したプロセスグループ)で起動し、registerChild でシャットダウン時の
+ * 後始末に載せ、タイムアウト時は killGroup で孫プロセスまで止める。Windows は taskkill /t。
+ */
+export function execManaged(
+  command: string,
+  args: string[],
+  opts: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    timeout: number;
+    maxBuffer?: number;
+    shell?: boolean;
+    windowsVerbatimArguments?: boolean;
+  }
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const { timeout, maxBuffer = 8 * 1024 * 1024, ...spawnOptions } = opts;
+    const proc = spawn(command, args, {
+      ...spawnOptions,
+      env: opts.env ?? buildChildEnv(),
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    registerChild(proc);
+    let stdout = "";
+    let stderr = "";
+    let failure: Error | null = null;
+    const fail = (message: string) => {
+      if (failure) return;
+      failure = new Error(message);
+      void killGroup(proc, { graceMs: 1_000 });
+    };
+    const append = (kind: "stdout" | "stderr", chunk: Buffer) => {
+      if (kind === "stdout") stdout += chunk.toString("utf8");
+      else stderr += chunk.toString("utf8");
+      if (stdout.length + stderr.length > maxBuffer) {
+        fail(`${command}: 出力が上限(${maxBuffer} bytes)を超えました`);
+      }
+    };
+    proc.stdout?.on("data", (c: Buffer) => append("stdout", c));
+    proc.stderr?.on("data", (c: Buffer) => append("stderr", c));
+    const timer = setTimeout(
+      () => fail(`${command}: ${Math.round(timeout / 1000)} 秒でタイムアウトしました`),
+      timeout
+    );
+    proc.once("error", (err) => {
+      clearTimeout(timer);
+      reject(Object.assign(err, { stdout, stderr }));
+    });
+    proc.once("close", (code, signal) => {
+      clearTimeout(timer);
+      // 孫が残っていないことを保証する(グループ全体を最後に掃除)。
+      if (process.platform !== "win32" && typeof proc.pid === "number") {
+        try {
+          process.kill(-proc.pid, "SIGKILL");
+        } catch {
+          // 既に空
+        }
+      }
+      if (failure) return reject(Object.assign(failure, { stdout, stderr }));
+      if (code === 0) return resolve({ stdout, stderr });
+      reject(
+        Object.assign(
+          new Error(`Command failed: ${command} (${signal ?? `exit ${code}`})\n${stderr}`),
+          { stdout, stderr, code }
+        )
+      );
+    });
+  });
+}
+
+/**
  * stdout 1行から待受ポートを抽出するための正規表現群。
  * 未知FWでも "Local:" / "localhost:PORT" / "listening on" / "Server running" 等
  * 主要な出力フォーマットをカバーする。上から順に試し、最初に一致したものを採用。
