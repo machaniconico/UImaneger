@@ -17,6 +17,8 @@ const INSPECTOR_ROUTE = "/__uim/inspector.js";
 // inspector-client.js 内の許可 origin 埋め込み位置(配信時に JSON 配列へ置き換える)。
 const PARENT_ORIGINS_PLACEHOLDER = "/*__UIM_PARENT_ORIGINS__*/ []";
 const HTML_SNIFF_BYTES = 1024;
+// 上流が応答ヘッダを返すまでの上限。応答開始後(SSE など)の長いストリームは切らない。
+export const UPSTREAM_HEADER_TIMEOUT_MS = 30_000;
 
 let inspectorScript: string | null | undefined;
 function getInspectorScript(): string | null {
@@ -360,7 +362,10 @@ export function startProxy(
   targetPort: number,
   proxyPort: number,
   targetHostname: "127.0.0.1" | "::1" = "127.0.0.1",
-  options: { parentOrigins?: readonly string[] } = {}
+  options: {
+    parentOrigins?: readonly string[];
+    upstreamHeaderTimeoutMs?: number;
+  } = {}
 ): Promise<ProxyHandle> {
   const targetHost = `${targetHostname === "::1" ? "[::1]" : targetHostname}:${targetPort}`;
   const sockets = new Set<Duplex>();
@@ -644,7 +649,37 @@ export function startProxy(
       (proxyRes) => handleUpstreamResponse(proxyRes, req, res)
     );
 
-    proxyReq.on("error", (err) => writeProxyError(res, targetPort, err));
+    let upstreamRes: http.IncomingMessage | undefined;
+    const headerTimeoutMs =
+      options.upstreamHeaderTimeoutMs ?? UPSTREAM_HEADER_TIMEOUT_MS;
+    const headerTimer = setTimeout(() => {
+      if (upstreamRes || res.headersSent) return;
+      console.error(
+        `[UImaneger] proxy upstream timeout (target :${targetPort}, ${headerTimeoutMs}ms)`
+      );
+      res.writeHead(504, { "content-type": "text/plain; charset=utf-8" });
+      res.end("UImaneger proxy: upstream did not respond in time");
+      proxyReq.destroy();
+    }, headerTimeoutMs);
+    headerTimer.unref();
+    proxyReq.on("response", (proxyRes) => {
+      upstreamRes = proxyRes;
+      clearTimeout(headerTimer);
+    });
+    // クライアントが去ったら上流も閉じる(SSE・応答待ちの接続を残さない)。
+    res.on("close", () => {
+      clearTimeout(headerTimer);
+      if (!res.writableFinished) {
+        proxyReq.destroy();
+        upstreamRes?.destroy();
+      }
+    });
+
+    proxyReq.on("error", (err) => {
+      clearTimeout(headerTimer);
+      if (res.destroyed || res.writableEnded) return;
+      writeProxyError(res, targetPort, err);
+    });
     req.on("error", (err) => proxyReq.destroy(err));
     req.pipe(proxyReq);
   });
