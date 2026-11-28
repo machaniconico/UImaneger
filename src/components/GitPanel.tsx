@@ -22,6 +22,8 @@ export function GitPanel({ info }: Props) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const requestIdRef = useRef(0);
+  // プロジェクトが切り替わるたびに進める。commit 開始時の値と違えば結果は新プロジェクトのものではない
+  const projectGenRef = useRef(0);
 
   const root = info?.root ?? "";
   const available = Boolean(root && info?.gitMode !== "none");
@@ -56,6 +58,14 @@ export function GitPanel({ info }: Props) {
   }
 
   useEffect(() => {
+    projectGenRef.current++;
+    setMessage("");
+    setNotice("");
+    setError("");
+    setCommitting(false);
+  }, [root]);
+
+  useEffect(() => {
     void loadChanges();
   }, [available, root]);
 
@@ -69,18 +79,21 @@ export function GitPanel({ info }: Props) {
 
   async function commit() {
     if (!canCommit) return;
+    const gen = projectGenRef.current;
     setCommitting(true);
     setError("");
     setNotice("");
     try {
       await api.gitCommit(message.trim());
+      if (gen !== projectGenRef.current) return;
       setMessage("");
       setNotice("コミットしました");
       await loadChanges(true);
     } catch (e) {
+      if (gen !== projectGenRef.current) return;
       setError(getErrorMessage(e));
     } finally {
-      setCommitting(false);
+      if (gen === projectGenRef.current) setCommitting(false);
     }
   }
 
@@ -142,7 +155,7 @@ export function GitPanel({ info }: Props) {
                   <span className="font-mono text-[10px] text-amber-300">
                     {change.code}
                   </span>
-                  <span className="truncate font-mono text-[10px] text-neutral-400">
+                  <span title={change.path} className="truncate font-mono text-[10px] text-neutral-400">
                     {change.path}
                   </span>
                 </div>
