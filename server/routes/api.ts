@@ -692,9 +692,13 @@ const historyEntryBytes = (e: HistoryEntry): number =>
 /**
  * ストア全体の合計バイトが上限を超えたら古いものから捨てる。
  * 順序: 提案(一時的・処理中と keepProposalId は除外) → redo → undo → history。
+ * proposalsOnly では提案だけを対象にする(提案の追加で undo を失わせない)。
  * undo の破棄は件数上限と同じく古い順の shift。
  */
-function enforceStoreByteLimit(keepProposalId?: string): void {
+function enforceStoreByteLimit(
+  keepProposalId?: string,
+  proposalsOnly = false
+): void {
   const sum = (items: Iterable<number>) => {
     let n = 0;
     for (const v of items) n += v;
@@ -716,6 +720,8 @@ function enforceStoreByteLimit(keepProposalId?: string): void {
     proposalStore.delete(id);
     bytes -= proposalBytes(entry);
   }
+  // 新しい提案の追加では、undo/redo/history(ユーザーの復元手段)を押し出さない。
+  if (proposalsOnly) return;
   for (const stack of [redoStack, undoStack]) {
     while (bytes > limit && stack.length > 0) {
       bytes -= undoEntryBytes(stack.shift()!);
@@ -1415,7 +1421,7 @@ async function buildProposalForFile(
     hadBom: decoded.hadBom,
   });
   pruneProposals();
-  enforceStoreByteLimit(proposalId);
+  enforceStoreByteLimit(proposalId, true);
 
   return {
     ok: true,
