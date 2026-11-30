@@ -28,6 +28,8 @@ test("opens, selects, proposes, applies and undoes an edit with live HMR", async
     await page.keyboard.press("Enter");
     await expect(page.getByRole("button", { name: "選択中…" })).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByText(/矢印キーで移動、Enter で選択、Esc で終了/)).toBeVisible();
+    // inspector 側の初期候補(#root の div)通知を待ってから矢印移動する(macOS での先行キー欠落防止)
+    await expect(page.locator('[aria-live="polite"]').filter({ hasText: /^div "/ })).toBeAttached();
     // 初期候補は #root。↓ で外側 div → カード → 見出しへ降りる。
     for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
     await expect(page.locator('[aria-live="polite"]').filter({ hasText: `h1 "${originalHeading}"` })).toBeAttached();
