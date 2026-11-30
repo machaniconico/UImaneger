@@ -183,17 +183,14 @@ describe("proxy resource management", () => {
       req.on("error", () => {});
       const chunk = Buffer.alloc(256 * 1024, 0x61);
       let sent = 0;
-      const pump = () => {
-        while (!settled && sent < total && !req.destroyed) {
-          sent += chunk.length;
-          if (!req.write(chunk)) {
-            req.once("drain", pump);
-            return;
-          }
+      // 最初のバックプレッシャまで送り、送信未完了(finish 前)のまま上流停滞を作る。
+      // 504 返却時の drain で追加送信を続けないことで、Windows の TCP RST 競合を避ける。
+      while (!settled && sent < total && !req.destroyed) {
+        sent += chunk.length;
+        if (!req.write(chunk)) {
+          break;
         }
-        if (!settled && !req.destroyed) req.end();
-      };
-      pump();
+      }
       const guard = setTimeout(
         () => done(() => reject(new Error("stalled upload did not time out"))),
         8000
