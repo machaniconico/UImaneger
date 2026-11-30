@@ -32,6 +32,7 @@ import {
   atomicWrite,
   WriteTargetRejectedError,
   withFileLock,
+  decodeGitStatusLine,
 } from "./api.ts";
 import * as state from "../lib/state.ts";
 import { openProject, stopProject } from "../lib/state.ts";
@@ -2683,6 +2684,58 @@ describe("git API", () => {
     );
     expect(String(runGit(["status", "--porcelain"]).stdout).trim()).toBe("");
   }, 15_000);
+
+  it("returns non-ASCII filenames without octal escaping in /api/git/status", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+    expect(runGit(["config", "core.quotepath", "true"]).status).toBe(0);
+
+    const trackedJp = join(root, "src", "ボタン.tsx");
+    writeFileSync(trackedJp, "export const Button = () => <button>前</button>;\n", "utf8");
+    expect(runGit(["add", "-A"]).status).toBe(0);
+    expect(runGit(["commit", "--no-gpg-sign", "-m", "Add Japanese file"]).status).toBe(0);
+
+    writeFileSync(trackedJp, "export const Button = () => <button>後</button>;\n", "utf8");
+    const untrackedJp = join(root, "src", "見出し.tsx");
+    writeFileSync(untrackedJp, "export const Heading = () => <h1>見出し</h1>;\n", "utf8");
+
+    const result = await getJson<{ changes: string[] }>("/api/git/status");
+
+    expect(result.res.status).toBe(200);
+    expect(result.body.changes).toContain(" M src/ボタン.tsx");
+    expect(result.body.changes).toContain("?? src/見出し.tsx");
+    for (const line of result.body.changes) {
+      expect(line).not.toContain("\r");
+      expect(line).not.toMatch(/\\[0-7]{3}/);
+    }
+  }, 15_000);
+
+  it("decodes valid UTF-8 git status lines and preserves distinct invalid UTF-8 bytes", () => {
+    const validUtf8 = Buffer.from("?? src/見出し.tsx", "utf8");
+    expect(decodeGitStatusLine(validUtf8)).toBe("?? src/見出し.tsx");
+
+    const invalidFe = Buffer.concat([
+      Buffer.from("?? src/", "ascii"),
+      Buffer.from([0xfe]),
+      Buffer.from(".tsx", "ascii"),
+    ]);
+    const invalidFf = Buffer.concat([
+      Buffer.from("?? src/", "ascii"),
+      Buffer.from([0xff]),
+      Buffer.from(".tsx", "ascii"),
+    ]);
+
+    const decodedFe = decodeGitStatusLine(invalidFe);
+    const decodedFf = decodeGitStatusLine(invalidFf);
+
+    expect(decodedFe).not.toContain("\uFFFD");
+    expect(decodedFf).not.toContain("\uFFFD");
+    expect(decodedFe).not.toBe(decodedFf);
+    expect(decodedFe).toBe("?? src/\\376.tsx");
+    expect(decodedFf).toBe("?? src/\\377.tsx");
+  });
 });
 
 describe("project switch while a history write is in flight", () => {

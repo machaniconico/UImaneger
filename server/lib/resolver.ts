@@ -24,6 +24,7 @@ async function isRgUsable(): Promise<boolean> {
     await pExecFile("rg", ["--version"], {
       maxBuffer: 1 << 16,
       env: buildChildEnv(),
+      windowsHide: true,
     });
     rgUsable = true;
   } catch {
@@ -600,6 +601,7 @@ async function rgSearch(
       {
         maxBuffer: 4 * 1024 * 1024,
         env: buildChildEnv(),
+        windowsHide: true,
         ...(signal ? { signal } : {}),
       }
     );
@@ -670,6 +672,7 @@ async function rgCount(
       {
         maxBuffer: 4 * 1024 * 1024,
         env: buildChildEnv(),
+        windowsHide: true,
         ...(signal ? { signal } : {}),
       }
     );
