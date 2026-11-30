@@ -4,6 +4,8 @@ import type { ProjectInfo } from "../lib/types.ts";
 
 interface Props {
   info: ProjectInfo | null;
+  /** プロジェクトを開く/clone/停止している間は旧プロジェクトへの操作を止める */
+  projectBusy?: boolean;
 }
 
 function parseChange(change: string): { code: string; path: string } {
@@ -14,7 +16,7 @@ function parseChange(change: string): { code: string; path: string } {
   };
 }
 
-export function GitPanel({ info }: Props) {
+export function GitPanel({ info, projectBusy = false }: Props) {
   const [changes, setChanges] = useState<string[]>([]);
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
@@ -30,7 +32,12 @@ export function GitPanel({ info }: Props) {
   const parsedChanges = useMemo(() => changes.map(parseChange), [changes]);
   const hasChanges = parsedChanges.length > 0;
   const canCommit =
-    available && hasChanges && message.trim().length > 0 && !loading && !committing;
+    available &&
+    hasChanges &&
+    message.trim().length > 0 &&
+    !loading &&
+    !committing &&
+    !projectBusy;
 
   async function loadChanges(preserveNotice = false) {
     const requestId = ++requestIdRef.current;
@@ -113,7 +120,7 @@ export function GitPanel({ info }: Props) {
           onClick={() => {
             void loadChanges();
           }}
-          disabled={!available || loading || committing}
+          disabled={!available || loading || committing || projectBusy}
           className="rounded px-2 py-0.5 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200 disabled:opacity-40"
         >
           更新
@@ -178,7 +185,7 @@ export function GitPanel({ info }: Props) {
               id="git-message"
               value={message}
               onChange={(e) => setMessage(e.target.value)}
-              disabled={!hasChanges || committing}
+              disabled={!hasChanges || committing || projectBusy}
               className="w-full rounded border border-neutral-800 bg-neutral-900 px-2 py-1 text-neutral-200 outline-none focus:border-blue-500 disabled:opacity-50"
             />
             <button

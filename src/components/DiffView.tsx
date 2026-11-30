@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 interface Props {
   diff: string;
@@ -34,8 +34,10 @@ export function DiffView({
   const [copied, setCopied] = useState(false);
   const copiedTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const hiddenNoticeId = useId();
   const allLines = diff.split("\n");
-  const hidden = expanded ? 0 : Math.max(0, allLines.length - DIFF_LINE_LIMIT);
+  const totalLines = allLines.length;
+  const hidden = expanded ? 0 : Math.max(0, totalLines - DIFF_LINE_LIMIT);
   const lines = hidden > 0 ? allLines.slice(0, DIFF_LINE_LIMIT) : allLines;
 
   useEffect(() => {
@@ -102,22 +104,30 @@ export function DiffView({
         })}
       </pre>
       {hidden > 0 && (
-        <button
-          type="button"
-          onClick={() => setExpanded(true)}
-          className="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs text-neutral-300 hover:border-neutral-600 hover:bg-neutral-700"
-        >
-          残り {hidden} 行を表示
-        </button>
+        <>
+          <button
+            type="button"
+            onClick={() => setExpanded(true)}
+            className="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs text-neutral-300 hover:border-neutral-600 hover:bg-neutral-700"
+          >
+            残り {hidden} 行を表示
+          </button>
+          <p id={hiddenNoticeId} className="text-[11px] text-amber-300">
+            未表示の {hidden} 行を含め、全 {totalLines} 行の差分が適用されます。
+          </p>
+        </>
       )}
 
       <div className="flex gap-2">
         <button
           onClick={onApply}
           disabled={busy}
+          aria-describedby={hidden > 0 ? hiddenNoticeId : undefined}
           className="flex-1 rounded-md bg-accent-600 py-1.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-accent-500 disabled:opacity-50"
         >
-          承認して適用
+          {hidden > 0
+            ? `全 ${totalLines} 行を承認して適用（うち ${hidden} 行は未表示）`
+            : "承認して適用"}
         </button>
         <button
           onClick={onReject}

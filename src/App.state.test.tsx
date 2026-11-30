@@ -14,11 +14,13 @@ vi.mock("./lib/api", () => ({
 
 let chatMounts = 0;
 vi.mock("./components/ProjectBar.tsx", () => ({
-  ProjectBar: ({ info, setBusy }: any) => (
+  ProjectBar: ({ info, setBusy, onInfo }: any) => (
     <section>
       <div>bar-root:{info?.root ?? "none"}</div>
       <button onClick={() => setBusy(true)}>set-busy</button>
       <button onClick={() => setBusy(false)}>unset-busy</button>
+      <button onClick={() => onInfo({ ...infoB })}>open-b</button>
+      <button onClick={() => onInfo(null)}>stop-project</button>
     </section>
   ),
 }));
@@ -38,7 +40,12 @@ vi.mock("./components/Chat.tsx", () => ({
   },
 }));
 vi.mock("./components/GitPanel.tsx", () => ({
-  GitPanel: ({ info }: any) => <div>git-root:{info?.root ?? "none"}</div>,
+  GitPanel: ({ info, projectBusy }: any) => (
+    <div>
+      <div>git-root:{info?.root ?? "none"}</div>
+      <div>git-busy:{String(Boolean(projectBusy))}</div>
+    </div>
+  ),
 }));
 vi.mock("./components/HistoryPanel.tsx", () => ({ HistoryPanel: () => null }));
 vi.mock("./components/StatusPanel.tsx", () => ({
@@ -58,6 +65,13 @@ const info: ProjectInfo = {
   targetPortBefore: 5173,
   targetPortAfter: 5173,
   gitMode: "worktree",
+};
+const infoB: ProjectInfo = {
+  ...info,
+  root: "/b",
+  name: "b",
+  beforeProxyPort: 6274,
+  afterProxyPort: 6275,
 };
 const resp = (i: ProjectInfo | null) => ({ info: i, hasKey: true, logs: [], undoDepth: 0 });
 
@@ -112,8 +126,9 @@ describe("App status polling is the single source of project info", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000);
     });
-    expect(screen.getByText("git-root:/a")).not.toBeNull();
+    expect(screen.getByText(/git-root:\/a/)).not.toBeNull();
     expect(screen.getByText(/project-busy:true/)).not.toBeNull();
+    expect(screen.getByText(/git-busy:true/)).not.toBeNull();
   });
 
   it("shows offline in the status panel when polling fails", async () => {
@@ -152,5 +167,90 @@ describe("App status polling is the single source of project info", () => {
       await vi.advanceTimersByTimeAsync(12000);
     });
     expect(api.status).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps B displayed when a poll started for A resolves after switching to B and clearing busy", async () => {
+    let resolvePollA!: (v: ReturnType<typeof resp>) => void;
+    vi.mocked(api.status)
+      .mockResolvedValueOnce(resp(info))
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolvePollA = resolve;
+        })
+      );
+    render(<App />);
+    await act(async () => {});
+    expect(screen.getByText("git-root:/a")).not.toBeNull();
+
+    // A のポーリングが開始され応答保留中
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+
+    // B を開き終えて busy 解除
+    await act(async () => {
+      screen.getByText("set-busy").click();
+    });
+    await act(async () => {
+      screen.getByText("open-b").click();
+      screen.getByText("unset-busy").click();
+    });
+    expect(screen.getByText("git-root:/b")).not.toBeNull();
+
+    // 保留されていた A のポーリング応答が後から返っても B のまま
+    await act(async () => {
+      resolvePollA(resp(info));
+    });
+    expect(screen.getByText("git-root:/b")).not.toBeNull();
+    expect(screen.getByText("bar-root:/b")).not.toBeNull();
+  });
+
+  it("keeps B displayed when the initial status resolves with A after a later poll already applied B", async () => {
+    let resolveInitialA!: (v: ReturnType<typeof resp>) => void;
+    vi.mocked(api.status)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveInitialA = resolve;
+        })
+      )
+      .mockResolvedValueOnce(resp(infoB));
+
+    render(<App />);
+    // 初回取得を 3 秒超保留 → 定期取得で B を表示
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(screen.getByText("git-root:/b")).not.toBeNull();
+
+    // 初回取得の A が後から返っても B のまま
+    await act(async () => {
+      resolveInitialA(resp(info));
+    });
+    expect(screen.getByText("git-root:/b")).not.toBeNull();
+    expect(screen.getByText("bar-root:/b")).not.toBeNull();
+  });
+
+  it("prunes other project instruction drafts on switch and clears all on stop", async () => {
+    sessionStorage.clear();
+    sessionStorage.setItem("uim:draft:instruction:/a", "draft A");
+    sessionStorage.setItem("uim:draft:instruction:/stale", "stale");
+    vi.mocked(api.status).mockResolvedValue(resp(info));
+
+    render(<App />);
+    await act(async () => {});
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBe("draft A");
+    expect(sessionStorage.getItem("uim:draft:instruction:/stale")).toBeNull();
+
+    await act(async () => {
+      screen.getByText("open-b").click();
+    });
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBeNull();
+
+    sessionStorage.setItem("uim:draft:instruction:/b", "draft B");
+    await act(async () => {
+      screen.getByText("stop-project").click();
+    });
+    expect(sessionStorage.getItem("uim:draft:instruction:/b")).toBeNull();
+    sessionStorage.clear();
   });
 });

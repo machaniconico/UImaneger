@@ -80,4 +80,22 @@ describe("GitPanel project switch during commit", () => {
     });
     expect(screen.queryByText("A のエラー")).toBeNull();
   });
+
+  it("disables commit input, commit button, and refresh button while projectBusy is true", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<GitPanel info={infoA} projectBusy={false} />);
+    const input = () => screen.getByLabelText("Commit message") as HTMLInputElement;
+    const commitBtn = () => screen.getByRole("button", { name: "Commit" }) as HTMLButtonElement;
+    const refreshBtn = () => screen.getByRole("button", { name: "更新" }) as HTMLButtonElement;
+
+    await waitFor(() => expect(input().disabled).toBe(false));
+    await user.type(input(), "msg A");
+    expect(commitBtn().disabled).toBe(false);
+    expect(refreshBtn().disabled).toBe(false);
+
+    rerender(<GitPanel info={infoA} projectBusy={true} />);
+    expect(input().disabled).toBe(true);
+    expect(commitBtn().disabled).toBe(true);
+    expect(refreshBtn().disabled).toBe(true);
+  });
 });

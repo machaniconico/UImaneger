@@ -28,28 +28,22 @@ describe("ProjectBar draft", () => {
     vi.restoreAllMocks();
   });
 
-  it("restores the path and run command after a reload (remount)", async () => {
+  it("does not write path, authenticated clone URL, or run command to sessionStorage", async () => {
     const user = userEvent.setup();
     const first = render(<ProjectBar {...props} />);
-    await user.type(screen.getByLabelText("ローカルパスまたはGitリポジトリURL"), "/work/app");
+    const pathInput = screen.getByLabelText("ローカルパスまたはGitリポジトリURL");
+    await user.type(pathInput, "/work/secret-app");
+    expect(sessionStorage.length).toBe(0);
+
+    await user.clear(pathInput);
+    await user.type(pathInput, "https://user:token@example.com/org/repo.git");
     await user.click(screen.getByText("起動設定"));
-    await user.type(screen.getByLabelText("起動コマンド"), "npm run dev");
+    await user.type(screen.getByLabelText("起動コマンド"), "API_KEY=secret npm run dev");
+    expect(sessionStorage.length).toBe(0);
+
     first.unmount();
     render(<ProjectBar {...props} />);
-    expect((screen.getByLabelText("ローカルパスまたはGitリポジトリURL") as HTMLInputElement).value).toBe("/work/app");
-    expect((screen.getByLabelText("起動コマンド") as HTMLInputElement).value).toBe("npm run dev");
-  });
-
-  it("still works when sessionStorage throws", async () => {
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new Error("denied");
-    });
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new Error("denied");
-    });
-    const user = userEvent.setup();
-    render(<ProjectBar {...props} />);
-    await user.type(screen.getByLabelText("ローカルパスまたはGitリポジトリURL"), "/x");
-    expect((screen.getByLabelText("ローカルパスまたはGitリポジトリURL") as HTMLInputElement).value).toBe("/x");
+    expect((screen.getByLabelText("ローカルパスまたはGitリポジトリURL") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("起動コマンド") as HTMLInputElement).value).toBe("");
   });
 });

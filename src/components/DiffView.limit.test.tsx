@@ -28,4 +28,21 @@ describe("DiffView large diffs", () => {
     render(<DiffView diff="+a" relFile={f} onApply={() => {}} onReject={() => {}} />);
     expect(screen.getByTitle(f)).not.toBeNull();
   });
+
+  it("clarifies full-diff apply in button label and aria-describedby while collapsed, and restores normal label after expanding", async () => {
+    render(<DiffView diff={big} onApply={() => {}} onReject={() => {}} />);
+    const collapsedApply = screen.getByRole("button", {
+      name: "全 1000 行を承認して適用（うち 600 行は未表示）",
+    });
+    const describedBy = collapsedApply.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    const note = document.getElementById(describedBy!);
+    expect(note).not.toBeNull();
+    expect(note?.textContent).toContain("600");
+    expect(note?.textContent).toContain("1000");
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "残り 600 行を表示" }));
+    const expandedApply = screen.getByRole("button", { name: "承認して適用" });
+    expect(expandedApply.getAttribute("aria-describedby")).toBeNull();
+  });
 });

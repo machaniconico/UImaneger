@@ -139,18 +139,33 @@ describe("Chat instruction draft", () => {
     expect((screen.getByRole("textbox", { name: "編集指示" }) as HTMLTextAreaElement).value).toBe("下書き");
   });
 
-  it("does not leak a draft into another project and clears it after sending", async () => {
+  it("isolates drafts per project and removes other project keys on switch", async () => {
     const user = userEvent.setup();
-    vi.mocked(api.editStream).mockResolvedValue(proposal);
     const first = render(<Chat selected={descriptor} hasKey={true} root="/a" />);
-    await user.type(screen.getByRole("textbox", { name: "編集指示" }), "下書き");
+    await user.type(screen.getByRole("textbox", { name: "編集指示" }), "下書きA");
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBe("下書きA");
     first.unmount();
+
     render(<Chat selected={descriptor} hasKey={true} root="/b" />);
     expect((screen.getByRole("textbox", { name: "編集指示" }) as HTMLTextAreaElement).value).toBe("");
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBeNull();
+    await user.type(screen.getByRole("textbox", { name: "編集指示" }), "下書きB");
+    expect(sessionStorage.getItem("uim:draft:instruction:/b")).toBe("下書きB");
     cleanup();
+
     render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    expect((screen.getByRole("textbox", { name: "編集指示" }) as HTMLTextAreaElement).value).toBe("");
+    expect(sessionStorage.getItem("uim:draft:instruction:/b")).toBeNull();
+  });
+
+  it("clears the instruction draft after sending", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.editStream).mockResolvedValue(proposal);
+    render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    await user.type(screen.getByRole("textbox", { name: "編集指示" }), "下書き");
     await user.click(screen.getByRole("button", { name: /差分を生成/ }));
     await screen.findByRole("button", { name: "承認して適用" });
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBeNull();
     cleanup();
     render(<Chat selected={descriptor} hasKey={true} root="/a" />);
     expect((screen.getByRole("textbox", { name: "編集指示" }) as HTMLTextAreaElement).value).toBe("");

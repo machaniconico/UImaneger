@@ -134,9 +134,34 @@ test("keeps the instruction box and apply controls reachable in a short, narrow 
   await page.goto(app.url);
   await expect(page.getByText("API key OK", { exact: true }).first()).toBeVisible();
 
+  const before = page.frameLocator('iframe[title="編集前プレビュー"]');
+  const liveIframe = page.locator('iframe[title="変更後プレビュー"]');
+  const live = page.frameLocator('iframe[title="変更後プレビュー"]');
+  const log = page.getByRole("log");
   const input = page.getByRole("textbox", { name: "編集指示" });
   const generate = page.getByRole("button", { name: /^差分を生成/ });
-  // 側パネルは縦スクロールで届く。指示入力と生成ボタンが操作可能な位置に出せること
+  const apply = page.getByRole("button", { name: "承認して適用" });
+
+  // プロジェクトを開き、狭い幅でもプレビューを潰さず横スクロールで右プレビュー(iframe)に届くこと
+  await page.getByRole("textbox", { name: "ローカルパスまたはGitリポジトリURL" }).fill(app.sample);
+  await page.getByRole("button", { name: "開く", exact: true }).click();
+  await expect(page.getByText("sample-app · Vite", { exact: true })).toBeVisible();
+
+  const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+  expect(scrollWidth).toBeGreaterThanOrEqual(1000);
+  await liveIframe.scrollIntoViewIfNeeded();
+  await expect(liveIframe).toBeInViewport();
+  const liveBox = await liveIframe.boundingBox();
+  expect(liveBox?.width ?? 0).toBeGreaterThan(200);
+  await expect(live.getByRole("heading", { name: originalHeading, exact: true })).toBeVisible();
+
+  // 要素を選択し、側パネルは縦スクロールで指示入力と生成ボタンに届くこと
+  const selectBtn = page.getByRole("button", { name: "要素を選択" });
+  await selectBtn.scrollIntoViewIfNeeded();
+  await selectBtn.click();
+  await before.getByRole("heading", { name: originalHeading, exact: true }).click();
+  await expect(input).toBeEnabled();
+
   await input.scrollIntoViewIfNeeded();
   await generate.scrollIntoViewIfNeeded();
   await expect(input).toBeInViewport();
@@ -144,7 +169,16 @@ test("keeps the instruction box and apply controls reachable in a short, narrow 
   const box = await input.boundingBox();
   expect(box?.height ?? 0).toBeGreaterThan(30);
 
-  // 狭い幅でもプレビューを潰さず、横スクロールで届く
-  const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
-  expect(scrollWidth).toBeGreaterThanOrEqual(1000);
+  // 実際に差分生成→適用ボタンを押して適用まで完了できること
+  await input.fill(instruction);
+  await generate.click();
+  await expect(log.getByText("差分の準備ができました。承認または却下してください。")).toBeVisible();
+  await apply.scrollIntoViewIfNeeded();
+  await expect(apply).toBeInViewport();
+  await apply.click();
+  await expect(log.getByText(`✓ ${relFile} に適用しました`, { exact: true })).toBeVisible();
+  expect(await readFile(app.file, "utf8")).toBe(app.edited);
+
+  await liveIframe.scrollIntoViewIfNeeded();
+  await expect(live.getByRole("heading", { name: editedHeading, exact: true })).toBeVisible();
 });

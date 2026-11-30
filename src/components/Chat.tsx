@@ -5,7 +5,12 @@ import type {
   EditProposal,
 } from "../lib/types.ts";
 import { api, getErrorMessage } from "../lib/api.ts";
-import { readDraft, writeDraft } from "../lib/draft.ts";
+import {
+  instructionDraftKey,
+  pruneInstructionDrafts,
+  readDraft,
+  writeDraft,
+} from "../lib/draft.ts";
 import type { EditModel } from "../lib/api.ts";
 import { DiffView } from "./DiffView.tsx";
 import { Candidates } from "./Candidates.tsx";
@@ -49,8 +54,10 @@ export function Chat({
   projectBusy = false,
   root = "",
 }: Props) {
-  const draftKey = `uim:draft:instruction:${root}`;
-  const [instruction, setInstruction] = useState(() => readDraft(draftKey));
+  const draftKey = root ? instructionDraftKey(root) : "";
+  const [instruction, setInstruction] = useState(() =>
+    draftKey ? readDraft(draftKey) : ""
+  );
   // unmount(= プロジェクト切替)後に届いた応答で状態・イベントを動かさない
   const aliveRef = useRef(true);
   useEffect(() => {
@@ -59,7 +66,12 @@ export function Chat({
       aliveRef.current = false;
     };
   }, []);
-  useEffect(() => writeDraft(draftKey, instruction), [draftKey, instruction]);
+  useEffect(() => {
+    if (root) pruneInstructionDrafts(root);
+  }, [root]);
+  useEffect(() => {
+    if (draftKey) writeDraft(draftKey, instruction);
+  }, [draftKey, instruction]);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [busy, setBusy] = useState(false);
   const [proposal, setProposal] = useState<EditProposal | null>(null);
