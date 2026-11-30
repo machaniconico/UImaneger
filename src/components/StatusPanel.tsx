@@ -1,5 +1,4 @@
-import { useEffect, useState } from "react";
-import { api, type StatusResp } from "../lib/api.ts";
+import type { StatusResp } from "../lib/api.ts";
 
 /** エラーログを分類して分かりやすい日本語ヒントにする。 */
 function classify(logs: string[]): string | null {
@@ -16,41 +15,14 @@ function classify(logs: string[]): string | null {
   return null;
 }
 
-export function StatusPanel() {
-  const [st, setSt] = useState<StatusResp | null>(null);
-  // 取得に失敗している間は古い running / API key OK を出さない。復旧は次のポーリングで自動で戻る
-  const [offline, setOffline] = useState(false);
+interface Props {
+  /** App が 3 秒ごとに取得して保持する最新ステータス(取得は App 1 か所) */
+  status: StatusResp | null;
+  /** 取得に失敗している間は古い running / API key OK を出さない */
+  offline: boolean;
+}
 
-  useEffect(() => {
-    let alive = true;
-    // 前回の取得が未完了(api 側の 10 秒タイムアウト待ち)の間は次を発行しない。
-    // 未完了 GET の積み上がりと、応答順の逆転で古い成功が新しい失敗を消すのを防ぐ
-    let inFlight = false;
-    const tick = () => {
-      if (inFlight) return;
-      inFlight = true;
-      api
-        .status()
-        .then((s) => {
-          if (!alive) return;
-          setSt(s);
-          setOffline(false);
-        })
-        .catch(() => {
-          if (alive) setOffline(true);
-        })
-        .finally(() => {
-          inFlight = false;
-        });
-    };
-    tick();
-    const t = setInterval(tick, 3000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, []);
-
+export function StatusPanel({ status: st, offline }: Props) {
   const info = offline ? null : st?.info;
   const logs = offline ? [] : st?.logs ?? [];
   const hint = classify(logs);
