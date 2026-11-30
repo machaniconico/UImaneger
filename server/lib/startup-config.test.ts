@@ -72,6 +72,23 @@ describe("validateStartupConfig", () => {
     ]);
     expect(denied.ok).toBe(false);
   });
+  it("末尾ドット付き FQDN (例: dev.example.com.) を許可し末尾ドットを保持したまま解決に渡す", async () => {
+    const r = v({ UIM_HOST: "dev.example.com." });
+    expect(r.errors).toEqual([]);
+    expect(r.host).toBe("dev.example.com.");
+
+    let lookedUp = "";
+    const res = await resolveBindHost("dev.example.com.", false, async (h) => {
+      lookedUp = h;
+      return [{ address: "127.0.0.1", family: 4 }];
+    });
+    expect(lookedUp).toBe("dev.example.com.");
+    expect(res).toEqual({ ok: true, address: "127.0.0.1", isLoopback: true });
+
+    expect(v({ UIM_HOST: "." }).errors).toHaveLength(1);
+    expect(v({ UIM_HOST: ".." }).errors).toHaveLength(1);
+    expect(v({ UIM_HOST: "dev..example.com." }).errors).toHaveLength(1);
+  });
   it("UIM_ALLOW_REMOTE=' 1 ' のように前後空白がある値は許可しない (項目6)", () => {
     const r = v({ UIM_HOST: "192.168.1.5", UIM_ALLOW_REMOTE: " 1 " });
     expect(r.errors).toHaveLength(1);

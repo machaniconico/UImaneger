@@ -31,6 +31,7 @@ afterEach(() => {
 
 const ID: ProcessIdentity = { startTime: "100", cmdline: "node vite --port 3000" };
 const SERVER_ID: ProcessIdentity = { startTime: "10", cmdline: "node server/index.ts" };
+const BOOT_ID = "test-boot-1";
 function fakeDeps(live: Record<number, ProcessIdentity | null>) {
   const killed: number[] = [];
   const warnings: string[] = [];
@@ -40,6 +41,8 @@ function fakeDeps(live: Record<number, ProcessIdentity | null>) {
     deps: {
       dir,
       selfPid: 1,
+      readBootId: () => BOOT_ID,
+      hasGroupDescendants: () => false,
       readIdentity: (pid: number) => live[pid] ?? null,
       kill: (pid: number) => void killed.push(pid),
       warn: (m: string) => void warnings.push(m),
@@ -174,7 +177,7 @@ describe.skipIf(process.platform === "win32")("孤児 dev server の掃除", () 
     const file = join(dir, "uim-child-400-500.json");
     writeFileSync(
       file,
-      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", child: ID }),
+      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", bootId: BOOT_ID, child: ID }),
       { mode: 0o600 }
     );
     chmodSync(file, 0o666);
@@ -187,7 +190,7 @@ describe.skipIf(process.platform === "win32")("孤児 dev server の掃除", () 
     const file = join(dir, "uim-child-400-500.json");
     writeFileSync(
       file,
-      JSON.stringify({ pid: 500, pgid: 999, serverPid: 400, serverStart: "10", child: ID }),
+      JSON.stringify({ pid: 500, pgid: 999, serverPid: 400, serverStart: "10", bootId: BOOT_ID, child: ID }),
       { mode: 0o600 }
     );
     const f = fakeDeps({ 500: ID });
@@ -199,7 +202,7 @@ describe.skipIf(process.platform === "win32")("孤児 dev server の掃除", () 
     const file = join(dir, "uim-child-400-500.json");
     writeFileSync(
       file,
-      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: null, child: ID }),
+      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: null, bootId: BOOT_ID, child: ID }),
       { mode: 0o600 }
     );
     const f = fakeDeps({ 500: ID });
@@ -212,13 +215,14 @@ describe.skipIf(process.platform === "win32")("孤児 dev server の掃除", () 
     const file = join(dir, "uim-child-400-500.json");
     writeFileSync(
       file,
-      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", child: ID }),
+      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", bootId: BOOT_ID, child: ID }),
       { mode: 0o600 }
     );
     const killed: number[] = [];
     reapOrphanedChildren({
       dir,
       selfPid: 1,
+      readBootId: () => BOOT_ID,
       probeProcess: (p) =>
         p === 400 ? { status: "unknown" } : p === 500 ? { status: "alive", identity: ID } : { status: "dead" },
       kill: (pid) => void killed.push(pid),
@@ -232,7 +236,7 @@ describe.skipIf(process.platform === "win32")("孤児 dev server の掃除", () 
     const file = join(dir, "uim-child-400-500.json");
     writeFileSync(
       file,
-      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", child: ID }),
+      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", bootId: BOOT_ID, child: ID }),
       { mode: 0o600 }
     );
     const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
@@ -243,6 +247,7 @@ describe.skipIf(process.platform === "win32")("孤児 dev server の掃除", () 
       const r = reapOrphanedChildren({
         dir,
         selfPid: 1,
+        readBootId: () => BOOT_ID,
         readIdentity: (p) => (p === 500 ? ID : null),
         warn: (m) => void warnings.push(m),
       });
@@ -259,7 +264,7 @@ describe.skipIf(process.platform === "win32")("孤児 dev server の掃除", () 
     const file = join(dir, "uim-child-400-500.json");
     writeFileSync(
       file,
-      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", child: ID }),
+      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", bootId: BOOT_ID, child: ID }),
       { mode: 0o600 }
     );
     let childCalls = 0;
@@ -268,6 +273,7 @@ describe.skipIf(process.platform === "win32")("孤児 dev server の掃除", () 
     reapOrphanedChildren({
       dir,
       selfPid: 1,
+      readBootId: () => BOOT_ID,
       readIdentity: (p) => {
         if (p !== 500) return null;
         childCalls += 1;
@@ -278,6 +284,48 @@ describe.skipIf(process.platform === "win32")("孤児 dev server の掃除", () 
     });
     expect(killed).toEqual([]);
     expect(warnings.length).toBeGreaterThan(0);
+  });
+
+  it("bootId が異なるまたは欠落している記録は PID を調べず kill せず削除だけ行う (bootId検証)", () => {
+    writeFileSync(
+      join(dir, "uim-child-400-500.json"),
+      JSON.stringify({
+        pid: 500,
+        pgid: 500,
+        serverPid: 400,
+        serverStart: "10",
+        bootId: "old-boot",
+        child: ID,
+      }),
+      { mode: 0o600 }
+    );
+    writeFileSync(
+      join(dir, "uim-child-400-501.json"),
+      JSON.stringify({
+        pid: 501,
+        pgid: 501,
+        serverPid: 400,
+        serverStart: "10",
+        child: ID,
+      }),
+      { mode: 0o600 }
+    );
+    const probed: number[] = [];
+    const killed: number[] = [];
+    reapOrphanedChildren({
+      dir,
+      selfPid: 1,
+      readBootId: () => "current-boot",
+      readIdentity: (p) => {
+        probed.push(p);
+        return p === 500 || p === 501 ? ID : null;
+      },
+      kill: (pid) => void killed.push(pid),
+      warn: () => {},
+    });
+    expect(killed).toEqual([]);
+    expect(probed).toEqual([]);
+    expect(records()).toEqual([]);
   });
 });
 
@@ -476,4 +524,77 @@ describe.skipIf(process.platform === "win32")("実プロセスでの確認", () 
       }
     }
   });
+
+  it.skipIf(process.platform !== "linux")(
+    "ランチャー(グループ先頭)が先に終了しても同一グループに残った子孫を回収する",
+    async () => {
+      const parent = spawnSleeper();
+      // detached な sh が sleep 60 を同一プロセスグループでバックグラウンド起動し、sh 自身は READY 後に終了する
+      const launcher = spawn(
+        "sh",
+        ["-c", "sleep 60 </dev/null >/dev/null 2>&1 & echo GRANDCHILD:$!; sleep 0.2"],
+        { detached: true, stdio: ["ignore", "pipe", "ignore"] }
+      );
+      launcher.unref();
+      const parentPid = parent.pid!;
+      const launcherPid = launcher.pid!;
+      let grandchildPid = 0;
+      try {
+        let stdout = "";
+        await new Promise<void>((res) => {
+          launcher.stdout!.on("data", (d) => {
+            stdout += d.toString();
+            const m = stdout.match(/GRANDCHILD:(\d+)/);
+            if (m) {
+              grandchildPid = Number(m[1]);
+              res();
+            }
+          });
+        });
+        // ランチャー生存中に記録
+        recordChild(launcherPid, { dir, selfPid: parentPid });
+
+        // ランチャー(グループ先頭)の終了を待つ
+        await new Promise((r) => launcher.on("exit", r));
+        expect(readProcessIdentity(launcherPid)).toBeNull();
+        expect(alive(grandchildPid)).toBe(true);
+
+        // 親を SIGKILL で終了させる
+        process.kill(-parentPid, "SIGKILL");
+        await new Promise((r) => parent.on("exit", r));
+
+        // 記録の child.startTime より前に起動したプロセス(無関係)とみなされる場合は kill しない
+        const recFile = join(dir, records()[0]);
+        const origRec = JSON.parse(readFileSync(recFile, "utf8"));
+        writeFileSync(
+          recFile,
+          JSON.stringify({ ...origRec, child: { ...origRec.child, startTime: "999999999999999" } }),
+          { mode: 0o600 }
+        );
+        const skipped = reapOrphanedChildren({ dir, selfPid: process.pid, warn: () => {} });
+        expect(skipped.killed).toEqual([]);
+        expect(alive(grandchildPid)).toBe(true);
+
+        // 正しい記録を戻せば、ランチャー不在でも同一グループの検証済み子孫を回収する
+        writeFileSync(recFile, JSON.stringify(origRec), { mode: 0o600 });
+        const r = reapOrphanedChildren({ dir, selfPid: process.pid, warn: () => {} });
+        expect(r.killed).toEqual([launcherPid]);
+        await new Promise((r) => setTimeout(r, 300));
+        expect(readProcessIdentity(grandchildPid)).toBeNull();
+      } finally {
+        for (const target of [parentPid, launcherPid, grandchildPid]) {
+          if (!target) continue;
+          try {
+            process.kill(-target, "SIGKILL");
+          } catch {
+            try {
+              process.kill(target, "SIGKILL");
+            } catch {
+              // 既に終了
+            }
+          }
+        }
+      }
+    }
+  );
 });

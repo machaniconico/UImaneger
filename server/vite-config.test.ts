@@ -83,6 +83,22 @@ describe("vite.config.ts", () => {
     }
   });
 
+  it("anchors default .env lookup to the repository root regardless of process.cwd()", () => {
+    const outsideDir = mkdtempSync(join(tmpdir(), "uim-vite-outside-"));
+    const prevCwd = process.cwd();
+    try {
+      writeFileSync(join(outsideDir, ".env"), "UIM_CLIENT_PORT=5999\nUIM_SERVER_PORT=5998\n");
+      process.chdir(outsideDir);
+      // cwd にある .env ではなくリポジトリ直下の .env を参照する
+      const ports = resolveDevPorts({});
+      expect(ports.clientPort).not.toBe(5999);
+      expect(ports.serverPort).not.toBe(5998);
+    } finally {
+      process.chdir(prevCwd);
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
   it("lets the API reject foo.localhost through the running Vite proxy", async () => {
     const app = createApp({ production: false, useLogger: false });
     const api = http.createServer(getRequestListener(app.fetch));

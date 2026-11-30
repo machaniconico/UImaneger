@@ -70,12 +70,16 @@ export function validateStartupConfig(
   if (/^[\d.]+$/.test(host) && isIP(host) !== 4) {
     hostValid = false;
     errors.push(`[UImaneger] UIM_HOST が不正な IPv4 アドレスです: ${safeHost}`);
-  } else if (
-    isIP(host) === 0 &&
-    !/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(host)
-  ) {
-    hostValid = false;
-    errors.push(`[UImaneger] UIM_HOST に使えない文字が含まれています: ${safeHost}`);
+  } else if (isIP(host) === 0) {
+    // 末尾ドット 1 つ付きの FQDN (例: dev.example.com.) を許可する(連続ドット・単体ドットは不可)。
+    const base = host.endsWith(".") ? host.slice(0, -1) : host;
+    if (
+      !/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(base) ||
+      base.includes("..")
+    ) {
+      hostValid = false;
+      errors.push(`[UImaneger] UIM_HOST に使えない文字が含まれています: ${safeHost}`);
+    }
   }
 
   const allowRemote = source.UIM_ALLOW_REMOTE === "1";

@@ -57,7 +57,13 @@ import {
 } from "../lib/package-manager.ts";
 
 const pExecFile = promisify(execFile);
-export const api = new Hono();
+export type ApiAppEnv = {
+  Variables: {
+    resolvedBindHost?: string;
+  };
+};
+
+export const api = new Hono<ApiAppEnv>();
 
 // --- diff提案フロー の メモリストア (プロセス内) ---
 type Confidence = "high" | "medium" | "low";
@@ -405,13 +411,6 @@ export function isTrustedRunCommandHost(
 
 export { isLoopbackBindHost };
 
-let resolvedBindHost: string | undefined;
-
-/** 起動時に DNS 解決した実際の bind アドレスを設定する(未設定時は UIM_HOST にフォールバック)。 */
-export function setResolvedBindHost(host: string | undefined): void {
-  resolvedBindHost = host;
-}
-
 function normalizeRunCommand(
   value: unknown
 ):
@@ -455,8 +454,11 @@ function normalizeInstruction(
   return { ok: true, instruction };
 }
 
-function runCommandAccessAllowed(host: string | undefined): boolean {
-  return isLoopbackBindHost(resolvedBindHost ?? process.env.UIM_HOST) && isTrustedRunCommandHost(host);
+function runCommandAccessAllowed(
+  host: string | undefined,
+  bindHost?: string
+): boolean {
+  return isLoopbackBindHost(bindHost ?? process.env.UIM_HOST) && isTrustedRunCommandHost(host);
 }
 
 function cloneDirectoryName(repo: string): string {
@@ -837,7 +839,7 @@ api.post("/project/open", async (c) => {
     return c.json({ error: normalizedCommand.error }, 400);
   }
   const runCommand = normalizedCommand.command;
-  if (runCommand && !runCommandAccessAllowed(c.req.header("host"))) {
+  if (runCommand && !runCommandAccessAllowed(c.req.header("host"), c.get("resolvedBindHost"))) {
     return c.json(
       { error: "runCommand の実行にはローカルからのアクセスが必要です" },
       403
@@ -875,7 +877,7 @@ api.post("/project/clone", async (c) => {
     return c.json({ error: normalizedCommand.error }, 400);
   }
   const runCommand = normalizedCommand.command;
-  if (runCommand && !runCommandAccessAllowed(c.req.header("host"))) {
+  if (runCommand && !runCommandAccessAllowed(c.req.header("host"), c.get("resolvedBindHost"))) {
     return c.json(
       { error: "runCommand の実行にはローカルからのアクセスが必要です" },
       403

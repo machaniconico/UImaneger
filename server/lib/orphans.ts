@@ -16,6 +16,7 @@ import {
   readlinkSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,6 +39,7 @@ interface OrphanRecord {
   pgid: number;
   serverPid: number;
   serverStart: string | null;
+  bootId?: string | null;
   child: ProcessIdentity | null;
 }
 
@@ -45,14 +47,76 @@ export interface OrphanDeps {
   dir?: string;
   selfPid?: number;
   platform?: NodeJS.Platform;
+  readBootId?: () => string | null;
   readIdentity?: (pid: number) => ProcessIdentity | null;
   probeProcess?: (pid: number) => ProcessProbe;
+  hasGroupDescendants?: (pgid: number, minStartTime: string) => boolean;
   kill?: (pid: number, pgid: number) => void;
   warn?: (message: string) => void;
 }
 
 const PREFIX = "uim-child-";
 const supported = (platform: NodeJS.Platform = process.platform) => platform !== "win32";
+
+/** 現在の OS ブート識別子を返す。取得不能なら null。 */
+export function readBootId(platform: NodeJS.Platform = process.platform): string | null {
+  if (platform === "linux") {
+    try {
+      const id = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      return id || null;
+    } catch {
+      return null;
+    }
+  }
+  if (platform !== "win32") {
+    try {
+      const r = spawnSync("sysctl", ["-n", "kern.boottime"], { encoding: "utf8" });
+      const id = r.status === 0 ? r.stdout.trim() : "";
+      return id || null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Linux でグループ先頭が終了済みのとき、自 UID 所有・同一 pgid・startTime >= minStartTime の
+ * 検証済み生存子孫プロセスが存在するかを /proc 走査で判定する。
+ */
+function defaultHasGroupDescendants(pgid: number, minStartTime: string): boolean {
+  if (process.platform !== "linux") return false;
+  if (!/^\d+$/.test(minStartTime)) return false;
+  const minStart = BigInt(minStartTime);
+  const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+  let entries: string[];
+  try {
+    entries = readdirSync("/proc");
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      if (myUid !== null) {
+        const st = statSync(`/proc/${entry}`);
+        if (st.uid !== myUid) continue;
+      }
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const paren = stat.lastIndexOf(")");
+      if (paren === -1) continue;
+      const rest = stat.slice(paren + 2).split(" ");
+      if (rest[0] === "Z" || rest[0] === "X") continue;
+      const pgrp = Number(rest[2]);
+      const startTime = rest[19];
+      if (pgrp !== pgid || !startTime || !/^\d+$/.test(startTime)) continue;
+      if (BigInt(startTime) >= minStart) return true;
+    } catch {
+      // 競合で消えたプロセスや読めないプロセスは無視
+    }
+  }
+  return false;
+}
 
 function defaultOrphanDir(): string {
   const uid = typeof process.getuid === "function" ? process.getuid() : "user";
@@ -184,6 +248,7 @@ export function recordChild(pid: number, deps: OrphanDeps = {}): void {
   if (!ensureSecureDir(dir, true)) return;
   const serverPid = deps.selfPid ?? process.pid;
   const probe = buildProbe(deps);
+  const getBootId = deps.readBootId ?? (() => readBootId(deps.platform));
   const serverRes = probe(serverPid);
   const childRes = probe(pid);
   const rec: OrphanRecord = {
@@ -191,6 +256,7 @@ export function recordChild(pid: number, deps: OrphanDeps = {}): void {
     pgid: pid,
     serverPid,
     serverStart: serverRes.status === "alive" ? serverRes.identity.startTime : null,
+    bootId: getBootId(),
     child: childRes.status === "alive" ? childRes.identity : null,
   };
   const tmpPath = join(dir, `.tmp-${serverPid}-${pid}-${randomBytes(6).toString("hex")}`);
@@ -239,6 +305,9 @@ export function reapOrphanedChildren(deps: OrphanDeps = {}): { killed: number[] 
   if (!ensureSecureDir(dir, false)) return { killed };
   const selfPid = deps.selfPid ?? process.pid;
   const probe = buildProbe(deps);
+  const getBootId = deps.readBootId ?? (() => readBootId(deps.platform));
+  const hasGroupDescendants = deps.hasGroupDescendants ?? defaultHasGroupDescendants;
+  const currentBootId = getBootId();
   const kill = deps.kill ?? defaultKill;
   const warn = deps.warn ?? ((m: string) => console.warn(m));
 
@@ -285,6 +354,12 @@ export function reapOrphanedChildren(deps: OrphanDeps = {}): { killed: number[] 
         continue;
       }
 
+      // 異なる OS ブートの記録・bootId 欠落・現在 bootId 取得不能時は PID を調べず記録だけ消す。
+      if (!currentBootId || typeof rec.bootId !== "string" || rec.bootId !== currentBootId) {
+        rmSync(file, { force: true });
+        continue;
+      }
+
       // 親(記録した server)が終了していると確認できた場合だけ対象にする。
       if (rec.serverPid === selfPid) continue;
       if (typeof rec.serverStart !== "string" || rec.serverStart.length === 0) continue;
@@ -294,7 +369,28 @@ export function reapOrphanedChildren(deps: OrphanDeps = {}): { killed: number[] 
 
       const live = probe(rec.pid);
       if (live.status === "dead") {
-        rmSync(file, { force: true }); // 既に終了済み
+        // 先頭(ランチャー)が先に終了して同一 pgid の子孫だけが残っている場合は、検証済み子孫がいるときだけグループ kill する。
+        if (
+          rec.pgid === rec.pid &&
+          rec.child?.startTime &&
+          hasGroupDescendants(rec.pgid, rec.child.startTime)
+        ) {
+          try {
+            kill(rec.pid, rec.pgid);
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code === "ESRCH") {
+              rmSync(file, { force: true });
+              continue;
+            }
+            warn(
+              `[UImaneger] 警告: 前回の孤児プロセスグループ(PGID ${rec.pgid})の終了に失敗しました: ${(e as Error).message}`
+            );
+            continue;
+          }
+          killed.push(rec.pid);
+          console.log(`[UImaneger] 前回の孤児プロセスグループ(PGID ${rec.pgid})を終了しました。`);
+        }
+        rmSync(file, { force: true }); // 既に終了済み、または子孫掃除完了
         continue;
       }
       if (live.status === "unknown") continue;
