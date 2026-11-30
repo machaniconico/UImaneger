@@ -106,6 +106,16 @@ export function hasInstalledDependencies(
   );
 }
 
+const WINDOWS_COMMAND_SHIMS = new Set([
+  "npm",
+  "npx",
+  "pnpm",
+  "pnpx",
+  "yarn",
+  "bun",
+  "bunx",
+]);
+
 function quoteCmdToken(token: string): string {
   if (/^[A-Za-z0-9_@+=:,./\\-]+$/.test(token)) return token;
   return `"${token.replace(/"/g, '""')}"`;
@@ -209,17 +219,17 @@ export function prepareCommandInvocation(
   if (options.shell) return { command, args, shell: true, detached };
 
   if (platform === "win32") {
-    const isBareCommand = !/[\\/]/.test(command);
-    const resolved = isBareCommand
-      ? resolveWindowsExecutable(command, options.env ?? process.env)
-      : null;
     // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 固定の拡張子照合で量指定子なし
-    const batchExecutable = resolved
-      ? resolved.isBatch
+    const isExplicitBatch = /\.(?:cmd|bat)$/i.test(command);
+    const isBareCommand = !/[\\/]/.test(command);
+    const resolved =
+      !isExplicitBatch && isBareCommand
+        ? resolveWindowsExecutable(command, options.env ?? process.env)
+        : null;
+    const batchExecutable = isExplicitBatch
+      ? command
+      : resolved?.isBatch
         ? resolved.path
-        : null
-      : !isBareCommand && /\.(?:cmd|bat)$/i.test(command)
-        ? command
         : null;
     if (batchExecutable) {
       assertCmdSafeArgs([batchExecutable, ...args]);
@@ -236,6 +246,9 @@ export function prepareCommandInvocation(
     // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 固定の拡張子照合で量指定子なし
     if (resolved && /\.(?:exe|com)$/i.test(resolved.path)) {
       return { command: resolved.path, args, shell: false, detached };
+    }
+    if (!resolved && isBareCommand && WINDOWS_COMMAND_SHIMS.has(command.toLowerCase())) {
+      throw new Error(`Windows の PATH 上にコマンドが見つかりません: ${command}`);
     }
   }
 
