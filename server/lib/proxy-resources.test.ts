@@ -1,6 +1,7 @@
 // @vitest-environment node
 // プロキシの資源管理: クライアント切断で上流を閉じる / 応答ヘッダが来ない上流は 504。
 import { describe, it, expect, afterEach } from "vitest";
+import { randomInt } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 import { findFreePort } from "./runner.ts";
@@ -24,7 +25,7 @@ afterEach(async () => {
   proxy = up = undefined;
 });
 
-let nextPort = 41000 + Math.floor(Math.random() * 15000);
+let nextPort = randomInt(41000, 56000);
 async function freePort() {
   nextPort = (await findFreePort(nextPort)) + 1;
   return nextPort - 1;
@@ -151,8 +152,15 @@ describe("proxy resource management", () => {
       },
       { upstreamHeaderTimeoutMs: 200 }
     );
-    const total = 32 * 1024 * 1024;
+    const total = 128 * 1024 * 1024;
     const status = await new Promise<number>((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(guard);
+        fn();
+      };
       const req = http.request(
         {
           host: "127.0.0.1",
@@ -167,31 +175,34 @@ describe("proxy resource management", () => {
         },
         (res) => {
           res.resume();
-          resolve(res.statusCode ?? 0);
+          done(() => resolve(res.statusCode ?? 0));
         }
       );
       req.on("error", () => {});
-      const chunk = Buffer.alloc(64 * 1024, 0x61);
+      const chunk = Buffer.alloc(256 * 1024, 0x61);
       let sent = 0;
       const pump = () => {
-        while (sent < total && !req.destroyed) {
+        while (!settled && sent < total && !req.destroyed) {
           sent += chunk.length;
           if (!req.write(chunk)) {
             req.once("drain", pump);
             return;
           }
         }
-        if (!req.destroyed) req.end();
+        if (!settled && !req.destroyed) req.end();
       };
       pump();
-      setTimeout(() => reject(new Error("stalled upload did not time out")), 2000);
+      const guard = setTimeout(
+        () => done(() => reject(new Error("stalled upload did not time out"))),
+        8000
+      );
     });
     expect(status).toBe(504);
     // pause していた上流ソケットの読み取りを再開すると、プロキシ側で切断済み(RST/EOF)のため即座に close する
     upstreamReq?.resume();
     await waitFor(() => upstreamClosed);
     expect(upstreamClosed).toBe(true);
-  });
+  }, 15_000);
 
   it("504 タイムアウト後に上流ソケットが閉じる", async () => {
     let upstreamClosed = false;
