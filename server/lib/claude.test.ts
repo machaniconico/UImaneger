@@ -124,6 +124,34 @@ describe("stripCodeFence", () => {
       "const ok = true;"
     );
   });
+
+  it("strips 4-backtick outer fence while preserving inner triple-backtick code blocks", () => {
+    const inner = [
+      "# Guide",
+      "",
+      "```ts",
+      "const x = 1;",
+      "```",
+      "",
+      "Footer text",
+    ].join("\n");
+    const wrapped = ["````markdown", inner, "````"].join("\n");
+
+    expect(stripCodeFence(wrapped)).toBe(inner);
+  });
+
+  it("strips outer fence when closing fence has more backticks than opening fence", () => {
+    const inner = "```ts\nconst a = 1;\n```";
+    const wrapped = `\`\`\`\`md\n${inner}\n\`\`\`\`\`\n`;
+
+    expect(stripCodeFence(wrapped)).toBe(inner);
+  });
+
+  it("extracts code when the opening fence is indented", () => {
+    const input =
+      "Here is the component:\n  ```tsx\nexport const A = () => <div/>;\n```";
+    expect(stripCodeFence(input)).toBe("export const A = () => <div/>;");
+  });
 });
 
 describe("complete", () => {

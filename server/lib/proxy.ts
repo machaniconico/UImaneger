@@ -131,9 +131,10 @@ function frameableDocumentType(contentType: string): boolean {
   return type === "text/html" || type === "application/xhtml+xml";
 }
 
-function addSelfSource(directive: string): string {
+function addSelfSource(directive: string, targetName?: string): string {
   const parts = directive.trim().split(/\s+/);
-  const name = parts.shift() || "script-src";
+  const parsedName = parts.shift() || "script-src";
+  const name = targetName ?? parsedName;
   const sources = parts.filter((part) => part.toLowerCase() !== "'none'");
   if (!sources.some((part) => part.toLowerCase() === "'self'")) {
     sources.push("'self'");
@@ -152,7 +153,7 @@ function rewriteCspPolicy(
     .filter(Boolean);
   let hasFrameAncestors = false;
   let hasScriptDirective = false;
-  let hasDefaultSource = false;
+  let defaultSrcDirective: string | null = null;
 
   const rewritten = directives.map((directive) => {
     const name = directive.split(/\s+/, 1)[0].toLowerCase();
@@ -165,12 +166,16 @@ function rewriteCspPolicy(
       hasScriptDirective = true;
       return addSelfSource(directive);
     }
-    if (name === "default-src") hasDefaultSource = true;
+    if (name === "default-src" && defaultSrcDirective === null) {
+      defaultSrcDirective = directive;
+    }
     return directive;
   });
 
   if (!hasFrameAncestors) rewritten.push(frameAncestors);
-  if (!hasScriptDirective && hasDefaultSource) rewritten.push("script-src 'self'");
+  if (allowInspector && !hasScriptDirective && defaultSrcDirective !== null) {
+    rewritten.push(addSelfSource(defaultSrcDirective, "script-src-elem"));
+  }
   return rewritten.join("; ");
 }
 
@@ -179,13 +184,16 @@ function rewriteCspHeader(
   frameAncestors: string,
   allowInspector: boolean
 ): string | string[] {
-  const rewrite = (policy: string): string =>
-    allowInspector
-      ? rewriteCspPolicy(policy, frameAncestors, true)
-      : policy
-          .split(",")
-          .map((part) => rewriteCspPolicy(part, frameAncestors, false))
-          .join(", ");
+  const rewrite = (headerValue: string): string => {
+    const policies = headerValue
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (policies.length === 0) return frameAncestors;
+    return policies
+      .map((part) => rewriteCspPolicy(part, frameAncestors, allowInspector))
+      .join(", ");
+  };
   if (Array.isArray(value)) return value.map(rewrite);
   if (typeof value === "string") return rewrite(value);
   return frameAncestors;
