@@ -668,11 +668,23 @@ export function startProxy(
         `[UImaneger] proxy upstream timeout (target :${targetPort}, ${headerTimeoutMs}ms)`
       );
       req.unpipe(proxyReq);
+      // 送信途中の未読バイトが残ったまま Connection: close すると、Windows では
+      // TCP RST が飛んでクライアントが 504 を読む前に ECONNRESET になりうる。
+      // 応答フラッシュ中は受信バッファを捨て、一定時間後にソケットを確実に閉じる。
+      req.resume();
       res.writeHead(504, {
         "content-type": "text/plain; charset=utf-8",
         connection: "close",
       });
-      res.end("UImaneger proxy: upstream did not respond in time");
+      res.end("UImaneger proxy: upstream did not respond in time", () => {
+        const clientSocket = res.socket;
+        if (!clientSocket || clientSocket.destroyed) return;
+        const closeTimer = setTimeout(() => {
+          if (!clientSocket.destroyed) clientSocket.destroy();
+        }, 500);
+        closeTimer.unref();
+        clientSocket.once("close", () => clearTimeout(closeTimer));
+      });
       proxyReq.socket?.resetAndDestroy();
       proxyReq.destroy();
     };

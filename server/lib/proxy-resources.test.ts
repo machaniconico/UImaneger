@@ -175,7 +175,9 @@ describe("proxy resource management", () => {
         },
         (res) => {
           res.resume();
-          done(() => resolve(res.statusCode ?? 0));
+          const code = res.statusCode ?? 0;
+          req.destroy();
+          done(() => resolve(code));
         }
       );
       req.on("error", () => {});
