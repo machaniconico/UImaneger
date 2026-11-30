@@ -235,16 +235,61 @@
     }
   }
 
-  function textWithBoundaries(el) {
-    var s = "";
-    if (!el || !el.childNodes) return s;
-    el.childNodes.forEach(function (n) {
-      s +=
-        n.nodeType === 3
-          ? n.textContent || ""
-          : " " + textWithBoundaries(n) + " ";
-    });
-    return s;
+  var SKIP_TEXT_TAGS = {
+    SCRIPT: true,
+    STYLE: true,
+    NOSCRIPT: true,
+    TEMPLATE: true,
+  };
+
+  function shouldSkipTextNode(n) {
+    if (!n || n.nodeType !== 1) return false;
+    var tag = n.nodeName ? n.nodeName.toUpperCase() : "";
+    if (SKIP_TEXT_TAGS[tag]) return true;
+    if (n.hasAttribute && n.hasAttribute("hidden")) return true;
+    if (n.getAttribute && n.getAttribute("aria-hidden") === "true") return true;
+    return false;
+  }
+
+  function textWithBoundaries(el, maxLen) {
+    if (!el || !el.childNodes) return "";
+    var limit = typeof maxLen === "number" && maxLen >= 0 ? maxLen : 256;
+    var parts = [];
+    var len = 0;
+
+    function walk(node) {
+      if (len >= limit || !node || !node.childNodes) return;
+      var children = node.childNodes;
+      for (var i = 0; i < children.length; i++) {
+        if (len >= limit) break;
+        var n = children[i];
+        if (n.nodeType === 3) {
+          var t = n.textContent || "";
+          if (t) {
+            var remain = limit - len;
+            if (t.length > remain) {
+              parts.push(t.slice(0, remain));
+              len = limit;
+              break;
+            }
+            parts.push(t);
+            len += t.length;
+          }
+        } else if (n.nodeType === 1) {
+          if (shouldSkipTextNode(n)) continue;
+          parts.push(" ");
+          len += 1;
+          walk(n);
+          if (len < limit) {
+            parts.push(" ");
+            len += 1;
+          }
+        }
+      }
+    }
+
+    walk(el);
+    return parts.join("");
   }
 
   // 層A含め全て失敗した時の DOM のみ最小 descriptor (payload 互換性を維持)

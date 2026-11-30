@@ -273,7 +273,11 @@ async function editStream(
     if (!res.body) {
       throw new Error("編集ストリームの応答本文を読み取れませんでした");
     }
-    return await readEditStream(res.body.getReader(), handlers, aborted, resetIdle);
+    try {
+      return await readEditStream(res.body.getReader(), handlers, aborted, resetIdle);
+    } catch (e) {
+      throw idleTimedOut || isAbortError(e) ? e : translateFetchError(e);
+    }
   } finally {
     clearTimeout(idleTimer);
     options.signal?.removeEventListener("abort", onAbort);

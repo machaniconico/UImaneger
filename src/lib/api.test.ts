@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, getErrorMessage } from "./api";
+import { SERVER_UNREACHABLE_MESSAGE } from "./network";
 import type { DomDescriptor } from "./types";
 
 describe("api client errors", () => {
@@ -210,6 +211,33 @@ describe("api.editStream", () => {
         { onStage: vi.fn(), onProgress: vi.fn() }
       )
     ).rejects.toThrow("最終結果を受信できませんでした");
+  });
+
+  it("ストリーム読取中のネットワーク断(TypeError)は接続できない旨の日本語エラーにする", async () => {
+    const encoder = new TextEncoder();
+    let reads = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (reads++ === 0) {
+          controller.enqueue(
+            encoder.encode('data: {"type":"stage","stage":"resolving"}\n\n')
+          );
+          return;
+        }
+        controller.error(new TypeError("network error"));
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(stream, { status: 200 }))
+    );
+
+    await expect(
+      api.editStream(
+        { descriptor, instruction: "赤くして" },
+        { onStage: vi.fn(), onProgress: vi.fn() }
+      )
+    ).rejects.toThrow(SERVER_UNREACHABLE_MESSAGE);
   });
 });
 
