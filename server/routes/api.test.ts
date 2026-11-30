@@ -62,17 +62,18 @@ const fsPromisesMock = vi.hoisted(() => ({
   unlink: vi.fn(),
 }));
 
-vi.mock("../lib/claude.ts", () => ({
-  complete: claudeMock.complete,
-  streamComplete: claudeMock.streamComplete,
-  hasKey: () => true,
-  stripCodeFence: (text: string) => {
-    const m = text.match(/```[a-zA-Z0-9_-]*[ \t]*\r?\n([\s\S]*?)^```/m);
-    if (!m) return text.trim();
-    return m[1].replace(/\r?\n$/, "");
-  },
-  TruncatedError: claudeMock.TruncatedError,
-}));
+vi.mock("../lib/claude.ts", async () => {
+  const actual = await vi.importActual<typeof import("../lib/claude.ts")>(
+    "../lib/claude.ts"
+  );
+  return {
+    complete: claudeMock.complete,
+    streamComplete: claudeMock.streamComplete,
+    hasKey: () => true,
+    stripCodeFence: actual.stripCodeFence,
+    TruncatedError: claudeMock.TruncatedError,
+  };
+});
 
 vi.mock("node:fs/promises", async () => {
   const actual = await vi.importActual<any>("node:fs/promises");
@@ -1607,6 +1608,143 @@ describe("edit proposal API", () => {
     });
     expect(applied.res.status).toBe(200);
     expect(readFileSync(filePath, "utf8")).toBe(`${originalContent}\n`);
+  });
+
+  it("preserves trailing LF newline when model returns a fenced code block", async () => {
+    const originalWithLf = `${originalContent}\n`;
+    const editedWithLf = `${editedContent}\n`;
+    writeFileSync(filePath, originalWithLf, "utf8");
+    claudeMock.complete.mockResolvedValueOnce(`\`\`\`tsx\n${editedContent}\n\`\`\``);
+
+    const { res, body } = await postJson<ProposalBody>("/api/edit/candidate", {
+      file: filePath,
+      line: 4,
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    });
+
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.diff).not.toContain("\\ No newline at end of file");
+    expect(__stores.proposalStore.get(body.proposalId)?.proposed).toBe(
+      editedWithLf
+    );
+
+    const applied = await postJson<{ ok: true }>("/api/edit/apply", {
+      proposalId: body.proposalId,
+    });
+    expect(applied.res.status).toBe(200);
+    expect(readFileSync(filePath, "utf8")).toBe(editedWithLf);
+  });
+
+  it("preserves trailing CRLF newline when model returns LF-normalized fenced code", async () => {
+    const originalWithCrLf = `${toCrLf(originalContent)}\r\n`;
+    const editedWithCrLf = `${toCrLf(editedContent)}\r\n`;
+    writeFileSync(filePath, originalWithCrLf, "utf8");
+    claudeMock.complete.mockResolvedValueOnce(`\`\`\`tsx\n${editedContent}\n\`\`\``);
+
+    const { res, body } = await postJson<ProposalBody>("/api/edit/candidate", {
+      file: filePath,
+      line: 4,
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    });
+
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.diff).not.toContain("\\ No newline at end of file");
+    expect(__stores.proposalStore.get(body.proposalId)?.proposed).toBe(
+      editedWithCrLf
+    );
+
+    const applied = await postJson<{ ok: true }>("/api/edit/apply", {
+      proposalId: body.proposalId,
+    });
+    expect(applied.res.status).toBe(200);
+    const appliedContent = readFileSync(filePath, "utf8");
+    expect(appliedContent).toBe(editedWithCrLf);
+    expect(countBareLf(appliedContent)).toBe(0);
+  });
+
+  it("does not add a trailing newline when the original file has none", async () => {
+    writeFileSync(filePath, originalContent, "utf8");
+    claudeMock.complete.mockResolvedValueOnce(`\`\`\`tsx\n${editedContent}\n\`\`\``);
+
+    const { res, body } = await postJson<ProposalBody>("/api/edit/candidate", {
+      file: filePath,
+      line: 4,
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    });
+
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(__stores.proposalStore.get(body.proposalId)?.proposed).toBe(
+      editedContent
+    );
+    expect(
+      __stores.proposalStore.get(body.proposalId)?.proposed.endsWith("\n")
+    ).toBe(false);
+  });
+
+  it("treats identical fenced model output as no-change for files with trailing LF", async () => {
+    const originalWithLf = `${originalContent}\n`;
+    writeFileSync(filePath, originalWithLf, "utf8");
+    claudeMock.complete.mockResolvedValueOnce(
+      `\`\`\`tsx\n${originalContent}\n\`\`\``
+    );
+
+    const { res, body } = await postJson<{
+      ok: false;
+      proposalId?: string;
+      error?: string;
+    }>("/api/edit/candidate", {
+      file: filePath,
+      line: 4,
+      descriptor: descriptorFor(filePath),
+      instruction: "Keep the file unchanged.",
+    });
+
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(false);
+    expect(body.proposalId).toBeUndefined();
+    expect(body.error).toBe(
+      "変更が生成されませんでした。指示をより具体的にしてください。"
+    );
+    expect(__stores.proposalStore.size).toBe(0);
+  });
+
+  it("uses a dynamic 4+ backtick fence in the edit prompt when file content contains triple backticks", async () => {
+    const docOriginal = [
+      "# Docs",
+      "",
+      "```ts",
+      'const label = "Save now";',
+      "```",
+      "",
+      "Footer",
+      "",
+    ].join("\n");
+    const docEdited = docOriginal.replace("Save now", "Saved");
+    writeFileSync(filePath, docOriginal, "utf8");
+    claudeMock.complete.mockResolvedValueOnce(
+      `\`\`\`\`markdown\n${docEdited.slice(0, -1)}\n\`\`\`\``
+    );
+
+    const { res, body } = await postJson<ProposalBody>("/api/edit/candidate", {
+      file: filePath,
+      line: 4,
+      descriptor: descriptorFor(filePath),
+      instruction: "Update code example label.",
+    });
+
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    const prompt = String(claudeMock.complete.mock.calls[0][0]);
+    expect(prompt).toContain(`\n\`\`\`\`\n${docOriginal}\n\`\`\`\``);
+    expect(__stores.proposalStore.get(body.proposalId)?.proposed).toBe(
+      docEdited
+    );
   });
 
   it("rejects candidate files outside the project root", async () => {
