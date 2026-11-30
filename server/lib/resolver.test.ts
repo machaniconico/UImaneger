@@ -1,10 +1,47 @@
-import { afterEach, describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { symlinkSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+
+const execFileSpy = vi.hoisted(() => ({
+  handler: null as
+    | ((
+        file: string,
+        args: readonly string[],
+        options: Record<string, unknown> | undefined
+      ) => Promise<{ stdout: string; stderr: string }> | null)
+    | null,
+}));
+
+vi.mock("node:child_process", async () => {
+  const actual = await vi.importActual<typeof import("node:child_process")>(
+    "node:child_process"
+  );
+  const { promisify } = await vi.importActual<typeof import("node:util")>(
+    "node:util"
+  );
+  const actualPromisified = promisify(actual.execFile);
+  const wrappedExecFile = ((...args: any[]) =>
+    (actual.execFile as any)(...args)) as typeof actual.execFile;
+  (wrappedExecFile as any)[promisify.custom] = async (
+    file: string,
+    args?: readonly string[],
+    options?: Record<string, unknown>
+  ) => {
+    if (execFileSpy.handler) {
+      const mocked = execFileSpy.handler(file, args ?? [], options);
+      if (mocked !== null) return mocked;
+    }
+    return (actualPromisified as any)(file, args, options);
+  };
+  return {
+    ...actual,
+    execFile: wrappedExecFile,
+  };
+});
 import {
   __resolverTestHooks,
   isGenericClass,
@@ -47,6 +84,7 @@ async function fixture(files: Record<string, string>): Promise<string> {
 }
 
 afterEach(async () => {
+  execFileSpy.handler = null;
   __resolverTestHooks.forceRgUsable(null);
   __resolverTestHooks.resetNodeGrepTreeWalks();
   __resolverTestHooks.setNodeGrepTotalBytesCapForTest(null);
@@ -619,6 +657,50 @@ describe("resolveSource / collectCandidates abort", () => {
       expect(__resolverTestHooks.getNodeGrepTreeWalks()).toBe(0);
     } finally {
       __resolverTestHooks.forceRgUsable(null);
+    }
+  });
+});
+
+describe("ripgrep child process options", () => {
+  it("passes windowsHide: true to --version, rgSearch, and rgCount invocations", async () => {
+    const root = await fixture({
+      "src/Button.tsx": 'export const Button = () => <button id="win-hide-btn">WinHide</button>;\n',
+    });
+    const targetFile = join(root, "src", "Button.tsx");
+    const calls: { file: string; args: readonly string[]; options: Record<string, unknown> | undefined }[] = [];
+
+    __resolverTestHooks.forceRgUsable(null);
+    execFileSpy.handler = (file, args, options) => {
+      if (file !== "rg") return null;
+      calls.push({ file, args, options });
+      if (args.includes("--version")) {
+        return Promise.resolve({ stdout: "ripgrep 14.1.0\n", stderr: "" });
+      }
+      if (args.includes("--count-matches")) {
+        return Promise.resolve({ stdout: "1\n", stderr: "" });
+      }
+      if (args.includes("--line-number")) {
+        return Promise.resolve({
+          stdout: `${targetFile}:1:export const Button = () => <button id="win-hide-btn">WinHide</button>;\n`,
+          stderr: "",
+        });
+      }
+      return Promise.resolve({ stdout: "", stderr: "" });
+    };
+
+    const result = await resolveSource(root, mkD({ id: "win-hide-btn" }));
+    expect(result.file).toBe(targetFile);
+
+    const versionCalls = calls.filter((c) => c.args.includes("--version"));
+    const searchCalls = calls.filter((c) => c.args.includes("--line-number"));
+    const countCalls = calls.filter((c) => c.args.includes("--count-matches"));
+
+    expect(versionCalls.length).toBeGreaterThanOrEqual(1);
+    expect(searchCalls.length).toBeGreaterThanOrEqual(1);
+    expect(countCalls.length).toBeGreaterThanOrEqual(1);
+
+    for (const call of calls) {
+      expect(call.options?.windowsHide, `rg ${call.args[0]} missing windowsHide: true`).toBe(true);
     }
   });
 });

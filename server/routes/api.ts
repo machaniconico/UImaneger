@@ -2035,13 +2035,17 @@ api.get("/git/status", async (c) => {
   if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
   try {
     const pathspec = await gitPathspec(root);
-    const { stdout } = await pExecFile("git", ["status", "--porcelain", ...pathspec], {
-      cwd: root,
-      env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
-      timeout: GIT_OPERATION_TIMEOUT_MS,
-      windowsHide: true,
-    });
-    return c.json({ changes: stdout.split("\n").filter(Boolean) });
+    const { stdout } = await pExecFile(
+      "git",
+      ["-c", "core.quotepath=false", "status", "--porcelain", ...pathspec],
+      {
+        cwd: root,
+        env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
+        timeout: GIT_OPERATION_TIMEOUT_MS,
+        windowsHide: true,
+      }
+    );
+    return c.json({ changes: stdout.split(/\r?\n/).filter(Boolean) });
   } catch (e) {
     return serverError(c, e);
   }
