@@ -386,23 +386,9 @@ async function readOptionalJsonBody<T extends Record<string, unknown>>(
 const EXPECTED_ROOT_MISMATCH_ERROR =
   "開いているプロジェクトが切り替わっています。画面を更新してからやり直してください。";
 
-function normalizeRootForCompare(p: string): string {
-  const abs = resolve(p);
-  let canonical = abs;
-  try {
-    canonical = realpathSync.native(abs);
-  } catch {
-    canonical = realpathOrNearest(abs) ?? abs;
-  }
-  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
-}
-
 function isSameProjectRoot(currentRoot: string, expectedRoot: string): boolean {
   if (!expectedRoot.trim()) return false;
-  return (
-    normalizeRootForCompare(currentRoot) ===
-    normalizeRootForCompare(expectedRoot)
-  );
+  return resolve(currentRoot) === resolve(expectedRoot);
 }
 
 function parseExpectedRoot(
@@ -419,10 +405,16 @@ function parseExpectedRoot(
 
 function checkExpectedRoot(
   currentRoot: string | null,
-  expectedRoot: string | undefined
+  expectedRoot: string | undefined,
+  entryRoot?: string | null
 ): { status: 409; error: string } | null {
-  if (expectedRoot === undefined) return null;
-  if (!currentRoot || !isSameProjectRoot(currentRoot, expectedRoot)) {
+  if (expectedRoot !== undefined) {
+    if (!currentRoot || !isSameProjectRoot(currentRoot, expectedRoot)) {
+      return { status: 409, error: EXPECTED_ROOT_MISMATCH_ERROR };
+    }
+    return null;
+  }
+  if (entryRoot !== undefined && currentRoot !== entryRoot) {
     return { status: 409, error: EXPECTED_ROOT_MISMATCH_ERROR };
   }
   return null;
@@ -1455,6 +1447,7 @@ async function runEditFlow(
 }
 
 api.post("/edit", async (c) => {
+  const entryRoot = getRoot();
   let release: (() => void) | null = null;
   try {
     const request = await readJsonBody<EditRequestBody>(c);
@@ -1464,7 +1457,11 @@ api.post("/edit", async (c) => {
       return c.json({ error: parsedExpectedRoot.error }, 400);
     }
     ensureStoresForCurrentRoot();
-    const mismatch = checkExpectedRoot(getRoot(), parsedExpectedRoot.expectedRoot);
+    const mismatch = checkExpectedRoot(
+      getRoot(),
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
     if (mismatch) return c.json({ error: mismatch.error }, 409);
     release = acquireGenerationSlot();
     if (!release) return c.json({ error: GENERATION_BUSY_MESSAGE }, 429);
@@ -1478,6 +1475,7 @@ api.post("/edit", async (c) => {
 });
 
 api.post("/edit/stream", async (c) => {
+  const entryRoot = getRoot();
   // body の不正・過大や expectedRoot 不一致はストリーム開始前に通常の JSON エラー (400/409/413) で返す
   const request = await readJsonBody<EditRequestBody>(c);
   if (request instanceof Response) return request;
@@ -1486,7 +1484,11 @@ api.post("/edit/stream", async (c) => {
     return c.json({ error: parsedExpectedRoot.error }, 400);
   }
   ensureStoresForCurrentRoot();
-  const mismatch = checkExpectedRoot(getRoot(), parsedExpectedRoot.expectedRoot);
+  const mismatch = checkExpectedRoot(
+    getRoot(),
+    parsedExpectedRoot.expectedRoot,
+    entryRoot
+  );
   if (mismatch) return c.json({ error: mismatch.error }, 409);
   const release = acquireGenerationSlot();
   if (!release) return c.json({ error: GENERATION_BUSY_MESSAGE }, 429);
@@ -1714,6 +1716,7 @@ async function buildProposalForFile(
 
 /** 候補選択時: 指定ファイルで提案を作る。 */
 api.post("/edit/candidate", async (c) => {
+  const entryRoot = getRoot();
   const body = await readJsonBody<{
     file: string;
     line?: number;
@@ -1729,7 +1732,11 @@ api.post("/edit/candidate", async (c) => {
   }
   ensureStoresForCurrentRoot();
   const root = getRoot();
-  const mismatch = checkExpectedRoot(root, parsedExpectedRoot.expectedRoot);
+  const mismatch = checkExpectedRoot(
+    root,
+    parsedExpectedRoot.expectedRoot,
+    entryRoot
+  );
   if (mismatch) return c.json({ error: mismatch.error }, 409);
   if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
   const { file, line, descriptor: rawDescriptor, model } = body;
@@ -1797,6 +1804,7 @@ api.post("/edit/candidate", async (c) => {
 
 /** 提案を適用: ここで初めてファイルを書き、直前内容を undo スタックへ。 */
 api.post("/edit/apply", async (c) => {
+  const entryRoot = getRoot();
   const body = await readJsonBody<{ proposalId: string; expectedRoot?: unknown }>(c);
   if (body instanceof Response) return body;
   const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
@@ -1812,7 +1820,11 @@ api.post("/edit/apply", async (c) => {
   return withHistoryLock(async () => {
     ensureStoresForCurrentRoot();
     const root = getRoot();
-    const mismatch = checkExpectedRoot(root, parsedExpectedRoot.expectedRoot);
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
     if (mismatch) return c.json({ error: mismatch.error }, 409);
     if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
     const epoch = projectEpoch;
@@ -1893,6 +1905,7 @@ api.post("/edit/apply", async (c) => {
 
 /** 提案を破棄。 */
 api.post("/edit/reject", async (c) => {
+  const entryRoot = getRoot();
   ensureStoresForCurrentRoot();
   const body = await readJsonBody<{ proposalId: string; expectedRoot?: unknown }>(c);
   if (body instanceof Response) return body;
@@ -1903,7 +1916,11 @@ api.post("/edit/reject", async (c) => {
   const { proposalId } = body;
   if (!proposalId)
     return c.json({ error: "proposalId が必要です" }, 400);
-  const mismatch = checkExpectedRoot(getRoot(), parsedExpectedRoot.expectedRoot);
+  const mismatch = checkExpectedRoot(
+    getRoot(),
+    parsedExpectedRoot.expectedRoot,
+    entryRoot
+  );
   if (mismatch) return c.json({ error: mismatch.error }, 409);
   if (inFlight.has(proposalId))
     return c.json({ error: "この提案は現在処理中です。" }, 409);
@@ -1915,6 +1932,7 @@ api.post("/edit/reject", async (c) => {
 
 /** 最後の適用を取り消す。 */
 api.post("/edit/undo", async (c) => {
+  const entryRoot = getRoot();
   const body = await readOptionalJsonBody<{ expectedRoot?: unknown }>(c);
   if (body instanceof Response) return body;
   const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
@@ -1926,7 +1944,11 @@ api.post("/edit/undo", async (c) => {
   return withHistoryLock(async () => {
     ensureStoresForCurrentRoot();
     const root = getRoot();
-    const mismatch = checkExpectedRoot(root, parsedExpectedRoot.expectedRoot);
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
     if (mismatch) return c.json({ error: mismatch.error }, 409);
     if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
     const epoch = projectEpoch;
@@ -1994,6 +2016,7 @@ api.post("/edit/undo", async (c) => {
 
 /** 最後に取り消した適用をやり直す。 */
 api.post("/edit/redo", async (c) => {
+  const entryRoot = getRoot();
   const body = await readOptionalJsonBody<{ expectedRoot?: unknown }>(c);
   if (body instanceof Response) return body;
   const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
@@ -2005,7 +2028,11 @@ api.post("/edit/redo", async (c) => {
   return withHistoryLock(async () => {
     ensureStoresForCurrentRoot();
     const root = getRoot();
-    const mismatch = checkExpectedRoot(root, parsedExpectedRoot.expectedRoot);
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
     if (mismatch) return c.json({ error: mismatch.error }, 409);
     if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
     const epoch = projectEpoch;
@@ -2187,6 +2214,7 @@ api.get("/git/status", async (c) => {
 });
 
 api.post("/git/commit", async (c) => {
+  const entryRoot = getRoot();
   const body = await readJsonBody<{ message: string; expectedRoot?: unknown }>(c);
   if (body instanceof Response) return body;
   const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
@@ -2202,7 +2230,11 @@ api.post("/git/commit", async (c) => {
   return withHistoryLock(async () => {
     ensureStoresForCurrentRoot();
     const root = getRoot();
-    const mismatch = checkExpectedRoot(root, parsedExpectedRoot.expectedRoot);
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
     if (mismatch) return c.json({ error: mismatch.error }, 409);
     if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
     try {

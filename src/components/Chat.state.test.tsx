@@ -357,4 +357,21 @@ describe("Chat instruction draft", () => {
     await user.click(await screen.findByRole("button", { name: /redo/ }));
     expect(api.redoEdit).toHaveBeenCalledWith("/a");
   });
+
+  it("shows an error instead of reporting rejection when api.rejectEdit rejects with 409", async () => {
+    const conflictMsg =
+      "開いているプロジェクトが切り替わっています。画面を更新してからやり直してください。";
+    const user = userEvent.setup();
+    vi.mocked(api.editStream).mockResolvedValueOnce(proposal);
+    vi.mocked(api.rejectEdit).mockRejectedValueOnce(new Error(conflictMsg));
+
+    render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    await user.type(screen.getByRole("textbox", { name: "編集指示" }), "赤くして");
+    await user.click(screen.getByRole("button", { name: /差分を生成/ }));
+    await user.click(await screen.findByRole("button", { name: "却下" }));
+
+    expect(await screen.findByText(`✗ ${conflictMsg}`)).not.toBeNull();
+    expect(screen.queryByText("提案を却下しました")).toBeNull();
+    expect(screen.getByRole("button", { name: "却下" })).not.toBeNull();
+  });
 });

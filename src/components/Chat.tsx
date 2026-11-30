@@ -381,14 +381,22 @@ export function Chat({
     setBusy(true);
     try {
       if (proposal?.proposalId) {
-        await (root
+        const res = await (root
           ? api.rejectEdit(proposal.proposalId, root)
-          : api.rejectEdit(proposal.proposalId)
-        ).catch(() => {});
+          : api.rejectEdit(proposal.proposalId));
+        if (!aliveRef.current) return;
+        if (!res.ok) {
+          log({ role: "system", ok: false, text: "✗ " + (res.error || "却下失敗") });
+          return;
+        }
       }
+      if (!aliveRef.current) return;
       setProposal(null);
       setCandidates([]);
       log({ role: "system", text: "提案を却下しました" });
+    } catch (e) {
+      if (!aliveRef.current) return;
+      log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
     } finally {
       setBusy(false);
     }

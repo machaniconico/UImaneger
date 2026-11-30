@@ -3210,7 +3210,7 @@ describe("expectedRoot guard and git commit serialization", () => {
     }
   });
 
-  it("succeeds when expectedRoot matches via normalized path (trailing slash / symlink) and when omitted", async (ctx) => {
+  it("succeeds when expectedRoot matches via normalized path (trailing slash) and when omitted", async (ctx) => {
     if (!gitAvailable() || !initGitRepo(root)) {
       ctx.skip();
       return;
@@ -3361,5 +3361,114 @@ describe("expectedRoot guard and git commit serialization", () => {
     expect(commitRes.body.ok).toBe(true);
     // コミットされた HEAD に適用後の内容が入っていること
     expect(String(runGit(["show", "HEAD:src/App.tsx"]).stdout)).toBe(editedContent);
+  }, 15_000);
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a symlink alias pointing to the current root instead of re-resolving symlinks",
+    async () => {
+      const linkPath = join(dirname(root), `uim-root-link-${Date.now()}`);
+      symlinkSync(root, linkPath);
+      try {
+        const res = await postJson<{ error: string }>("/api/edit/undo", {
+          expectedRoot: linkPath,
+        });
+        expect(res.res.status).toBe(409);
+        expect(res.body.error).toBe(MISMATCH_MSG);
+      } finally {
+        rmSync(linkPath, { force: true });
+      }
+    }
+  );
+
+  it("compares expectedRoot case-sensitively without lowercasing", async () => {
+    const toggled = root.replace(/[a-z]/, (ch) => ch.toUpperCase());
+    expect(toggled).not.toBe(root);
+    const res = await postJson<{ error: string }>("/api/edit/undo", {
+      expectedRoot: toggled,
+    });
+    expect(res.res.status).toBe(409);
+    expect(res.body.error).toBe(MISMATCH_MSG);
+  });
+
+  it("returns 409 on omitted expectedRoot when project switches while reading the request body (/api/git/commit, /undo, /redo)", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+
+    const otherRoot = mkdtempSync(join(tmpdir(), "uim-api-body-switch-"));
+    mkdirSync(join(otherRoot, "src"), { recursive: true });
+    const otherFile = join(otherRoot, "src", "App.tsx");
+    writeFileSync(otherFile, originalContent, "utf8");
+    expect(initGitRepo(otherRoot)).toBe(true);
+    writeFileSync(otherFile, editedContent, "utf8");
+    const otherHeadBefore = String(runGit(["rev-parse", "HEAD"], otherRoot).stdout).trim();
+
+    async function postWithBodySwitch(
+      path: string,
+      payload: Record<string, unknown>,
+      onBeforeBodyComplete: () => Promise<void>
+    ): Promise<JsonResponse<{ error?: string }>> {
+      const encoder = new TextEncoder();
+      const raw = JSON.stringify(payload);
+      const bodyStarted = deferred();
+      const releaseBody = deferred();
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(encoder.encode(raw.slice(0, 1)));
+          bodyStarted.resolve();
+          await releaseBody.promise;
+          controller.enqueue(encoder.encode(raw.slice(1)));
+          controller.close();
+        },
+      });
+      const reqPromise = app.request(path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: stream,
+        // @ts-expect-error Node fetch requires duplex for ReadableStream bodies
+        duplex: "half",
+      });
+      await bodyStarted.promise;
+      await onBeforeBodyComplete();
+      releaseBody.resolve();
+      const res = await reqPromise;
+      return { res, body: (await res.json()) as { error?: string } };
+    }
+
+    try {
+      // /api/git/commit: ボディ読取中に別プロジェクトへ切替 -> 409 かつ新プロジェクトにコミットされない
+      const commitRes = await postWithBodySwitch(
+        "/api/git/commit",
+        { message: "Stale client commit" },
+        async () => {
+          await openProject(otherRoot, { command: "npm run dev" });
+        }
+      );
+      expect(commitRes.res.status).toBe(409);
+      expect(commitRes.body.error).toBe(MISMATCH_MSG);
+      expect(String(runGit(["rev-parse", "HEAD"], otherRoot).stdout).trim()).toBe(
+        otherHeadBefore
+      );
+
+      // /api/edit/undo: ボディ読取中に別プロジェクトへ切替 -> 409
+      await openProject(root, { command: "npm run dev" });
+      const undoRes = await postWithBodySwitch("/api/edit/undo", {}, async () => {
+        await openProject(otherRoot, { command: "npm run dev" });
+      });
+      expect(undoRes.res.status).toBe(409);
+      expect(undoRes.body.error).toBe(MISMATCH_MSG);
+
+      // /api/edit/redo: ボディ読取中に別プロジェクトへ切替 -> 409
+      await openProject(root, { command: "npm run dev" });
+      const redoRes = await postWithBodySwitch("/api/edit/redo", {}, async () => {
+        await openProject(otherRoot, { command: "npm run dev" });
+      });
+      expect(redoRes.res.status).toBe(409);
+      expect(redoRes.body.error).toBe(MISMATCH_MSG);
+    } finally {
+      await openProject(root, { command: "npm run dev" });
+      rmSync(otherRoot, { recursive: true, force: true });
+    }
   }, 15_000);
 });
