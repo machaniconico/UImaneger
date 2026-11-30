@@ -72,6 +72,8 @@ const cloneLocks = new Set<string>();
 const activeCloneTempDirs = new Set<string>();
 const CLONE_TEMP_DIR_PATTERN =
   /^\.clone-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CLONE_OWNER_MARKER_PATTERN =
+  /^\.clone-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.owner\.json$/i;
 const CLONE_OWNER_APP = "UImaneger";
 
 function cloneOwnerMarkerPath(tmpDest: string): string {
@@ -138,19 +140,32 @@ export function sweepStaleCloneDirs(wsDir = env.workspacesDir): void {
     return;
   }
   for (const entry of entries) {
-    if (!CLONE_TEMP_DIR_PATTERN.test(entry.name)) continue;
-    if (!entry.isDirectory()) continue;
-    const full = join(wsDir, entry.name);
-    const markerPath = cloneOwnerMarkerPath(full);
-    if (!hasDeadCloneOwnerMarker(markerPath)) continue;
-    let dirRemoved = false;
-    try {
-      rmSync(full, { recursive: true, force: true });
-      dirRemoved = true;
-    } catch {
-      // best-effort（ディレクトリ削除に失敗した場合は次回 sweep のためマーカーを残す）
+    if (CLONE_TEMP_DIR_PATTERN.test(entry.name) && entry.isDirectory()) {
+      const full = join(wsDir, entry.name);
+      const markerPath = cloneOwnerMarkerPath(full);
+      if (!hasDeadCloneOwnerMarker(markerPath)) continue;
+      let dirRemoved = false;
+      try {
+        rmSync(full, { recursive: true, force: true });
+        dirRemoved = true;
+      } catch {
+        // best-effort（ディレクトリ削除に失敗した場合は次回 sweep のためマーカーを残す）
+      }
+      if (dirRemoved) {
+        try {
+          rmSync(markerPath, { force: true });
+        } catch {
+          // best-effort
+        }
+      }
+      continue;
     }
-    if (dirRemoved) {
+    // 対応する .clone-<uuid> ディレクトリが無い単独の終了済み所有者マーカーも掃除する
+    if (CLONE_OWNER_MARKER_PATTERN.test(entry.name) && entry.isFile()) {
+      const markerPath = join(wsDir, entry.name);
+      const correspondingDir = markerPath.slice(0, -".owner.json".length);
+      if (existsSync(correspondingDir)) continue;
+      if (!hasDeadCloneOwnerMarker(markerPath)) continue;
       try {
         rmSync(markerPath, { force: true });
       } catch {
@@ -1731,8 +1746,9 @@ api.post("/edit/apply", async (c) => {
             409
           );
         }
-        // 同期区間内なので順序は挙動に影響しない。バイト上限判定で適用済み提案を二重計上しない。
+        // 同期区間内なので順序は挙動に影響しない。バイト上限判定で適用済み提案・破棄予定の redo を計上しない。
         proposalStore.delete(proposalId);
+        redoStack.splice(0);
         pushUndo({
           file: p.file,
           relFile: p.relFile,
@@ -1740,7 +1756,6 @@ api.post("/edit/apply", async (c) => {
           appliedContent,
           proposalId,
         });
-        redoStack.splice(0);
         pushHistory({
           id: randomUUID(),
           relFile: p.relFile,

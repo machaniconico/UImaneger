@@ -1014,6 +1014,41 @@ describe("edit proposal API", () => {
       expect(__stores.undoStack.length).toBeGreaterThanOrEqual(1);
       expect(readFileSync(filePath, "utf8")).toBe(variant(11));
     });
+
+    it("clears redoStack before pushUndo on apply so stale redo does not evict historyLog", async () => {
+      // 1 件適用して undo し、redoStack(1) + historyLog(2) を作る
+      const p1 = await requestProposal(variant(1));
+      expect((await postJson("/api/edit/apply", { proposalId: p1.proposalId })).res.status).toBe(200);
+      expect((await postJson("/api/edit/undo", {})).res.status).toBe(200);
+      expect(__stores.redoStack.length).toBe(1);
+      expect(__stores.historyLog.length).toBe(2);
+
+      // 新規提案を作成してから上限を「undo 1 件 + history 3 件は収まるが、stale redo 1 件を足すと超える」値にする
+      const p2 = await requestProposal(variant(2));
+      const redoEntry = __stores.redoStack[0];
+      const oneUndoBytes =
+        Buffer.byteLength(redoEntry.previousContent, "utf8") +
+        Buffer.byteLength(redoEntry.appliedContent, "utf8");
+      const historyBytes = __stores.historyLog.reduce(
+        (acc, h) =>
+          acc +
+          Buffer.byteLength(h.summary ?? "", "utf8") +
+          Buffer.byteLength(h.instruction ?? "", "utf8") +
+          Buffer.byteLength(h.relFile, "utf8"),
+        0
+      );
+      // historyBudget(= storeMaxBytes * 0.75) が undo(1) + history(3) より大きく、undo(1) + redo(1) より小さい値
+      const targetHistoryBudget = oneUndoBytes + historyBytes + 120;
+      expect(targetHistoryBudget).toBeLessThan(oneUndoBytes * 2);
+      __limits.storeMaxBytes = Math.ceil(targetHistoryBudget / 0.75);
+
+      const apply2 = await postJson("/api/edit/apply", { proposalId: p2.proposalId });
+      expect(apply2.res.status).toBe(200);
+      expect(__stores.redoStack.length).toBe(0);
+      expect(__stores.undoStack.length).toBe(1);
+      // stale redo が先に消されていれば、既存の historyLog(2) + 新規 apply(1) = 3 件すべて残る
+      expect(__stores.historyLog.length).toBe(3);
+    });
   });
 
   it("propagates a client disconnect on /edit/stream to the generation as an abort", async () => {

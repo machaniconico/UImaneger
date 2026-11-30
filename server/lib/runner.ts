@@ -658,7 +658,17 @@ export function execManaged(
       stderr: Buffer.concat(stderrChunks).toString("utf8"),
     });
     const killRemainingGroup = () => {
-      if (process.platform !== "win32" && typeof proc.pid === "number") {
+      if (process.platform === "win32") {
+        if (!hasExited(proc)) {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // 既に終了済みなら無視
+          }
+        }
+        return;
+      }
+      if (typeof proc.pid === "number") {
         try {
           process.kill(-proc.pid, "SIGKILL");
         } catch {
@@ -666,12 +676,19 @@ export function execManaged(
         }
       }
     };
+    const releaseRegistration = () => {
+      if (hasExited(proc)) {
+        unregisterChild();
+      } else {
+        proc.once("exit", unregisterChild);
+      }
+    };
     const settleResolve = (val: { stdout: string; stderr: string }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       killRemainingGroup();
-      unregisterChild();
+      releaseRegistration();
       resolve(val);
     };
     const settleReject = (err: Error) => {
@@ -679,7 +696,7 @@ export function execManaged(
       settled = true;
       clearTimeout(timer);
       killRemainingGroup();
-      unregisterChild();
+      releaseRegistration();
       reject(err);
     };
     const fail = (message: string) => {
@@ -757,6 +774,10 @@ export function extractPort(line: string): number | null {
   for (const re of PORT_PATTERNS) {
     const m = line.match(re);
     if (m) {
+      // 16 KiB 切り詰め境界の "…" に接して途中で切れたポート番号は誤検出しない
+      if (m.index !== undefined && line[m.index + m[0].length] === "…") {
+        continue;
+      }
       const p = Number(m[1]);
       if (Number.isInteger(p) && p > 0 && p <= 65535) return p;
     }

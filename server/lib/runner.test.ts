@@ -492,6 +492,14 @@ describe("extractPort — 境界値", () => {
       extractPort("Local: http://localhost:3000 also listening on :4000")
     ).toBe(3000);
   });
+
+  it("ignores a port number cut off at a truncation ellipsis boundary", () => {
+    expect(extractPort("Listening on 51…(省略)")).toBeNull();
+    expect(extractPort("Local: http://localhost:51…(省略)")).toBeNull();
+    expect(extractPort("Listening on 51…")).toBeNull();
+    // 切り詰め境界より前に完結したポート番号は通常どおり検出する
+    expect(extractPort("Listening on 5173 " + "x".repeat(20) + "…(省略)")).toBe(5173);
+  });
 });
 
 describe("splitOutputChunk", () => {

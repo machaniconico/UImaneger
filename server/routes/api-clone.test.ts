@@ -194,4 +194,39 @@ exit 128
       expect(existsSync(markerPath)).toBe(false);
     }
   );
+
+  it("sweepStaleCloneDirs は対応ディレクトリが無い単独の終了済み .clone-<uuid>.owner.json も削除し、生存中は残す", () => {
+    const exited = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    const deadPid = exited.pid!;
+    const deadOrphan = join(
+      ws,
+      ".clone-55555555-1234-4123-8123-1234567890ab.owner.json"
+    );
+    const liveOrphan = join(
+      ws,
+      ".clone-66666666-1234-4123-8123-1234567890ab.owner.json"
+    );
+    const foreignMarker = join(
+      ws,
+      ".clone-77777777-1234-4123-8123-1234567890ab.owner.json"
+    );
+    writeFileSync(
+      deadOrphan,
+      JSON.stringify({ app: "UImaneger", pid: deadPid })
+    );
+    writeFileSync(
+      liveOrphan,
+      JSON.stringify({ app: "UImaneger", pid: process.pid })
+    );
+    writeFileSync(
+      foreignMarker,
+      JSON.stringify({ app: "OtherApp", pid: deadPid })
+    );
+
+    sweepStaleCloneDirs(ws);
+
+    expect(existsSync(deadOrphan)).toBe(false);
+    expect(existsSync(liveOrphan)).toBe(true);
+    expect(existsSync(foreignMarker)).toBe(true);
+  });
 });
