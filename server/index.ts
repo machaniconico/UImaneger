@@ -4,6 +4,7 @@ import { env, dotenvPath, dotenvResult, formatDotEnvStatusLog } from "./lib/env.
 import { stopProject } from "./lib/state.ts";
 import { killAllChildrenSync } from "./lib/runner.ts";
 import { cleanupAllBefore, sweepStaleBeforeDirs } from "./lib/worktree.ts";
+import { cleanupActiveCloneDirsSync, sweepStaleCloneDirs } from "./routes/api.ts";
 import { reapOrphanedChildren } from "./lib/orphans.ts";
 import {
   describeListenError,
@@ -34,6 +35,7 @@ if (resolved.warning && config.warnings.length === 0) {
 const app = createApp({ bindHost: resolved.address });
 
 sweepStaleBeforeDirs();
+sweepStaleCloneDirs();
 reapOrphanedChildren();
 
 const bindHost = resolved.address;
@@ -100,6 +102,14 @@ async function gracefulExit(code: number): Promise<void> {
         err
       );
     }
+    try {
+      cleanupActiveCloneDirsSync();
+    } catch (err) {
+      safeErrorLog(
+        "[UImaneger] clone cleanup during hard shutdown failed:",
+        err
+      );
+    }
     process.exit(code);
   }, 6_000);
   hardKill.unref();
@@ -126,6 +136,11 @@ async function gracefulExit(code: number): Promise<void> {
       cleanupAllBefore();
     } catch (err) {
       safeErrorLog("[UImaneger] before cleanup during shutdown failed:", err);
+    }
+    try {
+      cleanupActiveCloneDirsSync();
+    } catch (err) {
+      safeErrorLog("[UImaneger] clone cleanup during shutdown failed:", err);
     }
     process.exit(code);
   }

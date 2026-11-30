@@ -17,6 +17,8 @@ const INSPECTOR_ROUTE = "/__uim/inspector.js";
 // inspector-client.js 内の許可 origin 埋め込み位置(配信時に JSON 配列へ置き換える)。
 const PARENT_ORIGINS_PLACEHOLDER = "/*__UIM_PARENT_ORIGINS__*/ []";
 const HTML_SNIFF_BYTES = 1024;
+// 上流が応答ヘッダを返すまでの上限。応答開始後(SSE など)の長いストリームは切らない。
+export const UPSTREAM_HEADER_TIMEOUT_MS = 30_000;
 
 let inspectorScript: string | null | undefined;
 function getInspectorScript(): string | null {
@@ -368,7 +370,10 @@ export function startProxy(
   targetPort: number,
   proxyPort: number,
   targetHostname: "127.0.0.1" | "::1" = "127.0.0.1",
-  options: { parentOrigins?: readonly string[] } = {}
+  options: {
+    parentOrigins?: readonly string[];
+    upstreamHeaderTimeoutMs?: number;
+  } = {}
 ): Promise<ProxyHandle> {
   const targetHost = `${targetHostname === "::1" ? "[::1]" : targetHostname}:${targetPort}`;
   const sockets = new Set<Duplex>();
@@ -652,8 +657,79 @@ export function startProxy(
       (proxyRes) => handleUpstreamResponse(proxyRes, req, res)
     );
 
-    proxyReq.on("error", (err) => writeProxyError(res, targetPort, err));
-    req.on("error", (err) => proxyReq.destroy(err));
+    let upstreamRes: http.IncomingMessage | undefined;
+    const headerTimeoutMs =
+      options.upstreamHeaderTimeoutMs ?? UPSTREAM_HEADER_TIMEOUT_MS;
+    let headerTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearHeaderTimer = () => {
+      if (headerTimer) {
+        clearTimeout(headerTimer);
+        headerTimer = undefined;
+      }
+      req.off("data", resetActivityTimer);
+      proxyReq.off("drain", resetActivityTimer);
+    };
+    const onUpstreamTimeout = () => {
+      if (upstreamRes || res.headersSent) return;
+      clearHeaderTimer();
+      console.error(
+        `[UImaneger] proxy upstream timeout (target :${targetPort}, ${headerTimeoutMs}ms)`
+      );
+      req.unpipe(proxyReq);
+      // 送信途中の未読バイトが残ったまま Connection: close すると、Windows では
+      // TCP RST が飛んでクライアントが 504 を読む前に ECONNRESET になりうる。
+      // 応答フラッシュ中は受信バッファを捨て、一定時間後にソケットを確実に閉じる。
+      req.resume();
+      res.writeHead(504, {
+        "content-type": "text/plain; charset=utf-8",
+        connection: "close",
+      });
+      res.end("UImaneger proxy: upstream did not respond in time", () => {
+        const clientSocket = res.socket;
+        if (!clientSocket || clientSocket.destroyed) return;
+        const closeTimer = setTimeout(() => {
+          if (!clientSocket.destroyed) clientSocket.destroy();
+        }, 500);
+        closeTimer.unref();
+        clientSocket.once("close", () => clearTimeout(closeTimer));
+      });
+      proxyReq.socket?.resetAndDestroy();
+      proxyReq.destroy();
+    };
+    const resetActivityTimer = () => {
+      if (upstreamRes || res.headersSent || res.destroyed) return;
+      if (headerTimer) clearTimeout(headerTimer);
+      headerTimer = setTimeout(onUpstreamTimeout, headerTimeoutMs);
+      headerTimer.unref();
+    };
+    // 転送進捗(data/drain)がある低速アップロードは許容しつつ、
+    // 上流の読み込み停止による停滞や finish 後の無応答を headerTimeoutMs で 504 にする。
+    req.on("data", resetActivityTimer);
+    proxyReq.on("drain", resetActivityTimer);
+    proxyReq.once("finish", resetActivityTimer);
+    resetActivityTimer();
+    proxyReq.on("response", (proxyRes) => {
+      upstreamRes = proxyRes;
+      clearHeaderTimer();
+    });
+    // クライアントが去ったら上流も閉じる(SSE・応答待ちの接続を残さない)。
+    res.on("close", () => {
+      clearHeaderTimer();
+      if (!res.writableFinished) {
+        proxyReq.destroy();
+        upstreamRes?.destroy();
+      }
+    });
+
+    proxyReq.on("error", (err) => {
+      clearHeaderTimer();
+      if (res.destroyed || res.writableEnded) return;
+      writeProxyError(res, targetPort, err);
+    });
+    req.on("error", (err) => {
+      clearHeaderTimer();
+      proxyReq.destroy(err);
+    });
     req.pipe(proxyReq);
   });
   server.on("connection", (socket) => {
@@ -684,9 +760,77 @@ export function startProxy(
       path: req.url,
       headers,
     });
-    socket.on("error", () => proxyReq.destroy());
+    const upgradeTimeoutMs =
+      options.upstreamHeaderTimeoutMs ?? UPSTREAM_HEADER_TIMEOUT_MS;
+    let upgradeSettled = false;
+    let upgradeTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearUpgradeTimer = () => {
+      if (upgradeTimer) {
+        clearTimeout(upgradeTimer);
+        upgradeTimer = undefined;
+      }
+    };
+    const earlyClientChunks: Buffer[] = [];
+    let earlyClientBytes = 0;
+    const onEarlyData = (chunk: Buffer) => {
+      earlyClientBytes += chunk.byteLength;
+      if (earlyClientBytes > 64 * 1024) {
+        onClientCloseBeforeUpgrade();
+        return;
+      }
+      earlyClientChunks.push(chunk);
+    };
+    const cleanupPreUpgradeListeners = () => {
+      socket.off("data", onEarlyData);
+      socket.off("end", onClientCloseBeforeUpgrade);
+      socket.off("close", onClientCloseBeforeUpgrade);
+    };
+    const onClientCloseBeforeUpgrade = () => {
+      clearUpgradeTimer();
+      cleanupPreUpgradeListeners();
+      if (!upgradeSettled) {
+        upgradeSettled = true;
+        proxyReq.destroy();
+        socket.destroy();
+      }
+    };
+    // http.Server の upgrade ソケットは既定で paused かつ allowHalfOpen のため、
+    // 101 応答前のクライアント切断(FIN)を即検知できるよう flowing にして待機する。
+    socket.on("data", onEarlyData);
+    socket.once("end", onClientCloseBeforeUpgrade);
+    socket.once("close", onClientCloseBeforeUpgrade);
+    socket.on("error", () => {
+      clearUpgradeTimer();
+      cleanupPreUpgradeListeners();
+      if (!upgradeSettled) {
+        upgradeSettled = true;
+      }
+      proxyReq.destroy();
+    });
+    proxyReq.once("finish", () => {
+      if (upgradeSettled || socket.destroyed) return;
+      upgradeTimer = setTimeout(() => {
+        if (upgradeSettled) return;
+        upgradeSettled = true;
+        cleanupPreUpgradeListeners();
+        console.error(
+          `[UImaneger] proxy websocket upgrade timeout (target :${targetPort}, ${upgradeTimeoutMs}ms)`
+        );
+        proxyReq.destroy();
+        if (!socket.destroyed) {
+          socket.end(
+            "HTTP/1.1 504 Gateway Timeout\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            () => socket.destroy()
+          );
+        }
+      }, upgradeTimeoutMs);
+      upgradeTimer.unref();
+    });
 
     proxyReq.on("upgrade", (proxyRes, proxySocket, proxyHead) => {
+      upgradeSettled = true;
+      clearUpgradeTimer();
+      cleanupPreUpgradeListeners();
       trackSocket(proxySocket);
       // The browser can close the preview while Vite is sending an HMR update.
       proxySocket.on("error", () => socket.destroy());
@@ -709,10 +853,16 @@ export function startProxy(
       );
       if (proxyHead.length) socket.write(proxyHead);
       if (head.length) proxySocket.write(head);
+      for (const chunk of earlyClientChunks) proxySocket.write(chunk);
+      earlyClientChunks.length = 0;
       proxySocket.pipe(socket);
       socket.pipe(proxySocket);
     });
     proxyReq.on("response", (proxyRes) => {
+      upgradeSettled = true;
+      clearUpgradeTimer();
+      cleanupPreUpgradeListeners();
+      socket.once("close", () => proxyRes.destroy());
       socket.write(
         [
           `HTTP/${proxyRes.httpVersion} ${proxyRes.statusCode} ${proxyRes.statusMessage}`,
@@ -728,6 +878,11 @@ export function startProxy(
       proxyRes.pipe(socket);
     });
     proxyReq.on("error", (err) => {
+      const wasSettled = upgradeSettled;
+      upgradeSettled = true;
+      clearUpgradeTimer();
+      cleanupPreUpgradeListeners();
+      if (wasSettled) return;
       console.error(
         `[UImaneger] proxy websocket error (target :${targetPort}):`,
         err.message

@@ -7,6 +7,8 @@ const mocks = vi.hoisted(() => ({
   killAllChildrenSync: vi.fn(),
   cleanupAllBefore: vi.fn(),
   sweepStaleBeforeDirs: vi.fn(),
+  cleanupActiveCloneDirsSync: vi.fn(),
+  sweepStaleCloneDirs: vi.fn(),
 }));
 
 vi.mock("./lib/state.ts", () => ({
@@ -23,7 +25,11 @@ vi.mock("./lib/worktree.ts", () => ({
 }));
 vi.mock("./routes/api.ts", async () => {
   const { Hono } = await import("hono");
-  return { api: new Hono() } as unknown as typeof import("./routes/api.ts");
+  return {
+    api: new Hono(),
+    cleanupActiveCloneDirsSync: mocks.cleanupActiveCloneDirsSync,
+    sweepStaleCloneDirs: mocks.sweepStaleCloneDirs,
+  } as unknown as typeof import("./routes/api.ts");
 });
 vi.mock("./middleware/security.ts", () => ({
   createSecurityMiddleware:
@@ -46,6 +52,8 @@ describe("S4 — クラッシュ安全シャットダウン", () => {
     mocks.killAllChildrenSync.mockClear();
     mocks.cleanupAllBefore.mockClear();
     mocks.sweepStaleBeforeDirs.mockClear();
+    mocks.cleanupActiveCloneDirsSync.mockClear();
+    mocks.sweepStaleCloneDirs.mockClear();
   });
 
   it("registers startup GC and SIGHUP, and uncaughtException cleanup exits with code 1", async () => {
@@ -70,6 +78,7 @@ describe("S4 — クラッシュ安全シャットダウン", () => {
     onSpy.mockRestore();
 
     expect(mocks.sweepStaleBeforeDirs).toHaveBeenCalledTimes(1);
+    expect(mocks.sweepStaleCloneDirs).toHaveBeenCalledTimes(1);
     expect(added.some(([ev]) => ev === "SIGHUP")).toBe(true);
 
     const uncaught = added.find(([ev]) => ev === "uncaughtException")?.[1];
@@ -83,6 +92,7 @@ describe("S4 — クラッシュ安全シャットダウン", () => {
     await vi.waitFor(() => expect(exitStub).toHaveBeenCalledWith(1));
     expect(mocks.killAllChildrenSync).toHaveBeenCalledTimes(1);
     expect(mocks.cleanupAllBefore).toHaveBeenCalledTimes(1);
+    expect(mocks.cleanupActiveCloneDirsSync).toHaveBeenCalledTimes(1);
 
     exitStub.mockRestore();
   }, 15_000);
@@ -116,6 +126,7 @@ describe("S4 — クラッシュ安全シャットダウン", () => {
 
     expect(mocks.killAllChildrenSync).toHaveBeenCalledTimes(1);
     expect(mocks.cleanupAllBefore).toHaveBeenCalledTimes(1);
+    expect(mocks.cleanupActiveCloneDirsSync).toHaveBeenCalledTimes(1);
     expect(exitStub).toHaveBeenCalledWith(0);
 
     exitStub.mockRestore();
