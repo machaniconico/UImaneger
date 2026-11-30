@@ -237,7 +237,7 @@ describe("Chat instruction draft", () => {
 
       // 展開後の新しい Ctrl+Enter 押下: 適用が実行される
       fireEvent.keyDown(document, { key: "Enter", ctrlKey: true, repeat: false });
-      await waitFor(() => expect(api.applyEdit).toHaveBeenCalledWith("p1"));
+      await waitFor(() => expect(api.applyEdit).toHaveBeenCalledWith("p1", "/a"));
     } finally {
       HTMLElement.prototype.scrollIntoView = origScrollIntoView;
     }
@@ -291,5 +291,70 @@ describe("Chat instruction draft", () => {
     // 提案と会話ログは消えない
     expect(screen.getByRole("button", { name: "承認して適用" })).not.toBeNull();
     expect(screen.getByText("赤くして")).not.toBeNull();
+  });
+
+  it("passes current root as expectedRoot on editStream, editCandidate, applyEdit, rejectEdit, undoEdit, and redoEdit", async () => {
+    const user = userEvent.setup();
+    const candidate = { file: "src/App.tsx", line: 10, preview: "const x = 1" };
+    vi.mocked(api.status).mockResolvedValue({
+      info: null,
+      hasKey: true,
+      logs: [],
+      undoDepth: 1,
+      redoDepth: 1,
+    });
+    vi.mocked(api.editStream)
+      .mockResolvedValueOnce({ ok: false, candidates: [candidate] })
+      .mockResolvedValueOnce(proposal);
+    vi.mocked(api.editCandidate).mockResolvedValue(proposal);
+    vi.mocked(api.applyEdit).mockResolvedValue({ ok: true, relFile: "src/App.tsx", undoDepth: 2 });
+    vi.mocked(api.rejectEdit).mockResolvedValue({ ok: true });
+    vi.mocked(api.undoEdit).mockResolvedValue({
+      ok: true,
+      relFile: "src/App.tsx",
+      undoDepth: 1,
+      redoDepth: 2,
+    });
+    vi.mocked(api.redoEdit).mockResolvedValue({
+      ok: true,
+      relFile: "src/App.tsx",
+      undoDepth: 2,
+      redoDepth: 1,
+    });
+
+    render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    await screen.findByRole("button", { name: /undo/ });
+
+    // editStream + editCandidate + rejectEdit
+    await user.type(screen.getByRole("textbox", { name: "編集指示" }), "赤くして");
+    await user.click(screen.getByRole("button", { name: /差分を生成/ }));
+    expect(api.editStream).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedRoot: "/a" }),
+      expect.any(Object),
+      expect.any(Object)
+    );
+    await user.click(await screen.findByRole("button", { name: /const x = 1/ }));
+    expect(api.editCandidate).toHaveBeenCalledWith(
+      candidate,
+      descriptor,
+      "赤くして",
+      undefined,
+      expect.any(AbortSignal),
+      "/a"
+    );
+    await user.click(await screen.findByRole("button", { name: "却下" }));
+    expect(api.rejectEdit).toHaveBeenCalledWith("p1", "/a");
+
+    // applyEdit + undoEdit + redoEdit
+    await user.type(screen.getByRole("textbox", { name: "編集指示" }), "青くして");
+    await user.click(screen.getByRole("button", { name: /差分を生成/ }));
+    await user.click(await screen.findByRole("button", { name: "承認して適用" }));
+    expect(api.applyEdit).toHaveBeenCalledWith("p1", "/a");
+
+    await user.click(await screen.findByRole("button", { name: /undo/ }));
+    expect(api.undoEdit).toHaveBeenCalledWith("/a");
+
+    await user.click(await screen.findByRole("button", { name: /redo/ }));
+    expect(api.redoEdit).toHaveBeenCalledWith("/a");
   });
 });

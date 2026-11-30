@@ -3042,3 +3042,324 @@ describe("file write hardening", () => {
     expect(readdirSync(join(root, "real")).filter((n) => n.includes(".tmp-"))).toEqual([]);
   });
 });
+
+describe("expectedRoot guard and git commit serialization", () => {
+  const MISMATCH_MSG =
+    "開いているプロジェクトが切り替わっています。画面を更新してからやり直してください。";
+
+  it("returns 409 without side effects on /api/git/commit when expectedRoot does not match", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+    writeFileSync(filePath, editedContent, "utf8");
+    const headBefore = String(runGit(["rev-parse", "HEAD"]).stdout).trim();
+
+    const result = await postJson<{ error: string }>("/api/git/commit", {
+      message: "Should not commit",
+      expectedRoot: join(root, "..", "different-project"),
+    });
+
+    expect(result.res.status).toBe(409);
+    expect(result.body.error).toBe(MISMATCH_MSG);
+    expect(String(runGit(["rev-parse", "HEAD"]).stdout).trim()).toBe(headBefore);
+    expect(String(runGit(["status", "--porcelain"]).stdout).trim()).not.toBe("");
+  }, 15_000);
+
+  it("returns 409 without side effects on /api/edit/apply, /reject, /undo, and /redo when expectedRoot does not match", async () => {
+    const otherRoot = join(root, "..", "other-project");
+
+    // apply: 409 かつファイル不変・提案残存
+    const proposal = await requestProposal();
+    const applyRes = await postJson<{ error: string }>("/api/edit/apply", {
+      proposalId: proposal.proposalId,
+      expectedRoot: otherRoot,
+    });
+    expect(applyRes.res.status).toBe(409);
+    expect(applyRes.body.error).toBe(MISMATCH_MSG);
+    expect(readFileSync(filePath, "utf8")).toBe(originalContent);
+    expect(__stores.proposalStore.has(proposal.proposalId)).toBe(true);
+
+    // reject: 409 かつ提案残存
+    const rejectRes = await postJson<{ error: string }>("/api/edit/reject", {
+      proposalId: proposal.proposalId,
+      expectedRoot: otherRoot,
+    });
+    expect(rejectRes.res.status).toBe(409);
+    expect(rejectRes.body.error).toBe(MISMATCH_MSG);
+    expect(__stores.proposalStore.has(proposal.proposalId)).toBe(true);
+
+    // 正常に apply して undoStack を積む
+    const okApply = await postJson<{ ok: true }>("/api/edit/apply", {
+      proposalId: proposal.proposalId,
+      expectedRoot: root,
+    });
+    expect(okApply.res.status).toBe(200);
+    expect(readFileSync(filePath, "utf8")).toBe(editedContent);
+
+    // undo: 409 かつファイル不変・undoStack 不変
+    const undoRes = await postJson<{ error: string }>("/api/edit/undo", {
+      expectedRoot: otherRoot,
+    });
+    expect(undoRes.res.status).toBe(409);
+    expect(undoRes.body.error).toBe(MISMATCH_MSG);
+    expect(readFileSync(filePath, "utf8")).toBe(editedContent);
+    expect(__stores.undoStack.length).toBe(1);
+
+    // 正常に undo して redoStack を積む
+    const okUndo = await postJson<{ ok: true }>("/api/edit/undo", {
+      expectedRoot: root,
+    });
+    expect(okUndo.res.status).toBe(200);
+    expect(readFileSync(filePath, "utf8")).toBe(originalContent);
+
+    // redo: 409 かつファイル不変・redoStack 不変
+    const redoRes = await postJson<{ error: string }>("/api/edit/redo", {
+      expectedRoot: otherRoot,
+    });
+    expect(redoRes.res.status).toBe(409);
+    expect(redoRes.body.error).toBe(MISMATCH_MSG);
+    expect(readFileSync(filePath, "utf8")).toBe(originalContent);
+    expect(__stores.redoStack.length).toBe(1);
+  });
+
+  it("returns 409 without invoking generation on /api/edit, /api/edit/stream, and /api/edit/candidate when expectedRoot does not match", async () => {
+    const otherRoot = join(root, "..", "other-project");
+    claudeMock.streamComplete.mockClear();
+    claudeMock.complete.mockClear();
+
+    const editRes = await postJson<{ error: string }>("/api/edit", {
+      descriptor: descriptorFor(filePath),
+      instruction: "Change label",
+      expectedRoot: otherRoot,
+    });
+    expect(editRes.res.status).toBe(409);
+    expect(editRes.body.error).toBe(MISMATCH_MSG);
+
+    const streamRes = await postJson<{ error: string }>("/api/edit/stream", {
+      descriptor: descriptorFor(filePath),
+      instruction: "Change label",
+      expectedRoot: otherRoot,
+    });
+    expect(streamRes.res.status).toBe(409);
+    expect(streamRes.body.error).toBe(MISMATCH_MSG);
+
+    const candRes = await postJson<{ error: string }>("/api/edit/candidate", {
+      file: filePath,
+      instruction: "Change label",
+      expectedRoot: otherRoot,
+    });
+    expect(candRes.res.status).toBe(409);
+    expect(candRes.body.error).toBe(MISMATCH_MSG);
+
+    expect(claudeMock.streamComplete).not.toHaveBeenCalled();
+    expect(claudeMock.complete).not.toHaveBeenCalled();
+  });
+
+  it("returns 400 when expectedRoot is not a string", async () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["/api/git/commit", { message: "x", expectedRoot: 123 }],
+      ["/api/edit/apply", { proposalId: "p1", expectedRoot: 123 }],
+      ["/api/edit/undo", { expectedRoot: 123 }],
+      ["/api/edit/redo", { expectedRoot: 123 }],
+      ["/api/edit/reject", { proposalId: "p1", expectedRoot: 123 }],
+      [
+        "/api/edit",
+        { descriptor: descriptorFor(filePath), instruction: "x", expectedRoot: 123 },
+      ],
+      [
+        "/api/edit/stream",
+        { descriptor: descriptorFor(filePath), instruction: "x", expectedRoot: 123 },
+      ],
+      ["/api/edit/candidate", { file: filePath, instruction: "x", expectedRoot: 123 }],
+    ];
+
+    for (const [path, payload] of cases) {
+      const res = await postJson<{ error: string }>(path, payload);
+      expect(res.res.status, path).toBe(400);
+      expect(res.body.error, path).toContain("expectedRoot");
+    }
+  });
+
+  it("returns 409 when expectedRoot is provided but no project is open", async () => {
+    const getRootSpy = vi.spyOn(state, "getRoot").mockReturnValue(null);
+    try {
+      const commitRes = await postJson<{ error: string }>("/api/git/commit", {
+        message: "x",
+        expectedRoot: root,
+      });
+      expect(commitRes.res.status).toBe(409);
+      expect(commitRes.body.error).toBe(MISMATCH_MSG);
+
+      const applyRes = await postJson<{ error: string }>("/api/edit/apply", {
+        proposalId: "p1",
+        expectedRoot: root,
+      });
+      expect(applyRes.res.status).toBe(409);
+      expect(applyRes.body.error).toBe(MISMATCH_MSG);
+
+      const candRes = await postJson<{ error: string }>("/api/edit/candidate", {
+        file: filePath,
+        instruction: "x",
+        expectedRoot: root,
+      });
+      expect(candRes.res.status).toBe(409);
+      expect(candRes.body.error).toBe(MISMATCH_MSG);
+    } finally {
+      getRootSpy.mockRestore();
+    }
+  });
+
+  it("succeeds when expectedRoot matches via normalized path (trailing slash / symlink) and when omitted", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+    const normalizedVariant = `${root}/`;
+    claudeMock.complete.mockResolvedValueOnce(editedContent);
+    const editRes = await postJson<ProposalBody>("/api/edit", {
+      descriptor: descriptorFor(filePath),
+      instruction: "Change label",
+      expectedRoot: normalizedVariant,
+    });
+    expect(editRes.res.status).toBe(200);
+    expect(editRes.body.ok).toBe(true);
+
+    const applyRes = await postJson<{ ok: true }>("/api/edit/apply", {
+      proposalId: editRes.body.proposalId,
+      expectedRoot: normalizedVariant,
+    });
+    expect(applyRes.res.status).toBe(200);
+
+    const undoRes = await postJson<{ ok: true }>("/api/edit/undo", {
+      expectedRoot: normalizedVariant,
+    });
+    expect(undoRes.res.status).toBe(200);
+
+    const redoRes = await postJson<{ ok: true }>("/api/edit/redo", {
+      expectedRoot: normalizedVariant,
+    });
+    expect(redoRes.res.status).toBe(200);
+
+    const commitRes = await postJson<{ ok: true }>("/api/git/commit", {
+      message: "Matched root commit",
+      expectedRoot: normalizedVariant,
+    });
+    expect(commitRes.res.status).toBe(200);
+    expect(commitRes.body.ok).toBe(true);
+
+    // 省略時も従来どおり動作する
+    claudeMock.complete.mockResolvedValueOnce(originalContent);
+    const omittedEdit = await postJson<ProposalBody>("/api/edit", {
+      descriptor: descriptorFor(filePath),
+      instruction: "Revert",
+    });
+    expect(omittedEdit.res.status).toBe(200);
+    const omittedReject = await postJson<{ ok: true }>("/api/edit/reject", {
+      proposalId: omittedEdit.body.proposalId,
+    });
+    expect(omittedReject.res.status).toBe(200);
+  }, 15_000);
+
+  it("rejects /api/git/commit with 409 while a project switch is pending", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+    const proposal = await requestProposal();
+    const actualRename = fsPromisesMock.actual.rename;
+    const renameStarted = deferred();
+    const releaseRename = deferred();
+    let delayed = false;
+    fsPromisesMock.rename.mockImplementation(async (...args: any[]) => {
+      if (!delayed && String(args[1]) === filePath) {
+        delayed = true;
+        renameStarted.resolve();
+        await releaseRename.promise;
+      }
+      return actualRename(...args);
+    });
+
+    const oldRoot = root;
+    const headBefore = String(runGit(["rev-parse", "HEAD"]).stdout).trim();
+    const writePromise = postJson("/api/edit/apply", {
+      proposalId: proposal.proposalId,
+      expectedRoot: oldRoot,
+    });
+    await renameStarted.promise;
+
+    const nextRoot = mkdtempSync(join(tmpdir(), "uim-api-switch-git-"));
+    mkdirSync(join(nextRoot, "src"), { recursive: true });
+    writeFileSync(join(nextRoot, "src", "App.tsx"), originalContent, "utf8");
+    const openPromise = postJson(
+      "/api/project/open",
+      { path: nextRoot, runCommand: "echo test-server-ready" },
+      { host: "localhost:5174" }
+    );
+    await delay(50);
+
+    const rejected = await postJson<{ error: string }>("/api/git/commit", {
+      message: "During switch",
+      expectedRoot: oldRoot,
+    });
+    expect(rejected.res.status).toBe(409);
+    expect(rejected.body.error).toContain("切り替え中");
+
+    releaseRename.resolve();
+    expect((await writePromise).res.status).toBe(200);
+    await openPromise;
+    expect(state.getRoot()).toBe(nextRoot);
+    expect(String(runGit(["rev-parse", "HEAD"], oldRoot).stdout).trim()).toBe(headBefore);
+    root = nextRoot;
+    filePath = join(nextRoot, "src", "App.tsx");
+    rmSync(oldRoot, { recursive: true, force: true });
+  }, 15_000);
+
+  it("serializes /api/git/commit behind an in-flight /api/edit/apply via historyLock", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+    const proposal = await requestProposal();
+    const actualRename = fsPromisesMock.actual.rename;
+    const renameStarted = deferred();
+    const releaseRename = deferred();
+    let delayed = false;
+    fsPromisesMock.rename.mockImplementation(async (...args: any[]) => {
+      if (!delayed && String(args[1]) === filePath) {
+        delayed = true;
+        renameStarted.resolve();
+        await releaseRename.promise;
+      }
+      return actualRename(...args);
+    });
+
+    const applyPromise = postJson<{ ok: true }>("/api/edit/apply", {
+      proposalId: proposal.proposalId,
+      expectedRoot: root,
+    });
+    await renameStarted.promise;
+
+    let commitSettled = false;
+    const commitPromise = postJson<{ ok?: boolean; error?: string }>("/api/git/commit", {
+      message: "Serialized commit",
+      expectedRoot: root,
+    }).finally(() => {
+      commitSettled = true;
+    });
+
+    try {
+      await delay(80);
+      // apply の履歴ロック解放前に commit が完了してはならない
+      expect(commitSettled).toBe(false);
+    } finally {
+      releaseRename.resolve();
+    }
+    const [applyRes, commitRes] = await Promise.all([applyPromise, commitPromise]);
+    expect(applyRes.res.status).toBe(200);
+    expect(commitRes.res.status).toBe(200);
+    expect(commitRes.body.ok).toBe(true);
+    // コミットされた HEAD に適用後の内容が入っていること
+    expect(String(runGit(["show", "HEAD:src/App.tsx"]).stdout)).toBe(editedContent);
+  }, 15_000);
+});

@@ -91,7 +91,7 @@ export function GitPanel({ info, projectBusy = false }: Props) {
     setError("");
     setNotice("");
     try {
-      await api.gitCommit(message.trim());
+      await api.gitCommit(message.trim(), root);
       if (gen !== projectGenRef.current) return;
       setMessage("");
       setNotice("コミットしました");

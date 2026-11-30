@@ -98,4 +98,21 @@ describe("GitPanel project switch during commit", () => {
     expect(commitBtn().disabled).toBe(true);
     expect(refreshBtn().disabled).toBe(true);
   });
+
+  it("passes current project root as expectedRoot on commit and displays 409 conflict error", async () => {
+    const conflictMsg =
+      "開いているプロジェクトが切り替わっています。画面を更新してからやり直してください。";
+    vi.mocked(api.gitCommit).mockRejectedValueOnce(new Error(conflictMsg));
+    const user = userEvent.setup();
+    render(<GitPanel info={infoA} />);
+
+    const input = screen.getByLabelText("Commit message") as HTMLInputElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    await user.type(input, "msg A");
+    await user.click(screen.getByRole("button", { name: "Commit" }));
+
+    expect(api.gitCommit).toHaveBeenCalledWith("msg A", "/a");
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain(conflictMsg);
+  });
 });
