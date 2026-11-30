@@ -252,7 +252,9 @@ export function prepareCommandInvocation(
       return { command: resolved.path, args, shell: false, detached };
     }
     if (!resolved && isBareCommand && WINDOWS_COMMAND_SHIMS.has(command.toLowerCase())) {
-      throw new Error(`Windows の PATH 上にコマンドが見つかりません: ${command}`);
+      throw new Error(
+        `コマンドを起動できません (Windows の PATH 上に見つかりません): ${command}`
+      );
     }
   }
 
