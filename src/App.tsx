@@ -105,7 +105,7 @@ export function App() {
     }
     statusAppliedSeqRef.current = reqSeq;
     statusAppliedSuccessSeqRef.current = reqSeq;
-    setStatus(s);
+    setStatus((prev) => (JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
     setOffline(false);
     setHasKey(s.hasKey);
     if (clearStartupError || startupFailedRef.current) {

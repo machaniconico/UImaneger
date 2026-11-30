@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 
 interface Props {
   diff: string;
@@ -13,6 +13,13 @@ interface Props {
 
 export const DIFF_LINE_LIMIT = 400;
 
+/** unified diff の末尾改行による余分な空要素を除いて行配列へ分割する。 */
+export function splitDiffLines(diff: string): string[] {
+  const lines = diff.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
 const confLabel: Record<string, string> = {
   high: "確度: 高",
   medium: "確度: 中",
@@ -25,7 +32,7 @@ const confColor: Record<string, string> = {
 };
 
 /** unified diff を色分け表示し、承認/却下する。 */
-export function DiffView({
+export const DiffView = memo(function DiffView({
   diff,
   relFile,
   confidence,
@@ -43,7 +50,7 @@ export function DiffView({
   const isExpanded = expanded ?? localExpanded;
   const prevExpandedRef = useRef(isExpanded);
   const hiddenNoticeId = useId();
-  const allLines = diff.split("\n");
+  const allLines = useMemo(() => splitDiffLines(diff), [diff]);
   const totalLines = allLines.length;
   const hidden = isExpanded ? 0 : Math.max(0, totalLines - DIFF_LINE_LIMIT);
   const lines = hidden > 0 ? allLines.slice(0, DIFF_LINE_LIMIT) : allLines;
@@ -169,4 +176,4 @@ export function DiffView({
       </div>
     </div>
   );
-}
+});

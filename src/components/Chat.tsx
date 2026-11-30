@@ -12,7 +12,7 @@ import {
   writeDraft,
 } from "../lib/draft.ts";
 import type { EditModel } from "../lib/api.ts";
-import { DIFF_LINE_LIMIT, DiffView } from "./DiffView.tsx";
+import { DIFF_LINE_LIMIT, DiffView, splitDiffLines } from "./DiffView.tsx";
 import { Candidates } from "./Candidates.tsx";
 
 interface Msg {
@@ -455,7 +455,7 @@ export function Chat({
   const isDiffCollapsed = Boolean(
     proposal?.diff &&
       !diffExpanded &&
-      proposal.diff.split("\n").length > DIFF_LINE_LIMIT
+      splitDiffLines(proposal.diff).length > DIFF_LINE_LIMIT
   );
 
   function applyFromShortcut() {

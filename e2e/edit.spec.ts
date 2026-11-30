@@ -131,6 +131,14 @@ test("opens, selects, proposes, applies and undoes an edit with live HMR", async
 
 test("keeps the instruction box and apply controls reachable in a short, narrow viewport", async ({ app, page }) => {
   await page.setViewportSize({ width: 900, height: 600 });
+  const connectedHmrHosts = new Set<string>();
+  page.on("websocket", (socket) => {
+    socket.on("framereceived", ({ payload }) => {
+      if (payload === '{"type":"connected"}') {
+        connectedHmrHosts.add(new URL(socket.url()).host);
+      }
+    });
+  });
   await page.goto(app.url);
   await expect(page.getByText("API key OK", { exact: true }).first()).toBeVisible();
 
@@ -154,6 +162,12 @@ test("keeps the instruction box and apply controls reachable in a short, narrow 
   const liveBox = await liveIframe.boundingBox();
   expect(liveBox?.width ?? 0).toBeGreaterThan(200);
   await expect(live.getByRole("heading", { name: originalHeading, exact: true })).toBeVisible();
+  const liveHost = await liveIframe.evaluate((iframe: HTMLIFrameElement) =>
+    new URL(iframe.src).host
+  );
+  await expect.poll(() => connectedHmrHosts.has(liveHost), {
+    message: "Vite HMR is connected through the live preview proxy",
+  }).toBe(true);
 
   // 要素を選択し、側パネルは縦スクロールで指示入力と生成ボタンに届くこと
   const selectBtn = page.getByRole("button", { name: "要素を選択" });

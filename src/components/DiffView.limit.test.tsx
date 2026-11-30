@@ -23,6 +23,21 @@ describe("DiffView large diffs", () => {
     expect(screen.queryByRole("button", { name: /残り/ })).toBeNull();
   });
 
+  it("does not collapse a 400-line diff with a trailing newline, and collapses 401 lines", () => {
+    const exactWithTrailingNewline =
+      Array.from({ length: 400 }, (_, i) => `+l${i}`).join("\n") + "\n";
+    const { rerender } = render(
+      <DiffView diff={exactWithTrailingNewline} onApply={() => {}} onReject={() => {}} />
+    );
+    expect(screen.queryByRole("button", { name: /残り/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "承認して適用" })).not.toBeNull();
+
+    const overByOne =
+      Array.from({ length: 401 }, (_, i) => `+l${i}`).join("\n") + "\n";
+    rerender(<DiffView diff={overByOne} onApply={() => {}} onReject={() => {}} />);
+    expect(screen.getByRole("button", { name: "残り 1 行を表示" })).not.toBeNull();
+  });
+
   it("gives the truncated file name a title", () => {
     const f = "src/" + "very-long-directory/".repeat(10) + "file.tsx";
     render(<DiffView diff="+a" relFile={f} onApply={() => {}} onReject={() => {}} />);

@@ -16,6 +16,7 @@ vi.mock("./lib/api", () => ({
 let chatMounts = 0;
 let beforeMounts = 0;
 let afterMounts = 0;
+let statusPanelRenders = 0;
 vi.mock("./components/ProjectBar.tsx", () => ({
   ProjectBar: ({ info, setBusy, onInfo, onStopped, onError }: any) => (
     <section>
@@ -109,9 +110,12 @@ vi.mock("./components/GitPanel.tsx", () => ({
 }));
 vi.mock("./components/HistoryPanel.tsx", () => ({ HistoryPanel: () => null }));
 vi.mock("./components/StatusPanel.tsx", () => ({
-  StatusPanel: ({ status, offline }: any) => (
-    <div>status-port:{status?.info?.afterProxyPort ?? "none"} offline:{String(offline)}</div>
-  ),
+  StatusPanel: ({ status, offline }: any) => {
+    statusPanelRenders++;
+    return (
+      <div>status-port:{status?.info?.afterProxyPort ?? "none"} offline:{String(offline)}</div>
+    );
+  },
 }));
 
 const info: ProjectInfo = {
@@ -141,6 +145,7 @@ describe("App status polling is the single source of project info", () => {
     chatMounts = 0;
     beforeMounts = 0;
     afterMounts = 0;
+    statusPanelRenders = 0;
     sessionStorage.clear();
   });
   afterEach(() => {
@@ -507,5 +512,17 @@ describe("App status polling is the single source of project info", () => {
     expect(api.status).toHaveBeenCalledTimes(4);
     expect(screen.getByText(/offline:false/)).not.toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("does not re-render when a poll returns an identical status payload", async () => {
+    vi.mocked(api.status).mockImplementation(async () => resp({ ...info }));
+    render(<App />);
+    await act(async () => {});
+    const rendersAfterInitial = statusPanelRenders;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9000);
+    });
+    expect(statusPanelRenders).toBe(rendersAfterInitial);
   });
 });
