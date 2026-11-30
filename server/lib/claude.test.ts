@@ -146,6 +146,12 @@ describe("stripCodeFence", () => {
 
     expect(stripCodeFence(wrapped)).toBe(inner);
   });
+
+  it("extracts code when the opening fence is indented", () => {
+    const input =
+      "Here is the component:\n  ```tsx\nexport const A = () => <div/>;\n```";
+    expect(stripCodeFence(input)).toBe("export const A = () => <div/>;");
+  });
 });
 
 describe("complete", () => {
