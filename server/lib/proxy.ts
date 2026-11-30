@@ -172,7 +172,7 @@ function rewriteCspPolicy(
 
   if (!hasFrameAncestors) rewritten.push(frameAncestors);
   if (allowInspector && !hasScriptDirective && defaultSrcDirective !== null) {
-    rewritten.push(addSelfSource(defaultSrcDirective, "script-src"));
+    rewritten.push(addSelfSource(defaultSrcDirective, "script-src-elem"));
   }
   return rewritten.join("; ");
 }

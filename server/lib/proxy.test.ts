@@ -406,7 +406,7 @@ describeIfLoopback("proxy transport fidelity", () => {
       );
       expect(response.headers["content-security-policy"]).toContain("img-src data:");
       expect(response.headers["content-security-policy"]).toContain(
-        "script-src 'self'"
+        "script-src-elem 'self'"
       );
       expect(response.headers["content-security-policy"]).not.toContain(
         "evil.com"
@@ -445,7 +445,7 @@ describeIfLoopback("proxy transport fidelity", () => {
         true
       );
       expect(policies[0]).toContain("default-src 'self'");
-      expect(policies[0]).toContain("script-src 'self'");
+      expect(policies[0]).toContain("script-src-elem 'self'");
       expect(policies[1]).toContain("img-src 'self'");
     } finally {
       if (handle) await handle.close().catch(() => {});
@@ -484,7 +484,7 @@ describeIfLoopback("proxy transport fidelity", () => {
       expect(noneCsp).not.toContain("frame-ancestors 'none'");
       expect(nonePolicies.every((p) => p.includes(expectedFrameAncestors))).toBe(true);
       expect(nonePolicies[0]).toContain("default-src 'self'");
-      expect(nonePolicies[0]).toContain("script-src 'self'");
+      expect(nonePolicies[0]).toContain("script-src-elem 'self'");
 
       const wildcardRes = await requestViaProxy(proxyPort, "/wildcard");
       const wildcardCsp = String(wildcardRes.headers["content-security-policy"] ?? "");
@@ -493,14 +493,14 @@ describeIfLoopback("proxy transport fidelity", () => {
       expect(wildcardCsp).not.toContain("*");
       expect(wildcardPolicies.every((p) => p.includes(expectedFrameAncestors))).toBe(true);
       expect(wildcardPolicies[1]).toContain("default-src 'self'");
-      expect(wildcardPolicies[1]).toContain("script-src 'self'");
+      expect(wildcardPolicies[1]).toContain("script-src-elem 'self'");
     } finally {
       if (handle) await handle.close().catch(() => {});
       await closeServer(upstream).catch(() => {});
     }
   });
 
-  it("inherits default-src sources into script-src when allowing the inspector on HTML responses", async () => {
+  it("inherits default-src sources into script-src-elem when allowing the inspector on HTML responses", async () => {
     const upstream = http.createServer((req, res) => {
       // nosemgrep: ajinabraham.njsscan.headers.header_injection.generic_header_injection -- req.url はテスト内の固定 CSP 選択にのみ使用
       let csp = "default-src 'self' 'unsafe-inline' https://cdn.example.com";
@@ -526,18 +526,20 @@ describeIfLoopback("proxy transport fidelity", () => {
       const inheritDirectives = String(inheritRes.headers["content-security-policy"] ?? "")
         .split(";")
         .map((d) => d.trim());
-      const inheritScriptSrc = inheritDirectives.find((d) => d.startsWith("script-src "));
-      expect(inheritScriptSrc).toBeDefined();
-      expect(inheritScriptSrc).toContain("'self'");
-      expect(inheritScriptSrc).toContain("'unsafe-inline'");
-      expect(inheritScriptSrc).toContain("https://cdn.example.com");
+      const inheritScriptElem = inheritDirectives.find((d) => d.startsWith("script-src-elem "));
+      expect(inheritScriptElem).toBeDefined();
+      expect(inheritScriptElem).toContain("'self'");
+      expect(inheritScriptElem).toContain("'unsafe-inline'");
+      expect(inheritScriptElem).toContain("https://cdn.example.com");
+      expect(inheritDirectives.some((d) => d.startsWith("script-src "))).toBe(false);
 
       const noneRes = await requestViaProxy(proxyPort, "/none");
       const noneDirectives = String(noneRes.headers["content-security-policy"] ?? "")
         .split(";")
         .map((d) => d.trim());
-      const noneScriptSrc = noneDirectives.find((d) => d.startsWith("script-src "));
-      expect(noneScriptSrc).toBe("script-src 'self'");
+      const noneScriptElem = noneDirectives.find((d) => d.startsWith("script-src-elem "));
+      expect(noneScriptElem).toBe("script-src-elem 'self'");
+      expect(noneDirectives.some((d) => d.startsWith("script-src "))).toBe(false);
 
       const elemRes = await requestViaProxy(proxyPort, "/script-elem");
       const elemDirectives = String(elemRes.headers["content-security-policy"] ?? "")
