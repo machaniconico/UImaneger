@@ -3,6 +3,8 @@ import type { Candidate } from "../lib/types.ts";
 interface Props {
   candidates: Candidate[];
   busy?: boolean;
+  /** プロジェクトルート。指定時は絶対パスからプロジェクト相対パスを導出して表示・title に使う。 */
+  root?: string;
   onPick: (c: Candidate) => void;
 }
 
@@ -11,11 +13,27 @@ function splitPathSegments(file: string): string[] {
 }
 
 /**
+ * root が指定されている場合、file の先頭から root プレフィックスを除去した
+ * プロジェクト相対パス（`/` 区切り）を返す。一致しない場合は元の file を返す。
+ */
+function toRelativePath(file: string, root?: string): string {
+  if (!root) return file;
+  const normFile = file.replace(/\\/g, "/");
+  const normRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normRoot) return file;
+  const prefix = `${normRoot}/`;
+  if (normFile.startsWith(prefix)) {
+    return normFile.slice(prefix.length);
+  }
+  return file;
+}
+
+/**
  * 候補ファイル一覧に対して、基本は末尾 2 セグメントを表示しつつ、
  * 異なるファイル間で表示が衝突する場合は区別できる最小の末尾パスまで拡張する。
  */
-function buildDisplayPaths(candidates: Candidate[]): Map<string, string> {
-  const uniqueFiles = Array.from(new Set(candidates.map((c) => c.file)));
+function buildDisplayPaths(files: string[]): Map<string, string> {
+  const uniqueFiles = Array.from(new Set(files));
   const segmentsByFile = new Map<string, string[]>();
   const depthByFile = new Map<string, number>();
 
@@ -64,9 +82,10 @@ function buildDisplayPaths(candidates: Candidate[]): Map<string, string> {
 }
 
 /** 確度が低い/複数候補のとき、ソース候補をユーザーに選ばせる。 */
-export function Candidates({ candidates, busy, onPick }: Props) {
+export function Candidates({ candidates, busy, root, onPick }: Props) {
   if (!candidates.length) return null;
-  const displayPaths = buildDisplayPaths(candidates);
+  const fullPaths = candidates.map((c) => toRelativePath(c.file, root));
+  const displayPaths = buildDisplayPaths(fullPaths);
   return (
     <div
       role="region"
@@ -78,18 +97,20 @@ export function Candidates({ candidates, busy, onPick }: Props) {
       </div>
       <div className="flex flex-col gap-1">
         {candidates.map((c, i) => {
-          const rel = displayPaths.get(c.file) ?? c.file;
+          const fullPath = fullPaths[i];
+          const rel = displayPaths.get(fullPath) ?? fullPath;
           return (
             <button
               key={`${c.file}:${c.line}:${i}`}
               type="button"
-              title={c.file}
+              title={`${fullPath}:${c.line}`}
               onClick={() => onPick(c)}
               disabled={busy}
               className="rounded border border-neutral-700 bg-neutral-900 px-2 py-1 text-left hover:border-amber-500 disabled:opacity-50"
             >
-              <div className="truncate text-neutral-300">
-                {rel}:{c.line}
+              <div className="flex items-baseline text-neutral-300">
+                <span className="min-w-0 truncate">{rel}</span>
+                <span className="shrink-0">:{c.line}</span>
               </div>
               <div className="truncate text-neutral-500">{c.preview}</div>
             </button>
