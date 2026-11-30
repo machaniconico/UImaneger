@@ -112,9 +112,17 @@ export function diffLines(original: string, proposed: string): DiffLine[] {
   const m = b.length;
 
   // 共通接頭辞・共通接尾辞を O(n) でトリムし、中央の変更範囲だけ LCS 計算する
+  // 末尾改行なしの最終行が、改行ありの行（または最終行でない行）に誤って前方一致しないよう
+  // 改行有無も含めて一致する場合のみ共通接頭辞として消費する
+  const oldNoNL = !hasTrailingNewline(original);
+  const newNoNL = !hasTrailingNewline(proposed);
   const minLen = Math.min(n, m);
   let prefix = 0;
-  while (prefix < minLen && a[prefix] === b[prefix]) {
+  while (
+    prefix < minLen &&
+    a[prefix] === b[prefix] &&
+    (prefix === n - 1 && oldNoNL) === (prefix === m - 1 && newNoNL)
+  ) {
     prefix++;
   }
 

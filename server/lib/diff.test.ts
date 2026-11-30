@@ -421,6 +421,22 @@ describe("createUnifiedDiff", () => {
       ].join("\n")
     );
   });
+
+  it("does not prefix-match a no-trailing-newline final line against a newline-terminated repeated line", () => {
+    const out = createUnifiedDiff("foo", "foo\nfoo", "test.txt");
+    expect(out).toBe(
+      [
+        "--- a/test.txt",
+        "+++ b/test.txt",
+        "@@ -1 +1,2 @@",
+        "+foo",
+        " foo",
+        "\\ No newline at end of file",
+        "",
+      ].join("\n")
+    );
+    expect(out).not.toContain("-foo");
+  });
 });
 
 function diffLinesToUnified(original: string, proposed: string): string {
