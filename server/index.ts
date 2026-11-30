@@ -1,41 +1,69 @@
 import { serve } from "@hono/node-server";
-import { env } from "./lib/env.ts";
+import { homedir } from "node:os";
+import { env, dotenvPath, dotenvResult, formatDotEnvStatusLog } from "./lib/env.ts";
 import { stopProject } from "./lib/state.ts";
 import { killAllChildrenSync } from "./lib/runner.ts";
 import { cleanupAllBefore, sweepStaleBeforeDirs } from "./lib/worktree.ts";
+import { reapOrphanedChildren } from "./lib/orphans.ts";
+import {
+  describeListenError,
+  formatHostForUrl,
+  resolveBindHost,
+  validateStartupConfig,
+} from "./lib/startup-config.ts";
 import { createApp, resolveSecurityPorts } from "./app.ts";
 import { allowedApiOrigins } from "./middleware/security.ts";
 
-const app = createApp();
+// 設定を一括検証し、問題は 1 件 1 行で出して終了する(スタックトレースは出さない)。
+const config = validateStartupConfig();
+if (config.errors.length > 0) {
+  for (const message of config.errors) console.error(message);
+  process.exit(1);
+}
+for (const message of config.warnings) console.warn(message);
+
+const resolved = await resolveBindHost(config.host, config.allowRemote);
+if (!resolved.ok) {
+  console.error(resolved.error);
+  process.exit(1);
+}
+if (resolved.warning && config.warnings.length === 0) {
+  console.warn(resolved.warning);
+}
+
+const app = createApp({ bindHost: resolved.address });
 
 sweepStaleBeforeDirs();
+reapOrphanedChildren();
 
-const rawHost = process.env.UIM_HOST?.trim();
-const bindHost = rawHost ? rawHost : "127.0.0.1";
+const bindHost = resolved.address;
 const server = serve(
   { fetch: app.fetch, hostname: bindHost, port: env.serverPort },
   (info) => {
-    console.log(`[UImaneger] server listening on http://${bindHost}:${info.port}`);
+    console.log(
+      `[UImaneger] server listening on http://${formatHostForUrl(bindHost)}:${info.port}`
+    );
+    // ホーム配下は ~ に置き換えて出す(ユーザー名をログに残さない)
+    const home = homedir();
+    const shown = dotenvPath.startsWith(home) ? `~${dotenvPath.slice(home.length)}` : dotenvPath;
+    const dotenvLog = formatDotEnvStatusLog(dotenvResult, shown, dotenvPath);
+    if (dotenvLog.level === "warn") console.warn(dotenvLog.message);
+    else console.log(dotenvLog.message);
     const origins = allowedApiOrigins(resolveSecurityPorts());
     console.log(`[UImaneger] 許可 Origin: ${origins.join(", ")}`);
     if (!env.anthropicKey) {
       console.log(
-        "[UImaneger] 注意: ANTHROPIC_API_KEY 未設定。編集機能には .env が必要です。"
+        "[UImaneger] 注意: ANTHROPIC_API_KEY 未設定。編集機能には .env への設定が必要です。"
       );
     }
   }
 );
 
-// S5: ポート使用中(EADDRINUSE)は生スタックでなく一行の対処メッセージで終了。
+// listen 失敗(ポート使用中・ホスト名解決失敗・未知のエラー等)は生スタックでなく一行の対処メッセージで終了。
 // vite.config.ts は触らない(別プロセス)。サーバ起動時点で弾けば十分。
 server.on("error", (e: NodeJS.ErrnoException) => {
-  if (e.code === "EADDRINUSE") {
-    console.error(
-      `[UImaneger] ポート ${env.serverPort} は使用中です。別のプロセスが起動していないか確認し、必要なら UIM_SERVER_PORT を変更してください。`
-    );
-    process.exit(1);
-  }
-  throw e;
+  console.error(describeListenError(e, bindHost, env.serverPort));
+  process.exit(1);
 });
 
 // --- S4: クラッシュ安全シャットダウン ---
