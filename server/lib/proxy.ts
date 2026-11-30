@@ -658,22 +658,36 @@ export function startProxy(
         clearTimeout(headerTimer);
         headerTimer = undefined;
       }
+      req.off("data", resetActivityTimer);
+      proxyReq.off("drain", resetActivityTimer);
     };
-    // リクエスト本文を上流へ送り終えた時点から応答ヘッダ待ちの期限を測る
-    // （低速アップロード中に 504 で切らない）。
-    proxyReq.once("finish", () => {
+    const onUpstreamTimeout = () => {
+      if (upstreamRes || res.headersSent) return;
+      clearHeaderTimer();
+      console.error(
+        `[UImaneger] proxy upstream timeout (target :${targetPort}, ${headerTimeoutMs}ms)`
+      );
+      req.unpipe(proxyReq);
+      res.writeHead(504, {
+        "content-type": "text/plain; charset=utf-8",
+        connection: "close",
+      });
+      res.end("UImaneger proxy: upstream did not respond in time");
+      proxyReq.socket?.resetAndDestroy();
+      proxyReq.destroy();
+    };
+    const resetActivityTimer = () => {
       if (upstreamRes || res.headersSent || res.destroyed) return;
-      headerTimer = setTimeout(() => {
-        if (upstreamRes || res.headersSent) return;
-        console.error(
-          `[UImaneger] proxy upstream timeout (target :${targetPort}, ${headerTimeoutMs}ms)`
-        );
-        res.writeHead(504, { "content-type": "text/plain; charset=utf-8" });
-        res.end("UImaneger proxy: upstream did not respond in time");
-        proxyReq.destroy();
-      }, headerTimeoutMs);
+      if (headerTimer) clearTimeout(headerTimer);
+      headerTimer = setTimeout(onUpstreamTimeout, headerTimeoutMs);
       headerTimer.unref();
-    });
+    };
+    // 転送進捗(data/drain)がある低速アップロードは許容しつつ、
+    // 上流の読み込み停止による停滞や finish 後の無応答を headerTimeoutMs で 504 にする。
+    req.on("data", resetActivityTimer);
+    proxyReq.on("drain", resetActivityTimer);
+    proxyReq.once("finish", resetActivityTimer);
+    resetActivityTimer();
     proxyReq.on("response", (proxyRes) => {
       upstreamRes = proxyRes;
       clearHeaderTimer();

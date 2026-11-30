@@ -919,8 +919,8 @@ describe("edit proposal API", () => {
         Buffer.byteLength(u1.previousContent, "utf8") +
         Buffer.byteLength(u1.appliedContent, "utf8");
       const p2 = await requestProposal(variant(2));
-      // undo 2 件分 + 最新の表示履歴 2 件分程度は入るが、oldHistoryBytes (400B) 分だけ超える上限
-      __limits.storeMaxBytes = undoSize * 2 + 250;
+      // 履歴予算(storeMaxBytes * 0.75)に undo 2 件 + 最新履歴は収まるが、oldHistoryBytes (400B) 分だけ超える上限
+      __limits.storeMaxBytes = Math.ceil((undoSize * 2 + 250) / 0.75);
 
       const apply2 = await postJson("/api/edit/apply", {
         proposalId: p2.proposalId,
@@ -985,6 +985,34 @@ describe("edit proposal API", () => {
       expect(__stores.proposalStore.size).toBe(0);
       // 既存の undo は削られずに残る
       expect(__stores.undoStack.length).toBe(1);
+    });
+
+    it("does not deadlock with 413 during repeated propose->apply cycles under a fixed storeMaxBytes", async () => {
+      // 1 回目の提案サイズを測り、固定の storeMaxBytes（提案 4 件分）を設定
+      const first = await requestProposal(variant(1));
+      const firstEntry = __stores.proposalStore.get(first.proposalId)!;
+      const singleProposalBytes =
+        firstEntry.originalBytes.byteLength +
+        Buffer.byteLength(firstEntry.original, "utf8") +
+        Buffer.byteLength(firstEntry.proposed, "utf8") +
+        Buffer.byteLength(firstEntry.instruction, "utf8");
+      __limits.storeMaxBytes = singleProposalBytes * 4;
+
+      const firstApply = await postJson("/api/edit/apply", {
+        proposalId: first.proposalId,
+      });
+      expect(firstApply.res.status).toBe(200);
+
+      // 固定上限のまま propose -> apply を 10 回連続実行しても 413 デッドロックしない
+      for (let i = 2; i <= 11; i++) {
+        const p = await requestProposal(variant(i));
+        const applied = await postJson("/api/edit/apply", {
+          proposalId: p.proposalId,
+        });
+        expect(applied.res.status).toBe(200);
+      }
+      expect(__stores.undoStack.length).toBeGreaterThanOrEqual(1);
+      expect(readFileSync(filePath, "utf8")).toBe(variant(11));
     });
   });
 

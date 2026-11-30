@@ -107,15 +107,19 @@ function hasDeadCloneOwnerMarker(markerPath: string): boolean {
 /** シャットダウン時に進行中 clone の一時ディレクトリを同期削除する。 */
 export function cleanupActiveCloneDirsSync(): void {
   for (const dir of [...activeCloneTempDirs]) {
+    let dirRemoved = false;
     try {
       rmSync(dir, { recursive: true, force: true });
+      dirRemoved = true;
     } catch {
-      // シャットダウン中の best-effort
+      // シャットダウン中の best-effort（削除失敗時は次回 sweep のためマーカーを残す）
     }
-    try {
-      rmSync(cloneOwnerMarkerPath(dir), { force: true });
-    } catch {
-      // シャットダウン中の best-effort
+    if (dirRemoved) {
+      try {
+        rmSync(cloneOwnerMarkerPath(dir), { force: true });
+      } catch {
+        // シャットダウン中の best-effort
+      }
     }
     activeCloneTempDirs.delete(dir);
   }
@@ -139,15 +143,19 @@ export function sweepStaleCloneDirs(wsDir = env.workspacesDir): void {
     const full = join(wsDir, entry.name);
     const markerPath = cloneOwnerMarkerPath(full);
     if (!hasDeadCloneOwnerMarker(markerPath)) continue;
+    let dirRemoved = false;
     try {
       rmSync(full, { recursive: true, force: true });
+      dirRemoved = true;
     } catch {
-      // best-effort
+      // best-effort（ディレクトリ削除に失敗した場合は次回 sweep のためマーカーを残す）
     }
-    try {
-      rmSync(markerPath, { force: true });
-    } catch {
-      // best-effort
+    if (dirRemoved) {
+      try {
+        rmSync(markerPath, { force: true });
+      } catch {
+        // best-effort
+      }
     }
   }
 }
@@ -797,11 +805,15 @@ function nonEvictableBytesForProposal(): number {
   return bytes;
 }
 
+/** 履歴系（historyLog + redoStack + undoStack）の合計上限割合。残余 25% を新規提案枠として予約し 413 デッドロックを防ぐ。 */
+const HISTORY_BUDGET_RATIO = 0.75;
+
 /**
  * ストア全体の合計バイトが上限を超えたら古いものから捨てる。
  * 順序: 提案(一時的・処理中と keepProposalId は除外) → 表示用 historyLog → redoStack → undoStack。
  * proposalsOnly では提案だけを対象にする(提案の追加で undo を失わせない)。
- * undo の破棄は件数上限と同じく古い順の shift。
+ * 非 proposalsOnly（apply/undo/redo 履歴追加時）は、履歴系合計も storeMaxBytes の 75% 以内に抑えて
+ * 新規提案用の予約枠を確保する。
  */
 function enforceStoreByteLimit(
   keepProposalId?: string,
@@ -812,31 +824,34 @@ function enforceStoreByteLimit(
     for (const v of items) n += v;
     return n;
   };
-  const total = () =>
-    sum([...proposalStore.values()].map(proposalBytes)) +
+  let proposalTotal = sum([...proposalStore.values()].map(proposalBytes));
+  let historyTotal =
     sum(undoStack.map(undoEntryBytes)) +
     sum(redoStack.map(undoEntryBytes)) +
     sum(historyLog.map(historyEntryBytes));
-  let bytes = total();
   const limit = __limits.storeMaxBytes;
-  if (bytes <= limit) return;
-  const oldestProposals = [...proposalStore.entries()]
-    .filter(([id]) => id !== keepProposalId && !inFlight.has(id))
-    .sort((a, b) => a[1].createdAt - b[1].createdAt);
-  for (const [id, entry] of oldestProposals) {
-    if (bytes <= limit) return;
-    proposalStore.delete(id);
-    bytes -= proposalBytes(entry);
+  if (proposalTotal + historyTotal > limit) {
+    const oldestProposals = [...proposalStore.entries()]
+      .filter(([id]) => id !== keepProposalId && !inFlight.has(id))
+      .sort((a, b) => a[1].createdAt - b[1].createdAt);
+    for (const [id, entry] of oldestProposals) {
+      if (proposalTotal + historyTotal <= limit) break;
+      proposalStore.delete(id);
+      proposalTotal -= proposalBytes(entry);
+    }
   }
   // 新しい提案の追加では、undo/redo/history(ユーザーの復元手段)を押し出さない。
   if (proposalsOnly) return;
+  const historyLimit = Math.floor(limit * HISTORY_BUDGET_RATIO);
+  const needsEvict = () =>
+    proposalTotal + historyTotal > limit || historyTotal > historyLimit;
   // 表示用 historyLog は復元手段ではないため、redo/undo より先に退避する。
-  while (bytes > limit && historyLog.length > 0) {
-    bytes -= historyEntryBytes(historyLog.shift()!);
+  while (needsEvict() && historyLog.length > 0) {
+    historyTotal -= historyEntryBytes(historyLog.shift()!);
   }
   for (const stack of [redoStack, undoStack]) {
-    while (bytes > limit && stack.length > 0) {
-      bytes -= undoEntryBytes(stack.shift()!);
+    while (needsEvict() && stack.length > 0) {
+      historyTotal -= undoEntryBytes(stack.shift()!);
     }
   }
 }
@@ -1106,8 +1121,12 @@ api.post("/project/clone", async (c) => {
         await rename(tmpDest, dest);
         await rm(markerPath, { force: true }).catch(() => {});
       } catch (e) {
-        await rm(tmpDest, { recursive: true, force: true }).catch(() => {});
-        await rm(markerPath, { force: true }).catch(() => {});
+        const dirRemoved = await rm(tmpDest, { recursive: true, force: true })
+          .then(() => true)
+          .catch(() => false);
+        if (dirRemoved) {
+          await rm(markerPath, { force: true }).catch(() => {});
+        }
         throw e;
       } finally {
         activeCloneTempDirs.delete(tmpDest);

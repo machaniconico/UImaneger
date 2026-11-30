@@ -126,11 +126,71 @@ describe("proxy resource management", () => {
       );
       req.on("error", reject);
       req.write("part1-");
-      setTimeout(() => req.write("part2-"), 150);
-      setTimeout(() => req.end("part3"), 350);
+      setTimeout(() => req.write("part2-"), 110);
+      setTimeout(() => req.write("part3-"), 220);
+      setTimeout(() => req.end("part4"), 330);
     });
     expect(result.status).toBe(200);
-    expect(result.body).toBe("received:part1-part2-part3");
+    expect(result.body).toBe("received:part1-part2-part3-part4");
+  });
+
+  it("上流が読み込みを止めて停滞したアップロードは finish 前でも 504 にし上流を閉じる", async () => {
+    let upstreamClosed = false;
+    let upstreamReq: http.IncomingMessage | undefined;
+    const port = await setup(
+      (req, res) => {
+        upstreamReq = req;
+        req.pause();
+        req.socket.on("error", () => {});
+        req.socket.on("close", () => {
+          upstreamClosed = true;
+        });
+        res.on("close", () => {
+          upstreamClosed = true;
+        });
+      },
+      { upstreamHeaderTimeoutMs: 200 }
+    );
+    const total = 32 * 1024 * 1024;
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port,
+          method: "POST",
+          path: "/stalled-upload",
+          headers: {
+            host: `127.0.0.1:${port}`,
+            "content-type": "application/octet-stream",
+            "content-length": String(total),
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        }
+      );
+      req.on("error", () => {});
+      const chunk = Buffer.alloc(64 * 1024, 0x61);
+      let sent = 0;
+      const pump = () => {
+        while (sent < total && !req.destroyed) {
+          sent += chunk.length;
+          if (!req.write(chunk)) {
+            req.once("drain", pump);
+            return;
+          }
+        }
+        if (!req.destroyed) req.end();
+      };
+      pump();
+      setTimeout(() => reject(new Error("stalled upload did not time out")), 2000);
+    });
+    expect(status).toBe(504);
+    // pause していた上流ソケットの読み取りを再開すると、プロキシ側で切断済み(RST/EOF)のため即座に close する
+    upstreamReq?.resume();
+    await waitFor(() => upstreamClosed);
+    expect(upstreamClosed).toBe(true);
   });
 
   it("504 タイムアウト後に上流ソケットが閉じる", async () => {

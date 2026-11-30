@@ -163,4 +163,35 @@ exit 128
     expect(existsSync(join(ws, nonUuidCloneDir))).toBe(true);
     expect(existsSync(join(ws, staleFile))).toBe(true);
   });
+
+  it.skipIf(process.getuid?.() === 0)(
+    "sweepStaleCloneDirs はディレクトリ削除に失敗したとき所有者マーカーを残す",
+    () => {
+      const exited = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      const deadPid = exited.pid!;
+      const stuckUuid = ".clone-44444444-1234-4123-8123-1234567890ab";
+      const stuckDir = join(ws, stuckUuid);
+      const markerPath = join(ws, `${stuckUuid}.owner.json`);
+      mkdirSync(join(stuckDir, "sub"), { recursive: true });
+      writeFileSync(join(stuckDir, "sub", "file"), "data");
+      writeFileSync(
+        markerPath,
+        JSON.stringify({ app: "UImaneger", pid: deadPid })
+      );
+      // 親ディレクトリを書き込み不可にして rmSync(stuckDir) を失敗させる
+      chmodSync(stuckDir, 0o500);
+      try {
+        sweepStaleCloneDirs(ws);
+        expect(existsSync(stuckDir)).toBe(true);
+        // 削除失敗時は次回 sweep で再回収できるようマーカーが残ること
+        expect(existsSync(markerPath)).toBe(true);
+      } finally {
+        chmodSync(stuckDir, 0o700);
+      }
+      // 権限回復後の再 sweep で両方削除される
+      sweepStaleCloneDirs(ws);
+      expect(existsSync(stuckDir)).toBe(false);
+      expect(existsSync(markerPath)).toBe(false);
+    }
+  );
 });

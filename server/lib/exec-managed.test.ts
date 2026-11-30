@@ -9,10 +9,22 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
   }
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen >= 0) {
+        const state = stat.slice(closeParen + 2, closeParen + 3);
+        if (state === "Z" || state === "X") return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
 };
 
 describe.skipIf(process.platform === "win32")("execManaged", () => {

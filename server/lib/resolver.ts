@@ -49,8 +49,8 @@ export const __resolverTestHooks = {
   setNodeGrepTotalBytesCapForTest(value: number | null): void {
     nodeGrepTotalBytesCapOverride = value;
   },
-  collectCandidates(root: string, d: DomDescriptor) {
-    return collectCandidates(root, d);
+  collectCandidates(root: string, d: DomDescriptor, signal?: AbortSignal) {
+    return collectCandidates(root, d, signal);
   },
 };
 
@@ -99,13 +99,16 @@ function isSearchableTerm(term: string): boolean {
 async function nodeGrep(
   root: string,
   term: string,
-  max = Infinity
+  max = Infinity,
+  signal?: AbortSignal
 ): Promise<{ file: string; line: number; preview: string }[]> {
+  signal?.throwIfAborted();
   if (!isSearchableTerm(term)) return [];
   const out: { file: string; line: number; preview: string }[] = [];
   let filesScanned = 0;
 
   async function walk(dir: string): Promise<void> {
+    signal?.throwIfAborted();
     nodeGrepTreeWalks++;
     if (out.length >= max || filesScanned >= NODE_GREP_FILE_CAP) return;
     let entries;
@@ -115,6 +118,7 @@ async function nodeGrep(
       return;
     }
     for (const ent of entries) {
+      signal?.throwIfAborted();
       if (out.length >= max || filesScanned >= NODE_GREP_FILE_CAP) return;
       const full = join(dir, ent.name);
       // 隠し名・node_modules はファイルも辿らない(path-policy と同じ規則)。
@@ -130,9 +134,11 @@ async function nodeGrep(
           const s = await stat(full);
           if (s.size > NODE_GREP_MAX_FILE_SIZE) continue; // 巨大ファイルskip
           content = await readFile(full, "utf8");
-        } catch {
+        } catch (err) {
+          if (signal?.aborted) throw err;
           continue;
         }
+        signal?.throwIfAborted();
         if (!content.includes(term)) continue;
         const lines = content.split("\n");
         for (let i = 0; i < lines.length; i++) {
@@ -153,7 +159,11 @@ async function nodeGrep(
   return out;
 }
 
-async function readNodeGrepFiles(root: string): Promise<NodeGrepFile[]> {
+async function readNodeGrepFiles(
+  root: string,
+  signal?: AbortSignal
+): Promise<NodeGrepFile[]> {
+  signal?.throwIfAborted();
   const files: NodeGrepFile[] = [];
   let filesScanned = 0;
   let totalBytes = 0;
@@ -176,6 +186,7 @@ async function readNodeGrepFiles(root: string): Promise<NodeGrepFile[]> {
   }
 
   async function walk(dir: string): Promise<void> {
+    signal?.throwIfAborted();
     nodeGrepTreeWalks++;
     if (filesScanned >= NODE_GREP_FILE_CAP || totalBytesCapReached) return;
     let entries;
@@ -185,6 +196,7 @@ async function readNodeGrepFiles(root: string): Promise<NodeGrepFile[]> {
       return;
     }
     for (const ent of entries) {
+      signal?.throwIfAborted();
       if (filesScanned >= NODE_GREP_FILE_CAP || totalBytesCapReached) return;
       const full = join(dir, ent.name);
       // 隠し名・node_modules はファイルも辿らない(path-policy と同じ規則)。
@@ -201,9 +213,11 @@ async function readNodeGrepFiles(root: string): Promise<NodeGrepFile[]> {
           // Node grep caches file contents; stop before reading beyond the total cap.
           if (stopForTotalBytesCap(s.size)) return;
           const content = await readFile(full, "utf8");
+          signal?.throwIfAborted();
           totalBytes += s.size;
           files.push({ file: resolve(full), content });
-        } catch {
+        } catch (err) {
+          if (signal?.aborted) throw err;
           continue;
         }
       }
@@ -529,10 +543,12 @@ export function hasRareTerm(matched: ScoredTerm[]): boolean {
 async function rgSearch(
   root: string,
   term: string,
-  max = 20
+  max = 20,
+  signal?: AbortSignal
 ): Promise<{ file: string; line: number; preview: string }[]> {
+  signal?.throwIfAborted();
   if (!isSearchableTerm(term)) return [];
-  if (!(await isRgUsable())) return nodeGrep(root, term, max);
+  if (!(await isRgUsable())) return nodeGrep(root, term, max, signal);
   const parse = (stdout: string) => {
     const out: { file: string; line: number; preview: string }[] = [];
     for (const line of stdout.split("\n")) {
@@ -581,10 +597,15 @@ async function rgSearch(
         term,
         root,
       ],
-      { maxBuffer: 4 * 1024 * 1024, env: buildChildEnv() }
+      {
+        maxBuffer: 4 * 1024 * 1024,
+        env: buildChildEnv(),
+        ...(signal ? { signal } : {}),
+      }
     );
     return parse(stdout);
   } catch (e: any) {
+    if (signal?.aborted) throw e;
     // rg は exit 1=一致なし、exit 2=一部読めないファイルがあった場合でも
     // stdout には有効なマッチが入る。stdout があれば解析する。
     if (e && typeof e.stdout === "string" && e.stdout) return parse(e.stdout);
@@ -597,9 +618,14 @@ async function rgSearch(
  * rgSearch は候補位置取得のため上限20で打ち切るので、希少性判定には
  * 上限なしのカウント専用クエリ(--count-matches)を使う。
  */
-async function rgCount(root: string, term: string): Promise<number> {
+async function rgCount(
+  root: string,
+  term: string,
+  signal?: AbortSignal
+): Promise<number> {
+  signal?.throwIfAborted();
   if (!isSearchableTerm(term)) return 0;
-  if (!(await isRgUsable())) return (await nodeGrep(root, term)).length;
+  if (!(await isRgUsable())) return (await nodeGrep(root, term, Infinity, signal)).length;
   const parse = (stdout: string) => {
     let total = 0;
     for (const line of stdout.split("\n")) {
@@ -641,10 +667,15 @@ async function rgCount(root: string, term: string): Promise<number> {
         term,
         root,
       ],
-      { maxBuffer: 4 * 1024 * 1024, env: buildChildEnv() }
+      {
+        maxBuffer: 4 * 1024 * 1024,
+        env: buildChildEnv(),
+        ...(signal ? { signal } : {}),
+      }
     );
     return parse(stdout);
   } catch (e: any) {
+    if (signal?.aborted) throw e;
     // exit 2 (一部読めず) でも stdout のカウントは有効
     if (e && typeof e.stdout === "string" && e.stdout) return parse(e.stdout);
     return 0; // 一致なし(rg exit 1) or rg 無し
@@ -759,14 +790,17 @@ function clampLine(line: number, totalLines: number): number {
 async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
-  worker: (item: T, index: number) => Promise<R>
+  worker: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal
 ): Promise<R[]> {
+  signal?.throwIfAborted();
   const results = new Array<R>(items.length);
   let next = 0;
   const workers = Array.from(
     { length: Math.min(concurrency, items.length) },
     async () => {
       while (true) {
+        signal?.throwIfAborted();
         const index = next++;
         if (index >= items.length) return;
         results[index] = await worker(items[index], index);
@@ -780,9 +814,13 @@ async function mapWithConcurrency<T, R>(
 /** textSnippet 単語分割フォールバックを含む候補収集 */
 async function collectCandidates(
   root: string,
-  d: DomDescriptor
+  d: DomDescriptor,
+  signal?: AbortSignal
 ): Promise<{ candidates: CandidateAgg[]; termHits: Map<string, number> }> {
-  if (!(await isRgUsable())) return collectCandidatesWithNodeGrep(root, d);
+  signal?.throwIfAborted();
+  if (!(await isRgUsable())) {
+    return collectCandidatesWithNodeGrep(root, d, signal);
+  }
 
   const terms = buildTerms(d);
   // term → 総ヒット件数 (rarity 計算用に第1パスで集計するため、最初は hits=0 で埋める)
@@ -795,11 +833,12 @@ async function collectCandidates(
     RG_TERM_CONCURRENCY,
     async ({ term, kind }) => {
       const [hits, count] = await Promise.all([
-        rgSearch(root, term),
-        rgCount(root, term),
+        rgSearch(root, term, 20, signal),
+        rgCount(root, term, signal),
       ]);
       return { term, kind, hits, count };
-    }
+    },
+    signal
   );
   for (const { term, kind, hits, count } of termResults) {
     termHits.set(term, count);
@@ -826,10 +865,18 @@ async function collectCandidates(
     : false;
   if (!didFullTextHit && d.textSnippet) {
     const words = splitWords(d.textSnippet);
-    const wordResults = await mapWithConcurrency(words, RG_TERM_CONCURRENCY, async (w) => {
-      const [count, hits] = await Promise.all([rgCount(root, w), rgSearch(root, w)]);
-      return { word: w, count, hits };
-    });
+    const wordResults = await mapWithConcurrency(
+      words,
+      RG_TERM_CONCURRENCY,
+      async (w) => {
+        const [count, hits] = await Promise.all([
+          rgCount(root, w, signal),
+          rgSearch(root, w, 20, signal),
+        ]);
+        return { word: w, count, hits };
+      },
+      signal
+    );
     for (const { word: w, count, hits } of wordResults) {
       // 1 word で 100 件も引っかかるようならノイズなので無視 (真の件数で判定)
       if (count === 0 || count > 100) continue;
@@ -871,14 +918,17 @@ async function collectCandidates(
 
 async function collectCandidatesWithNodeGrep(
   root: string,
-  d: DomDescriptor
+  d: DomDescriptor,
+  signal?: AbortSignal
 ): Promise<{ candidates: CandidateAgg[]; termHits: Map<string, number> }> {
+  signal?.throwIfAborted();
   const terms = buildTerms(d);
-  const files = await readNodeGrepFiles(root);
+  const files = await readNodeGrepFiles(root, signal);
   const termHits = new Map<string, number>();
   const byKey = new Map<string, CandidateAgg>();
 
   for (const { term, kind } of terms) {
+    signal?.throwIfAborted();
     const hits = searchNodeGrepFiles(files, term, 20);
     termHits.set(term, countNodeGrepFiles(files, term));
     if (hits.length === 0) continue;
@@ -903,6 +953,7 @@ async function collectCandidatesWithNodeGrep(
   if (!didFullTextHit && d.textSnippet) {
     const words = splitWords(d.textSnippet);
     for (const w of words) {
+      signal?.throwIfAborted();
       const count = countNodeGrepFiles(files, w);
       if (count === 0 || count > 100) continue;
       const hits = searchNodeGrepFiles(files, w, 20);
@@ -1011,7 +1062,7 @@ export async function resolveSource(
 
   // --- 層B: 汎用クラス除外スコアリング + フォールバック ---
   // 候補全体に保護判定をかけてから preview を作り、LLM に渡す。
-  const candidates = (await collectCandidates(root, d)).candidates.filter(
+  const candidates = (await collectCandidates(root, d, opts.signal)).candidates.filter(
     (c) => !isProtectedPath(root, c.file)
   );
 
