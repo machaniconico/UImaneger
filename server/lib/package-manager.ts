@@ -149,11 +149,15 @@ function isFile(candidate: string): boolean {
  * PATH より先に探して悪意ある .cmd/.bat/.exe を実行する CWD ハイジャックを防ぐため。
  * PATH の各要素で PATHEXT の順に探し、最初に見つかった実体の拡張子で判定する。
  */
+function hasPathSeparator(value: string): boolean {
+  return value.includes("\\") || value.includes("/");
+}
+
 function resolveWindowsExecutable(
   command: string,
   env: { PATH?: string; Path?: string; PATHEXT?: string }
 ): ResolvedWindowsExecutable | null {
-  if (/[\\/]/.test(command)) return null;
+  if (hasPathSeparator(command)) return null;
   // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 文字クラス 1 つと末尾アンカーのみで入れ子の量指定子なし
   const hasExtension = /\.[^.\\/]+$/.test(command);
   let extensions = (env.PATHEXT ?? "")
@@ -221,7 +225,7 @@ export function prepareCommandInvocation(
   if (platform === "win32") {
     // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 固定の拡張子照合で量指定子なし
     const isExplicitBatch = /\.(?:cmd|bat)$/i.test(command);
-    const isBareCommand = !/[\\/]/.test(command);
+    const isBareCommand = !hasPathSeparator(command);
     const resolved =
       !isExplicitBatch && isBareCommand
         ? resolveWindowsExecutable(command, options.env ?? process.env)
