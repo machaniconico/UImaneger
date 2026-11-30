@@ -1,3 +1,4 @@
+import { isLoopbackBindHost } from "../lib/bind-host.ts";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -174,7 +175,14 @@ export function sweepStaleCloneDirs(wsDir = env.workspacesDir): void {
     }
   }
 }
-export const api = new Hono();
+
+export type ApiAppEnv = {
+  Variables: {
+    resolvedBindHost?: string;
+  };
+};
+
+export const api = new Hono<ApiAppEnv>();
 
 // --- diff提案フロー の メモリストア (プロセス内) ---
 type Confidence = "high" | "medium" | "low";
@@ -524,12 +532,7 @@ export function isTrustedRunCommandHost(
   );
 }
 
-export function isLoopbackBindHost(
-  rawHost: string | undefined = process.env.UIM_HOST
-): boolean {
-  const host = rawHost?.trim().toLowerCase() || "127.0.0.1";
-  return host === "localhost" || host === "127.0.0.1" || host === "::1";
-}
+export { isLoopbackBindHost };
 
 function normalizeRunCommand(
   value: unknown
@@ -574,8 +577,11 @@ function normalizeInstruction(
   return { ok: true, instruction };
 }
 
-function runCommandAccessAllowed(host: string | undefined): boolean {
-  return isLoopbackBindHost() && isTrustedRunCommandHost(host);
+function runCommandAccessAllowed(
+  host: string | undefined,
+  bindHost?: string
+): boolean {
+  return isLoopbackBindHost(bindHost ?? process.env.UIM_HOST) && isTrustedRunCommandHost(host);
 }
 
 function cloneDirectoryName(repo: string): string {
@@ -1034,7 +1040,7 @@ api.post("/project/open", async (c) => {
     return c.json({ error: normalizedCommand.error }, 400);
   }
   const runCommand = normalizedCommand.command;
-  if (runCommand && !runCommandAccessAllowed(c.req.header("host"))) {
+  if (runCommand && !runCommandAccessAllowed(c.req.header("host"), c.get("resolvedBindHost"))) {
     return c.json(
       { error: "runCommand の実行にはローカルからのアクセスが必要です" },
       403
@@ -1072,7 +1078,7 @@ api.post("/project/clone", async (c) => {
     return c.json({ error: normalizedCommand.error }, 400);
   }
   const runCommand = normalizedCommand.command;
-  if (runCommand && !runCommandAccessAllowed(c.req.header("host"))) {
+  if (runCommand && !runCommandAccessAllowed(c.req.header("host"), c.get("resolvedBindHost"))) {
     return c.json(
       { error: "runCommand の実行にはローカルからのアクセスが必要です" },
       403

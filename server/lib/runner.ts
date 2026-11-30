@@ -4,6 +4,7 @@ import { delimiter, join, resolve } from "node:path";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { buildChildEnv } from "./child-env.ts";
+import { recordChild, removeChildRecord } from "./orphans.ts";
 import {
   detectPackageManager,
   packageBinaryPlan,
@@ -500,13 +501,55 @@ export type LoopbackHost = "127.0.0.1" | "::1";
 
 const liveChildren = new Set<ChildProcess>();
 
-function registerChild(
+function hasNonZombieInProcessGroup(pgid: number): boolean {
+  let entries: string[];
+  try {
+    entries = readdirSync("/proc");
+  } catch {
+    return true; // /proc が読めない場合は安全側(生存扱い)に倒す
+  }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const paren = stat.lastIndexOf(")");
+      if (paren === -1) continue;
+      const rest = stat.slice(paren + 2).split(" ");
+      if (rest[0] === "Z" || rest[0] === "X") continue;
+      if (Number(rest[2]) === pgid) return true;
+    } catch {
+      // 競合で消えた・読めないプロセスは無視
+    }
+  }
+  return false;
+}
+
+function isProcessGroupAlive(pgid: number): boolean {
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(-pgid, 0);
+    // Linux の kill(-pgid, 0) は未回収ゾンビだけのグループでも成功するため、非ゾンビの生存を確認する。
+    if (process.platform === "linux") return hasNonZombieInProcessGroup(pgid);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+export function registerChild(
   proc: ChildProcess,
   opts?: { keepUntilClose?: boolean }
 ): () => void {
   liveChildren.add(proc);
+  // SIGKILL/OOM で server ごと落ちても次回起動で孤児を掃除できるよう識別情報を残す。
+  const childPid = proc.pid;
+  if (typeof childPid === "number" && childPid > 0) recordChild(childPid);
   const unregister = () => {
     liveChildren.delete(proc);
+    // 先頭が終了しても同一プロセスグループが生存中なら孤児記録を即削除しない。
+    if (typeof childPid === "number" && childPid > 0 && !isProcessGroupAlive(childPid)) {
+      removeChildRecord(childPid);
+    }
   };
   if (!opts?.keepUntilClose) {
     proc.once("exit", unregister);
@@ -531,10 +574,12 @@ export function killAllChildrenSync(): void {
     liveChildren.delete(proc);
     if (typeof proc.pid === "number" && proc.pid > 0) {
       if (process.platform === "win32" && taskkill(proc.pid, true)) {
+        removeChildRecord(proc.pid);
         continue;
       }
       try {
         process.kill(-proc.pid, "SIGKILL");
+        removeChildRecord(proc.pid);
         continue;
       } catch {
         // プロセスグループ kill に失敗したら直接子へフォールバック
@@ -544,6 +589,9 @@ export function killAllChildrenSync(): void {
       proc.kill("SIGKILL");
     } catch {
       // 既に終了済みなら無視
+    }
+    if (typeof proc.pid === "number" && proc.pid > 0 && !isProcessGroupAlive(proc.pid)) {
+      removeChildRecord(proc.pid);
     }
   }
 }
@@ -619,6 +667,16 @@ export async function killGroup(
   await waitForExit(proc, opts?.graceMs ?? 3_000);
   signalGroup(proc, "SIGKILL");
   await waitForExit(proc, 1_000);
+  if (typeof proc.pid === "number" && proc.pid > 0) {
+    // グループ停止後に孤児記録を削除する(先頭終了時点で残っていた記録もここで掃除)。
+    if (!isProcessGroupAlive(proc.pid)) {
+      removeChildRecord(proc.pid);
+    } else {
+      // SIGKILL 直後のカーネル回収を短く待って再確認
+      await new Promise((r) => setTimeout(r, 50));
+      if (!isProcessGroupAlive(proc.pid)) removeChildRecord(proc.pid);
+    }
+  }
 }
 
 /**

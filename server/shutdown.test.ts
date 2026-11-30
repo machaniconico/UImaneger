@@ -18,6 +18,7 @@ vi.mock("./lib/state.ts", () => ({
 vi.mock("./lib/runner.ts", () => ({
   killAllChildrenSync: mocks.killAllChildrenSync,
 }));
+vi.mock("./lib/orphans.ts", () => ({ reapOrphanedChildren: () => ({ killed: [] }) }));
 vi.mock("./lib/worktree.ts", () => ({
   cleanupAllBefore: mocks.cleanupAllBefore,
   sweepStaleBeforeDirs: mocks.sweepStaleBeforeDirs,

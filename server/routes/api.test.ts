@@ -407,6 +407,64 @@ describe("project security helpers", () => {
     }
   });
 
+  it("rejects a custom command when UIM_HOST=localhost resolved to a non-loopback bindHost", async () => {
+    const previous = process.env.UIM_HOST;
+    process.env.UIM_HOST = "localhost";
+    const { createApp } = await import("../app.ts");
+    const remoteApp = createApp({ bindHost: "192.168.1.10", useLogger: false });
+    try {
+      const res = await remoteApp.request("/api/project/open", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Host: "localhost:5174",
+          Origin: "http://localhost:5174",
+        },
+        body: JSON.stringify({ path: root, runCommand: "npm run dev" }),
+      });
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toContain("ローカル");
+    } finally {
+      createApp({ bindHost: undefined, useLogger: false });
+      if (previous === undefined) delete process.env.UIM_HOST;
+      else process.env.UIM_HOST = previous;
+    }
+  });
+
+  it("scopes bindHost policy per createApp instance without global overwrite", async () => {
+    const previous = process.env.UIM_HOST;
+    process.env.UIM_HOST = "localhost";
+    const { createApp } = await import("../app.ts");
+    const remoteApp = createApp({ bindHost: "192.168.1.10", useLogger: false });
+    const localApp = createApp({ bindHost: "127.0.0.1", useLogger: false });
+    try {
+      const headers = {
+        "Content-Type": "application/json",
+        Host: "localhost:5174",
+        Origin: "http://localhost:5174",
+      };
+      // localApp を後から作っても remoteApp は引き続き 403 で拒否される
+      const remoteRes = await remoteApp.request("/api/project/open", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: root, runCommand: "npm run dev" }),
+      });
+      expect(remoteRes.status).toBe(403);
+
+      // localApp はカスタムコマンド許可ゲートを通過する(403 にならない)
+      const localRes = await localApp.request("/api/project/open", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: "/nonexistent-uim-dir", runCommand: "npm run dev" }),
+      });
+      expect(localRes.status).toBe(400);
+    } finally {
+      if (previous === undefined) delete process.env.UIM_HOST;
+      else process.env.UIM_HOST = previous;
+    }
+  });
+
   it.each([
     ["number", 42],
     ["object", { command: "npm run dev" }],
