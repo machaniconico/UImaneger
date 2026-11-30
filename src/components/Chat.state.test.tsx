@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Chat } from "./Chat";
 import { api } from "../lib/api";
@@ -192,5 +192,37 @@ describe("Chat instruction draft", () => {
     await user.click(screen.getByRole("button", { name: /差分を生成/ }));
     const el = await waitFor(() => screen.getByText(/xxxxxxxx/));
     expect(el.className).toContain("break-words");
+  });
+
+  it("expands a collapsed >400-line diff on Ctrl/Cmd+Enter instead of applying immediately, then applies after expansion", async () => {
+    const user = userEvent.setup();
+    const bigDiff = Array.from({ length: 500 }, (_, i) => `+line ${i}`).join("\n");
+    vi.mocked(api.editStream).mockResolvedValue({
+      ...proposal,
+      diff: bigDiff,
+    });
+    vi.mocked(api.applyEdit).mockResolvedValue({
+      ok: true,
+      relFile: "src/App.tsx",
+      undoDepth: 1,
+    });
+
+    render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+    const textarea = screen.getByRole("textbox", { name: "編集指示" });
+    await user.type(textarea, "大きく変更");
+    await user.click(screen.getByRole("button", { name: /差分を生成/ }));
+    await screen.findByRole("button", {
+      name: "全 500 行を承認して適用（うち 100 行は未表示）",
+    });
+
+    // 1回目の Ctrl+Enter: 折りたたみ中なので適用せず展開して確認を促す
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    expect(api.applyEdit).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /残り/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "承認して適用" })).not.toBeNull();
+
+    // 展開後の Ctrl+Enter: 適用が実行される
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(api.applyEdit).toHaveBeenCalledWith("p1"));
   });
 });

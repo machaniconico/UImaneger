@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
-import { useEffect, useRef } from "react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useEffect, useRef, useState } from "react";
 import { App } from "./App";
 import { api } from "./lib/api";
+import { instructionDraftKey, readDraft, writeDraft } from "./lib/draft";
 import type { ProjectInfo } from "./lib/types";
 
 vi.mock("./lib/api", () => ({
@@ -13,30 +14,67 @@ vi.mock("./lib/api", () => ({
 }));
 
 let chatMounts = 0;
+let beforeMounts = 0;
+let afterMounts = 0;
 vi.mock("./components/ProjectBar.tsx", () => ({
-  ProjectBar: ({ info, setBusy, onInfo }: any) => (
+  ProjectBar: ({ info, setBusy, onInfo, onError }: any) => (
     <section>
       <div>bar-root:{info?.root ?? "none"}</div>
       <button onClick={() => setBusy(true)}>set-busy</button>
       <button onClick={() => setBusy(false)}>unset-busy</button>
       <button onClick={() => onInfo({ ...infoB })}>open-b</button>
+      <button onClick={() => onInfo({ ...info, running: true })}>reopen-a</button>
+      <button onClick={() => onInfo({ ...info, running: false })}>stop-keep-root</button>
       <button onClick={() => onInfo(null)}>stop-project</button>
+      <button onClick={() => onError("起動失敗")}>emit-open-error</button>
     </section>
   ),
 }));
 vi.mock("./components/BeforePreview.tsx", () => ({
-  BeforePreview: ({ info }: any) => <div>before-port:{info?.beforeProxyPort ?? "none"}</div>,
+  BeforePreview: ({ info }: any) => {
+    const id = useRef(0);
+    if (id.current === 0) id.current = ++beforeMounts;
+    return (
+      <div>
+        before-port:{info?.beforeProxyPort ?? "none"} before-mount:{id.current}
+      </div>
+    );
+  },
 }));
 vi.mock("./components/AfterPreview.tsx", () => ({
-  AfterPreview: ({ info }: any) => <div>after-port:{info?.afterProxyPort ?? "none"}</div>,
+  AfterPreview: ({ info }: any) => {
+    const id = useRef(0);
+    if (id.current === 0) id.current = ++afterMounts;
+    return (
+      <div>
+        after-port:{info?.afterProxyPort ?? "none"} after-mount:{id.current}
+      </div>
+    );
+  },
 }));
 vi.mock("./components/Chat.tsx", () => ({
-  Chat: ({ projectBusy }: any) => {
+  Chat: ({ projectBusy, root }: any) => {
     const id = useRef(0);
+    const key = root ? instructionDraftKey(root) : "";
+    const [draft, setDraft] = useState(() => (key ? readDraft(key) : ""));
     useEffect(() => {
       id.current = ++chatMounts;
     }, []);
-    return <div>chat-mounts:{chatMounts} project-busy:{String(Boolean(projectBusy))}</div>;
+    useEffect(() => {
+      if (key) writeDraft(key, draft);
+    }, [key, draft]);
+    return (
+      <div>
+        <div>
+          chat-mounts:{chatMounts} project-busy:{String(Boolean(projectBusy))}
+        </div>
+        <input
+          aria-label="mock-chat-draft"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+      </div>
+    );
   },
 }));
 vi.mock("./components/GitPanel.tsx", () => ({
@@ -79,6 +117,9 @@ describe("App status polling is the single source of project info", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     chatMounts = 0;
+    beforeMounts = 0;
+    afterMounts = 0;
+    sessionStorage.clear();
   });
   afterEach(() => {
     cleanup();
@@ -90,14 +131,14 @@ describe("App status polling is the single source of project info", () => {
     vi.mocked(api.status).mockResolvedValue(resp(info));
     render(<App />);
     await act(async () => {});
-    expect(screen.getByText("after-port:6175")).not.toBeNull();
+    expect(screen.getByText(/after-port:6175/)).not.toBeNull();
 
     vi.mocked(api.status).mockResolvedValue(resp({ ...info, afterProxyPort: 7000, beforeProxyPort: 7001 }));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000);
     });
-    expect(screen.getByText("after-port:7000")).not.toBeNull();
-    expect(screen.getByText("before-port:7001")).not.toBeNull();
+    expect(screen.getByText(/after-port:7000/)).not.toBeNull();
+    expect(screen.getByText(/before-port:7001/)).not.toBeNull();
     expect(screen.getByText(/status-port:7000/)).not.toBeNull();
   });
 
@@ -252,5 +293,97 @@ describe("App status polling is the single source of project info", () => {
     });
     expect(sessionStorage.getItem("uim:draft:instruction:/b")).toBeNull();
     sessionStorage.clear();
+  });
+
+  it("remounts both previews when polled root changes even if preview ports stay the same", async () => {
+    vi.mocked(api.status).mockResolvedValue(resp(info));
+    render(<App />);
+    await act(async () => {});
+    const beforeAtA = screen.getByText(/before-mount:/).textContent;
+    const afterAtA = screen.getByText(/after-mount:/).textContent;
+
+    // 同じポートのまま別タブで root だけ A -> B に切り替わったケース
+    vi.mocked(api.status).mockResolvedValue(
+      resp({ ...info, root: "/b", name: "b" })
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(screen.getByText(/before-mount:/).textContent).not.toBe(beforeAtA);
+    expect(screen.getByText(/after-mount:/).textContent).not.toBe(afterAtA);
+  });
+
+  it("clears instruction draft in both sessionStorage and Chat memory when stop returns running:false with same root", async () => {
+    vi.mocked(api.status).mockResolvedValue(resp(info));
+    render(<App />);
+    await act(async () => {});
+
+    fireEvent.change(screen.getByLabelText("mock-chat-draft"), {
+      target: { value: "未送信の下書き" },
+    });
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBe("未送信の下書き");
+
+    await act(async () => {
+      screen.getByText("stop-keep-root").click();
+    });
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBeNull();
+    expect((screen.getByLabelText("mock-chat-draft") as HTMLInputElement).value).toBe("");
+
+    await act(async () => {
+      screen.getByText("reopen-a").click();
+    });
+    expect((screen.getByLabelText("mock-chat-draft") as HTMLInputElement).value).toBe("");
+  });
+
+  it("clears startupFailed and startup error when background polling recovers, without clearing unrelated errors", async () => {
+    vi.mocked(api.status).mockRejectedValue(new Error("down"));
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+    });
+    expect(screen.getByRole("alert")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "再試行" })).not.toBeNull();
+
+    // 定期ポーリングが成功したら起動時エラーと再試行ボタンを消す
+    vi.mocked(api.status).mockResolvedValue(resp(info));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "再試行" })).toBeNull();
+
+    // 一方で open 失敗など無関係なエラーは定期ポーリング成功で消さない
+    await act(async () => {
+      screen.getByText("emit-open-error").click();
+    });
+    expect(screen.getByRole("alert").textContent).toContain("起動失敗");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(screen.getByRole("alert").textContent).toContain("起動失敗");
+  });
+
+  it("does not let a stale initial success clear offline set by a newer failed poll", async () => {
+    let resolveInitialA!: (v: ReturnType<typeof resp>) => void;
+    vi.mocked(api.status)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveInitialA = resolve;
+        })
+      )
+      .mockRejectedValueOnce(new Error("down"));
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(screen.getByText(/offline:true/)).not.toBeNull();
+
+    // 古い初回応答が後から成功しても offline と未読込状態のまま
+    await act(async () => {
+      resolveInitialA(resp(info));
+    });
+    expect(screen.getByText(/offline:true/)).not.toBeNull();
+    expect(screen.getByText("git-root:none")).not.toBeNull();
   });
 });

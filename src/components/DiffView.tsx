@@ -5,11 +5,13 @@ interface Props {
   relFile?: string;
   confidence?: "high" | "medium" | "low";
   busy?: boolean;
+  expanded?: boolean;
+  onExpand?: () => void;
   onApply: () => void;
   onReject: () => void;
 }
 
-const DIFF_LINE_LIMIT = 400;
+export const DIFF_LINE_LIMIT = 400;
 
 const confLabel: Record<string, string> = {
   high: "確度: 高",
@@ -28,17 +30,25 @@ export function DiffView({
   relFile,
   confidence,
   busy,
+  expanded,
+  onExpand,
   onApply,
   onReject,
 }: Props) {
   const [copied, setCopied] = useState(false);
   const copiedTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [expanded, setExpanded] = useState(false);
+  const [localExpanded, setLocalExpanded] = useState(false);
+  const isExpanded = expanded ?? localExpanded;
   const hiddenNoticeId = useId();
   const allLines = diff.split("\n");
   const totalLines = allLines.length;
-  const hidden = expanded ? 0 : Math.max(0, totalLines - DIFF_LINE_LIMIT);
+  const hidden = isExpanded ? 0 : Math.max(0, totalLines - DIFF_LINE_LIMIT);
   const lines = hidden > 0 ? allLines.slice(0, DIFF_LINE_LIMIT) : allLines;
+
+  function handleExpand() {
+    setLocalExpanded(true);
+    onExpand?.();
+  }
 
   useEffect(() => {
     return () => {
@@ -107,7 +117,7 @@ export function DiffView({
         <>
           <button
             type="button"
-            onClick={() => setExpanded(true)}
+            onClick={handleExpand}
             className="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs text-neutral-300 hover:border-neutral-600 hover:bg-neutral-700"
           >
             残り {hidden} 行を表示

@@ -12,7 +12,7 @@ import {
   writeDraft,
 } from "../lib/draft.ts";
 import type { EditModel } from "../lib/api.ts";
-import { DiffView } from "./DiffView.tsx";
+import { DIFF_LINE_LIMIT, DiffView } from "./DiffView.tsx";
 import { Candidates } from "./Candidates.tsx";
 
 interface Msg {
@@ -75,6 +75,7 @@ export function Chat({
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [busy, setBusy] = useState(false);
   const [proposal, setProposal] = useState<EditProposal | null>(null);
+  const [diffExpanded, setDiffExpanded] = useState(false);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [lastInstruction, setLastInstruction] = useState("");
   const [undoDepth, setUndoDepth] = useState(0);
@@ -430,6 +431,28 @@ export function Chat({
   }
 
   useEffect(() => {
+    setDiffExpanded(false);
+  }, [proposal?.proposalId, proposal?.diff]);
+
+  const isDiffCollapsed = Boolean(
+    proposal?.diff &&
+      !diffExpanded &&
+      proposal.diff.split("\n").length > DIFF_LINE_LIMIT
+  );
+
+  function applyFromShortcut() {
+    if (isDiffCollapsed) {
+      setDiffExpanded(true);
+      log({
+        role: "system",
+        text: "未表示の差分を展開しました。内容を確認してから再度承認してください。",
+      });
+      return;
+    }
+    void apply();
+  }
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement | null;
@@ -445,13 +468,13 @@ export function Chat({
       if (isModifierEnter && target === textareaRef.current) {
         event.preventDefault();
         if (instruction.trim()) void send();
-        else if (proposal?.diff) void apply();
+        else if (proposal?.diff) applyFromShortcut();
         return;
       }
       if (isTextInput) return;
       if (isModifierEnter && selected && proposal?.diff) {
         event.preventDefault();
-        void apply();
+        applyFromShortcut();
       } else if (
         event.key === "Escape" &&
         (selectionModeActive || selected)
@@ -649,6 +672,8 @@ export function Chat({
             relFile={proposal.relFile}
             confidence={proposal.confidence}
             busy={busy || projectBusy}
+            expanded={diffExpanded}
+            onExpand={() => setDiffExpanded(true)}
             onApply={apply}
             onReject={reject}
           />

@@ -45,6 +45,7 @@ export function App() {
   const [warning, setWarning] = useState("");
   // 起動時のステータス取得に失敗した状態(再試行ボタンを出す)
   const [startupFailed, setStartupFailed] = useState(false);
+  const startupFailedRef = useRef(false);
   const [loadNonce, setLoadNonce] = useState(0);
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<DomDescriptor | null>(null);
@@ -64,10 +65,22 @@ export function App() {
   // 定期取得の重複発行を防ぐ
   const pollInFlightRef = useRef(false);
 
+  function activeDraftRoot(next: ProjectInfo | null | undefined): string | undefined {
+    return next?.running ? next.root : undefined;
+  }
+
   function handleInfo(next: ProjectInfo | null) {
     statusGenRef.current++;
-    pruneInstructionDrafts(next?.root);
+    pruneInstructionDrafts(activeDraftRoot(next));
     setInfo(next);
+  }
+
+  function handleProjectError(message: string) {
+    if (message) {
+      startupFailedRef.current = false;
+      setStartupFailed(false);
+    }
+    setError(message);
   }
 
   function handleSetBusy(next: boolean) {
@@ -89,12 +102,13 @@ export function App() {
     setStatus(s);
     setOffline(false);
     setHasKey(s.hasKey);
-    if (clearStartupError) {
+    if (clearStartupError || startupFailedRef.current) {
+      startupFailedRef.current = false;
       setError("");
       setStartupFailed(false);
     }
     if (busyRef.current) return true;
-    pruneInstructionDrafts(s.info?.root);
+    pruneInstructionDrafts(activeDraftRoot(s.info));
     // サーバ再起動・別タブでの切替・dev server 停止で root / port が変わったら追従する
     setInfo((prev) =>
       JSON.stringify(prev) === JSON.stringify(s.info) ? prev : s.info
@@ -120,6 +134,7 @@ export function App() {
         .catch(() => {
           if (!alive) return;
           if (reqGen !== statusGenRef.current || reqSeq <= statusAppliedSeqRef.current) return;
+          statusAppliedSeqRef.current = reqSeq;
           setOffline(true);
         })
         .finally(() => {
@@ -175,12 +190,14 @@ export function App() {
         lastReqGen === statusGenRef.current &&
         statusAppliedSeqRef.current < lastReqSeq
       ) {
+        statusAppliedSeqRef.current = lastReqSeq;
         setOffline(true);
         setError(
           isNetworkError(lastError)
             ? SERVER_UNREACHABLE_MESSAGE
             : getErrorMessage(lastError)
         );
+        startupFailedRef.current = true;
         setStartupFailed(true);
       }
     }
@@ -228,7 +245,7 @@ export function App() {
           busy={busy}
           setBusy={handleSetBusy}
           onInfo={handleInfo}
-          onError={setError}
+          onError={handleProjectError}
           onWarning={setWarning}
           selectMode={selectMode}
           setSelectMode={setSelectMode}
@@ -243,6 +260,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
+                  startupFailedRef.current = false;
                   setError("");
                   setStartupFailed(false);
                   setLoadNonce((n) => n + 1);
@@ -264,8 +282,8 @@ export function App() {
         )}
         <div className="min-h-[420px] flex-1">
           <Chat
-            key={info?.root ?? "none"}
-            root={info?.root}
+            key={info?.running ? info.root : "none"}
+            root={info?.running ? info.root : undefined}
             projectBusy={busy}
             selected={selected}
             hasKey={hasKey}
@@ -284,6 +302,7 @@ export function App() {
       {/* 中央: 編集前 */}
       <main className="min-w-0 flex-1 border-r border-neutral-800">
         <BeforePreview
+          key={info?.root ?? "none"}
           info={info}
           selectMode={selectMode}
           onSelect={onSelect}
@@ -293,7 +312,7 @@ export function App() {
 
       {/* 右: 変更後 */}
       <section className="min-w-0 flex-1">
-        <AfterPreview info={info} reloadKey={reloadKey} />
+        <AfterPreview key={info?.root ?? "none"} info={info} reloadKey={reloadKey} />
       </section>
     </div>
   );
