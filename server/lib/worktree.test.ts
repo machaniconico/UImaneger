@@ -82,7 +82,7 @@ describe("prepareBefore / cleanup", () => {
         return;
       }
 
-      const h = prepareBefore(root);
+      const h = await prepareBefore(root);
       try {
         // mode:'worktree' で別ディレクトリに HEAD の内容が展開される
         expect(h.mode).toBe("worktree");
@@ -98,7 +98,7 @@ describe("prepareBefore / cleanup", () => {
           "<h1>HEAD</h1>"
         );
       } finally {
-        cleanup(h);
+        await cleanup(h);
         // cleanup() が worktree を後始末し、ディレクトリが削除されていること
         const wtRoot = h.worktreeRoot ?? h.dir;
         expect(existsSync(wtRoot)).toBe(false);
@@ -125,13 +125,13 @@ describe("prepareBefore / cleanup", () => {
         return;
       }
 
-      const h = prepareBefore(join(repo, "..demo"));
+      const h = await prepareBefore(join(repo, "..demo"));
       try {
         expect(h.mode).toBe("worktree");
         expect(h.dir).not.toBe(h.worktreeRoot);
         expect(readFileSync(join(h.dir, "index.html"), "utf8")).toBe("<h1>DEMO</h1>");
       } finally {
-        cleanup(h);
+        await cleanup(h);
       }
     } finally {
       rmSync(repo, { recursive: true, force: true });
@@ -157,13 +157,13 @@ describe("prepareBefore / cleanup", () => {
           return;
         }
         symlinkSync(repo, join(base, "link-repo"));
-        const h = prepareBefore(join(base, "link-repo", "app"));
+        const h = await prepareBefore(join(base, "link-repo", "app"));
         try {
           expect(h.mode).toBe("worktree");
           expect(h.dir).not.toBe(h.worktreeRoot);
           expect(readFileSync(join(h.dir, "index.html"), "utf8")).toBe("<h1>APP</h1>");
         } finally {
-          cleanup(h);
+          await cleanup(h);
         }
       } finally {
         rmSync(base, { recursive: true, force: true });
@@ -198,14 +198,23 @@ describe("prepareBefore / cleanup", () => {
         mkdirSync(join(repo, "app"));
         writeFileSync(join(repo, "app", "index.html"), "<h1>APP</h1>");
 
-        const h = prepareBefore(join(repo, "app"));
+        const h = await prepareBefore(join(repo, "app"));
         try {
           expect(h.mode).not.toBe("worktree");
           if (h.dir) {
             expect(readFileSync(join(h.dir, "index.html"), "utf8")).not.toBe("<h1>OUTSIDE</h1>");
           }
+          // worktree add 成功後に例外で fallback しても .git/worktrees に残骸を残さないこと
+          const wtList = spawnSync("git", ["worktree", "list", "--porcelain"], {
+            cwd: repo,
+            encoding: "utf8",
+          });
+          const worktreeEntries = (wtList.stdout ?? "")
+            .split("\n")
+            .filter((line) => line.startsWith("worktree "));
+          expect(worktreeEntries).toHaveLength(1);
         } finally {
-          cleanup(h);
+          await cleanup(h);
         }
       } finally {
         rmSync(base, { recursive: true, force: true });
@@ -214,12 +223,12 @@ describe("prepareBefore / cleanup", () => {
     20_000
   );
 
-  it("degrades to snapshot or none (no throw) when the dir is not a git repo", () => {
+  it("degrades to snapshot or none (no throw) when the dir is not a git repo", async () => {
     const root = mkdtempSync(join(tmpdir(), "uim-nogit-"));
     try {
       writeFileSync(join(root, "file.txt"), "hello");
       // git 未init / git バイナリ不可 のどちらでも例外を投げず degrade する
-      const h = prepareBefore(root);
+      const h = await prepareBefore(root);
       expect(["snapshot", "none"]).toContain(h.mode);
 
       if (h.mode === "snapshot") {
@@ -233,7 +242,7 @@ describe("prepareBefore / cleanup", () => {
       }
 
       // 例外を投げずここまで到達したこと( degrade 成功)。cleanup る也例外なし。
-      cleanup(h);
+      await cleanup(h);
       // snapshot の場合は作業ディレクトリが削除されていること(none は noop)
       if (h.mode === "snapshot") {
         expect(existsSync(h.dir)).toBe(false);
@@ -263,7 +272,7 @@ describe("prepareBefore / cleanup", () => {
       const { prepareBefore: prepareWithFailingCopy } = await import(
         "./worktree.ts"
       );
-      const h = prepareWithFailingCopy(root);
+      const h = await prepareWithFailingCopy(root);
       expect(h).toMatchObject({
         dir: root,
         mode: "none",
@@ -369,6 +378,282 @@ describe("prepareBefore / cleanup", () => {
       vi.resetModules();
       rmSync(staleWorktree, { recursive: true, force: true });
       rmSync(sourceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("uses async execFile with GIT_TERMINAL_PROMPT=0, windowsHide, timeout, and maxBuffer in prepareBefore and cleanupBefore", async () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-wt-async-"));
+    const spawnSyncMock = vi.fn(() => {
+      throw new Error("spawnSync should not be called on normal async path");
+    });
+    const execFileCalls: Array<{
+      cmd: string;
+      args: string[];
+      opts: Record<string, unknown>;
+    }> = [];
+    const execFileMock = vi.fn(
+      (
+        cmd: string,
+        args: string[],
+        opts: Record<string, unknown>,
+        cb: (err: Error | null, stdout: string, stderr: string) => void
+      ) => {
+        execFileCalls.push({ cmd, args, opts });
+        if (args[0] === "rev-parse" && args.includes("--show-toplevel")) {
+          cb(null, `${root}\n`, "");
+          return;
+        }
+        cb(null, "true\n", "");
+      }
+    );
+
+    try {
+      vi.resetModules();
+      vi.doMock("node:child_process", async (importOriginal) => {
+        const actual =
+          await importOriginal<typeof import("node:child_process")>();
+        return {
+          ...actual,
+          spawnSync: spawnSyncMock,
+          execFile: execFileMock,
+        };
+      });
+      const mod = await import("./worktree.ts");
+      const h = await mod.prepareBefore(root);
+      expect(h.mode).toBe("worktree");
+      expect(spawnSyncMock).not.toHaveBeenCalled();
+      expect(execFileCalls.length).toBeGreaterThanOrEqual(4);
+
+      await mod.cleanupBefore(h);
+      expect(spawnSyncMock).not.toHaveBeenCalled();
+      expect(
+        execFileCalls.some(
+          (c) => c.args[0] === "worktree" && c.args[1] === "remove"
+        )
+      ).toBe(true);
+
+      for (const call of execFileCalls) {
+        expect(call.cmd).toBe("git");
+        expect(call.opts.windowsHide).toBe(true);
+        expect(typeof call.opts.timeout).toBe("number");
+        expect(call.opts.timeout as number).toBeGreaterThan(0);
+        expect(typeof call.opts.maxBuffer).toBe("number");
+        expect(call.opts.maxBuffer as number).toBeGreaterThan(0);
+        const env = call.opts.env as Record<string, string | undefined>;
+        expect(env?.GIT_TERMINAL_PROMPT).toBe("0");
+      }
+    } finally {
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("passes GIT_TERMINAL_PROMPT=0, windowsHide, timeout, and maxBuffer to sync git calls in cleanupAllBefore and sweepStaleBeforeDirs", async () => {
+    const staleWorktree = join(
+      tmpdir(),
+      `uim-before-stale-opts-${Date.now()}`
+    );
+    const sourceRoot = mkdtempSync(join(tmpdir(), "uim-wt-sync-opts-"));
+    mkdirSync(staleWorktree, { recursive: true });
+    writeFileSync(join(staleWorktree, ".uim-worktree-source"), sourceRoot);
+
+    const spawnMock = vi.fn(
+      (_cmd: string, _args: string[], _opts?: Record<string, unknown>) => ({
+        status: 0,
+        stdout: "",
+        stderr: "",
+      })
+    );
+
+    try {
+      vi.resetModules();
+      vi.doMock("node:child_process", async (importOriginal) => {
+        const actual =
+          await importOriginal<typeof import("node:child_process")>();
+        return {
+          ...actual,
+          spawnSync: spawnMock,
+        };
+      });
+      const { sweepStaleBeforeDirs: sweepWithMockedGit } = await import(
+        "./worktree.ts"
+      );
+
+      sweepWithMockedGit();
+
+      expect(spawnMock).toHaveBeenCalled();
+      const opts = (spawnMock.mock.calls[0]?.[2] ?? {}) as Record<string, unknown>;
+      expect(opts.windowsHide).toBe(true);
+      expect(typeof opts.timeout).toBe("number");
+      expect(opts.timeout as number).toBeGreaterThan(0);
+      expect(typeof opts.maxBuffer).toBe("number");
+      expect(opts.maxBuffer as number).toBeGreaterThan(0);
+      const env = opts.env as Record<string, string | undefined>;
+      expect(env?.GIT_TERMINAL_PROMPT).toBe("0");
+    } finally {
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
+      rmSync(staleWorktree, { recursive: true, force: true });
+      rmSync(sourceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up git worktree metadata when an error occurs after git worktree add succeeds", async () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-wt-postadd-err-"));
+    const execFileCalls: Array<{ args: string[] }> = [];
+    const execFileMock = vi.fn(
+      (
+        _cmd: string,
+        args: string[],
+        _opts: Record<string, unknown>,
+        cb: (err: Error | null, stdout: string, stderr: string) => void
+      ) => {
+        execFileCalls.push({ args });
+        if (args[0] === "rev-parse" && args.includes("--show-toplevel")) {
+          // worktree add 成功後の後続処理で失敗させる
+          cb(new Error("show-toplevel failed"), "", "fatal");
+          return;
+        }
+        if (args[0] === "worktree" && args[1] === "remove") {
+          // remove が失敗したケースも想定して prune が呼ばれることを確認
+          cb(new Error("remove failed"), "", "fatal");
+          return;
+        }
+        cb(null, "true\n", "");
+      }
+    );
+
+    try {
+      writeFileSync(join(root, "file.txt"), "hello");
+      vi.resetModules();
+      vi.doMock("node:child_process", async (importOriginal) => {
+        const actual =
+          await importOriginal<typeof import("node:child_process")>();
+        return {
+          ...actual,
+          execFile: execFileMock,
+        };
+      });
+      const mod = await import("./worktree.ts");
+      const h = await mod.prepareBefore(root);
+      try {
+        expect(h.mode).not.toBe("worktree");
+        expect(
+          execFileCalls.some(
+            (c) =>
+              c.args[0] === "worktree" &&
+              c.args[1] === "remove" &&
+              c.args[2] === "--force"
+          )
+        ).toBe(true);
+        expect(
+          execFileCalls.some(
+            (c) => c.args[0] === "worktree" && c.args[1] === "prune"
+          )
+        ).toBe(true);
+      } finally {
+        await mod.cleanupBefore(h);
+      }
+    } finally {
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("skips heavy build/venv directories in snapshot mode", async () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-snap-skip-"));
+    const skippedDirs = [
+      ".venv",
+      "venv",
+      "target",
+      "vendor",
+      ".nuxt",
+      ".svelte-kit",
+      "__pycache__",
+    ];
+    try {
+      writeFileSync(join(root, "index.html"), "<h1>OK</h1>");
+      for (const dir of skippedDirs) {
+        mkdirSync(join(root, dir), { recursive: true });
+        writeFileSync(join(root, dir, "dummy.txt"), "skip me");
+      }
+
+      const h = await prepareBefore(root);
+      try {
+        expect(h.mode).toBe("snapshot");
+        expect(existsSync(join(h.dir, "index.html"))).toBe(true);
+        for (const dir of skippedDirs) {
+          expect(existsSync(join(h.dir, dir))).toBe(false);
+        }
+      } finally {
+        await cleanup(h);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("degrades to none and cleans up temp dir when snapshot exceeds maxFiles limit", async () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-snap-maxfiles-"));
+    const before = new Set(
+      readdirSync(tmpdir()).filter((entry) => /^uim-snap-/.test(entry))
+    );
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (let i = 0; i < 5; i += 1) {
+        writeFileSync(join(root, `file-${i}.txt`), "x");
+      }
+
+      const h = await prepareBefore(root, { snapshotLimits: { maxFiles: 3 } });
+
+      expect(h).toMatchObject({
+        dir: root,
+        mode: "none",
+        root,
+        worktreeAdded: false,
+      });
+      expect(warnSpy).toHaveBeenCalled();
+
+      const leaked = readdirSync(tmpdir()).filter(
+        (entry) => /^uim-snap-/.test(entry) && !before.has(entry)
+      );
+      expect(leaked).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("degrades to none and cleans up temp dir when snapshot exceeds maxBytes limit", async () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-snap-maxbytes-"));
+    const before = new Set(
+      readdirSync(tmpdir()).filter((entry) => /^uim-snap-/.test(entry))
+    );
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      writeFileSync(join(root, "large.bin"), Buffer.alloc(2048, 0x61));
+
+      const h = await prepareBefore(root, {
+        snapshotLimits: { maxBytes: 1024 },
+      });
+
+      expect(h).toMatchObject({
+        dir: root,
+        mode: "none",
+        root,
+        worktreeAdded: false,
+      });
+      expect(warnSpy).toHaveBeenCalled();
+
+      const leaked = readdirSync(tmpdir()).filter(
+        (entry) => /^uim-snap-/.test(entry) && !before.has(entry)
+      );
+      expect(leaked).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
