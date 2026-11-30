@@ -5,7 +5,9 @@ import { describe, it, expect, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
+  realpathSync,
   symlinkSync,
   mkdtempSync,
   readFileSync,
@@ -562,30 +564,32 @@ describe("prepareBefore / cleanup", () => {
     }
   });
 
-  it("skips heavy build/venv directories in snapshot mode", async () => {
+  it("skips heavy build/cache directories and symlinks vendor/.venv/venv in snapshot mode", async () => {
     const root = mkdtempSync(join(tmpdir(), "uim-snap-skip-"));
-    const skippedDirs = [
-      ".venv",
-      "venv",
-      "target",
-      "vendor",
-      ".nuxt",
-      ".svelte-kit",
-      "__pycache__",
-    ];
+    const skippedOnlyDirs = ["target", ".nuxt", ".svelte-kit", "__pycache__"];
+    const linkedDepDirs = [".venv", "venv", "vendor"];
     try {
       writeFileSync(join(root, "index.html"), "<h1>OK</h1>");
-      for (const dir of skippedDirs) {
+      for (const dir of [...skippedOnlyDirs, ...linkedDepDirs]) {
         mkdirSync(join(root, dir), { recursive: true });
-        writeFileSync(join(root, dir, "dummy.txt"), "skip me");
+        writeFileSync(join(root, dir, "dummy.txt"), "dep-or-cache");
       }
 
-      const h = await prepareBefore(root);
+      const h = await prepareBefore(root, { snapshotLimits: { maxFiles: 2 } });
       try {
         expect(h.mode).toBe("snapshot");
         expect(existsSync(join(h.dir, "index.html"))).toBe(true);
-        for (const dir of skippedDirs) {
+        for (const dir of skippedOnlyDirs) {
           expect(existsSync(join(h.dir, dir))).toBe(false);
+        }
+        for (const dir of linkedDepDirs) {
+          const linkedPath = join(h.dir, dir);
+          expect(existsSync(linkedPath)).toBe(true);
+          expect(lstatSync(linkedPath).isSymbolicLink()).toBe(true);
+          expect(realpathSync(linkedPath)).toBe(realpathSync(join(root, dir)));
+          expect(readFileSync(join(linkedPath, "dummy.txt"), "utf8")).toBe(
+            "dep-or-cache"
+          );
         }
       } finally {
         await cleanup(h);
@@ -653,6 +657,200 @@ describe("prepareBefore / cleanup", () => {
       expect(leaked).toEqual([]);
     } finally {
       warnSpy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("degrades to none and cleans up temp dir when snapshot exceeds maxFiles with empty directories", async () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-snap-emptydirs-"));
+    const before = new Set(
+      readdirSync(tmpdir()).filter((entry) => /^uim-snap-/.test(entry))
+    );
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (let i = 0; i < 5; i += 1) {
+        mkdirSync(join(root, `empty-${i}`));
+      }
+
+      const h = await prepareBefore(root, { snapshotLimits: { maxFiles: 3 } });
+
+      expect(h).toMatchObject({
+        dir: root,
+        mode: "none",
+        root,
+        worktreeAdded: false,
+      });
+      expect(warnSpy).toHaveBeenCalled();
+
+      const leaked = readdirSync(tmpdir()).filter(
+        (entry) => /^uim-snap-/.test(entry) && !before.has(entry)
+      );
+      expect(leaked).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("runs rmSync before git worktree prune in cleanupBefore so failed remove still prunes metadata", async () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-wt-cleanup-order-"));
+    const wtRoot = mkdtempSync(join(tmpdir(), "uim-before-order-"));
+    let wtExistsDuringPrune: boolean | null = null;
+    const callOrder: string[] = [];
+
+    const execFileMock = vi.fn(
+      (
+        _cmd: string,
+        args: string[],
+        _opts: Record<string, unknown>,
+        cb: (err: Error | null, stdout: string, stderr: string) => void
+      ) => {
+        if (args[0] === "worktree" && args[1] === "remove") {
+          callOrder.push("remove");
+          // remove が失敗してディレクトリが残った状態を模擬
+          cb(new Error("remove timed out"), "", "timeout");
+          return;
+        }
+        if (args[0] === "worktree" && args[1] === "prune") {
+          callOrder.push("prune");
+          wtExistsDuringPrune = existsSync(wtRoot);
+          cb(null, "", "");
+          return;
+        }
+        cb(null, "", "");
+      }
+    );
+
+    try {
+      vi.resetModules();
+      vi.doMock("node:child_process", async (importOriginal) => {
+        const actual =
+          await importOriginal<typeof import("node:child_process")>();
+        return {
+          ...actual,
+          execFile: execFileMock,
+        };
+      });
+      const { cleanupBefore: cleanupWithMock } = await import("./worktree.ts");
+
+      await cleanupWithMock({
+        dir: wtRoot,
+        mode: "worktree",
+        root,
+        worktreeAdded: true,
+        worktreeRoot: wtRoot,
+      });
+
+      expect(callOrder).toEqual(["remove", "prune"]);
+      expect(wtExistsDuringPrune).toBe(false);
+      expect(existsSync(wtRoot)).toBe(false);
+    } finally {
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(wtRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks in-flight worktree creation and cleanup in liveBeforeHandles so cleanupAllBefore cleans them up", async () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-wt-inflight-"));
+    const spawnSyncCalls: Array<{ args: string[] }> = [];
+    const spawnSyncMock = vi.fn((_cmd: string, args: string[]) => {
+      spawnSyncCalls.push({ args });
+      return { status: 0, stdout: "", stderr: "" };
+    });
+
+    let releaseWorktreeAdd: (() => void) | null = null;
+    let worktreeAddStartedResolve!: () => void;
+    const worktreeAddStarted = new Promise<void>((r) => {
+      worktreeAddStartedResolve = r;
+    });
+
+    let releaseCleanupRemove: (() => void) | null = null;
+    let cleanupRemoveStartedResolve!: () => void;
+    const cleanupRemoveStarted = new Promise<void>((r) => {
+      cleanupRemoveStartedResolve = r;
+    });
+
+    let pauseWorktreeAdd = true;
+    let pauseCleanupRemove = false;
+
+    const execFileMock = vi.fn(
+      (
+        _cmd: string,
+        args: string[],
+        _opts: Record<string, unknown>,
+        cb: (err: Error | null, stdout: string, stderr: string) => void
+      ) => {
+        if (args[0] === "worktree" && args[1] === "add" && pauseWorktreeAdd) {
+          releaseWorktreeAdd = () => cb(new Error("aborted during shutdown"), "", "");
+          worktreeAddStartedResolve();
+          return;
+        }
+        if (args[0] === "worktree" && args[1] === "remove" && pauseCleanupRemove) {
+          releaseCleanupRemove = () => cb(null, "", "");
+          cleanupRemoveStartedResolve();
+          return;
+        }
+        if (args[0] === "rev-parse" && args.includes("--show-toplevel")) {
+          cb(null, `${root}\n`, "");
+          return;
+        }
+        cb(null, "true\n", "");
+      }
+    );
+
+    try {
+      vi.resetModules();
+      vi.doMock("node:child_process", async (importOriginal) => {
+        const actual =
+          await importOriginal<typeof import("node:child_process")>();
+        return {
+          ...actual,
+          spawnSync: spawnSyncMock,
+          execFile: execFileMock,
+        };
+      });
+      const mod = await import("./worktree.ts");
+
+      // Part A: worktree add 実行中に cleanupAllBefore() が走っても追跡されていること
+      const pendingPrepare = mod.prepareBefore(root);
+      await worktreeAddStarted;
+      mod.cleanupAllBefore();
+      expect(
+        spawnSyncCalls.some(
+          (c) => c.args[0] === "worktree" && c.args[1] === "remove"
+        )
+      ).toBe(true);
+      releaseWorktreeAdd!();
+      const degraded = await pendingPrepare;
+      await mod.cleanupBefore(degraded);
+
+      // Part B: cleanupBefore の await 中に cleanupAllBefore() が走っても追跡されていること
+      spawnSyncCalls.length = 0;
+      pauseWorktreeAdd = false;
+      const h = await mod.prepareBefore(root);
+      expect(h.mode).toBe("worktree");
+
+      pauseCleanupRemove = true;
+      const pendingCleanup = mod.cleanupBefore(h);
+      await cleanupRemoveStarted;
+      mod.cleanupAllBefore();
+      expect(
+        spawnSyncCalls.some(
+          (c) => c.args[0] === "worktree" && c.args[1] === "remove"
+        )
+      ).toBe(true);
+      releaseCleanupRemove!();
+      await pendingCleanup;
+
+      // cleanupBefore 完了後は追跡から外れていること
+      spawnSyncCalls.length = 0;
+      mod.cleanupAllBefore();
+      expect(spawnSyncCalls).toHaveLength(0);
+    } finally {
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
       rmSync(root, { recursive: true, force: true });
     }
   });

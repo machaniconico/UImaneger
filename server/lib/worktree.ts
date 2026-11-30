@@ -216,18 +216,27 @@ function isPidAlive(pid: number): boolean {
 }
 
 /**
- * 作業ツリー(root/node_modules)を dir/node_modules へ symlink する。
+ * 実体コピーをスキップしつつ、before 配信先へ symlink (Windows は junction) で共有する
+ * ランタイム依存ディレクトリ。Node / Laravel / Python(Django 等) の起動を壊さないため。
+ */
+const LINKED_DEPENDENCY_DIRS = ["node_modules", "vendor", ".venv", "venv"] as const;
+
+/**
+ * 作業ツリー直下の依存ディレクトリ(node_modules / vendor / .venv / venv)を
+ * dir 側へ symlink する。
  * Windowsでは管理者権限を要求しにくいjunction、それ以外はdirectory symlinkを使う。
  */
-function linkNodeModules(root: string, dir: string): void {
-  const rootNm = join(root, "node_modules");
-  if (!existsSync(rootNm)) return;
-  const dirNm = join(dir, "node_modules");
-  if (existsSync(dirNm)) return;
-  try {
-    symlinkSync(rootNm, dirNm, process.platform === "win32" ? "junction" : "dir");
-  } catch {
-    // symlink 不可環境では静かに無視。before 起動時に install が必要になる可能性がある。
+function linkDependencyDirs(root: string, dir: string): void {
+  for (const name of LINKED_DEPENDENCY_DIRS) {
+    const src = join(root, name);
+    if (!existsSync(src)) continue;
+    const dst = join(dir, name);
+    if (existsSync(dst)) continue;
+    try {
+      symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
+    } catch {
+      // symlink 不可環境では静かに無視。before 起動時に install が必要になる可能性がある。
+    }
   }
 }
 
@@ -289,10 +298,20 @@ export async function prepareBefore(
   if ((await isGitRepo(absRoot, gitTimeoutMs)) && (await hasHead(absRoot, gitTimeoutMs))) {
     let wtDir = "";
     let worktreeAdded = false;
+    let pendingHandle: BeforeHandle | null = null;
+    let succeeded = false;
     try {
       // mkdtemp で排他的に作る。予測可能な名前 + recursive mkdir だと、他者が先に
       // 作ったディレクトリをそのまま使ってしまう。接頭辞は sweepStaleBeforeDirs の照合形式。
       wtDir = makeTempDir("before");
+      // worktree add 実行中のシャットダウンでも cleanupAllBefore が掃除できるよう先行登録する。
+      pendingHandle = trackBefore({
+        dir: wtDir,
+        mode: "worktree",
+        root: absRoot,
+        worktreeAdded: true,
+        worktreeRoot: wtDir,
+      });
       // --detach で HEAD を detach して checkout。HEAD 時点の読み取り専用
       // スナップショットとなり、作業ツリーの編集が before に波及しない。
       const r = await runGitAsync(
@@ -302,6 +321,8 @@ export async function prepareBefore(
       );
       if (r.ok) {
         worktreeAdded = true;
+        // SIGKILL 等の強制終了後にも sweepStaleBeforeDirs が回収できるよう早期にマーカーを残す。
+        writeWorktreeSourceMarker(wtDir, absRoot);
         // worktree は git ルート全体を checkout する。対象がサブディレクトリの
         // 場合は before 配信ディレクトリをそのオフセット分ずらす。
         const top = await runGitAsync(
@@ -324,18 +345,14 @@ export async function prepareBefore(
         const relInWt = relative(realpathSync.native(wtDir), realpathSync.native(beforeDir));
         if (isOutside(relInWt)) throw new Error("before dir escapes the worktree");
         writeWorktreeSourceMarker(wtDir, gitRoot);
-        // 依存解決のため node_modules を symlink:
+        // 依存解決のため依存ディレクトリを symlink:
         //  - git ルート側 (モノレポ/hoisted 依存) を worktree ルートへ
-        //  - 対象ディレクトリ固有の node_modules があれば before ディレクトリへ
-        linkNodeModules(gitRoot, wtDir);
-        if (beforeDir !== wtDir) linkNodeModules(absRoot, beforeDir);
-        return trackBefore({
-          dir: beforeDir,
-          mode: "worktree",
-          root: absRoot,
-          worktreeAdded: true,
-          worktreeRoot: wtDir,
-        });
+        //  - 対象ディレクトリ固有の依存ディレクトリがあれば before ディレクトリへ
+        linkDependencyDirs(gitRoot, wtDir);
+        if (beforeDir !== wtDir) linkDependencyDirs(absRoot, beforeDir);
+        pendingHandle.dir = beforeDir;
+        succeeded = true;
+        return pendingHandle;
       }
       // 失敗した中間ディレクトリを掃除
       await rollbackWorktreeDir(absRoot, wtDir, true, gitTimeoutMs);
@@ -344,14 +361,18 @@ export async function prepareBefore(
         await rollbackWorktreeDir(absRoot, wtDir, worktreeAdded, gitTimeoutMs);
       }
       // fall through to snapshot
+    } finally {
+      if (!succeeded && pendingHandle) {
+        liveBeforeHandles.delete(pendingHandle);
+      }
     }
   }
 
-  // 2. snapshot モード: 作業ツリーをコピー (ファイル数・総バイト数上限付き)
+  // 2. snapshot モード: 作業ツリーをコピー (エントリ数・総バイト数上限付き)
   const maxFiles = options?.snapshotLimits?.maxFiles ?? DEFAULT_SNAPSHOT_MAX_FILES;
   const maxBytes = options?.snapshotLimits?.maxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES;
   let snapDir = "";
-  let copiedFiles = 0;
+  let copiedEntries = 0;
   let copiedBytes = 0;
   try {
     snapDir = makeTempDir("snap");
@@ -360,16 +381,16 @@ export async function prepareBefore(
       filter: (src: string) => {
         if (src === absRoot || src === snapDir) return true;
         const base = src.split(/[/\\]/).pop() || "";
-        // node_modules/.git 等は subtree ごと除外される。
+        // node_modules/.git/vendor/.venv 等は subtree ごと除外される。
         if (SKIP_DIRS.has(base)) return false;
         const st = lstatSync(src);
+        copiedEntries += 1;
+        if (copiedEntries > maxFiles) {
+          throw new SnapshotLimitError(
+            `snapshot entry count limit exceeded (>${maxFiles})`
+          );
+        }
         if (!st.isDirectory()) {
-          copiedFiles += 1;
-          if (copiedFiles > maxFiles) {
-            throw new SnapshotLimitError(
-              `snapshot file count limit exceeded (>${maxFiles})`
-            );
-          }
           copiedBytes += st.size;
           if (copiedBytes > maxBytes) {
             throw new SnapshotLimitError(
@@ -380,7 +401,7 @@ export async function prepareBefore(
         return true;
       },
     });
-    linkNodeModules(absRoot, snapDir);
+    linkDependencyDirs(absRoot, snapDir);
     return trackBefore({
       dir: snapDir,
       mode: "snapshot",
@@ -414,36 +435,53 @@ export async function prepareBefore(
  * snapshot はディレクトリを再帰削除。none は何もしない。
  */
 export async function cleanupBefore(h: BeforeHandle): Promise<void> {
-  liveBeforeHandles.delete(h);
-  if (!h || h.mode === "none") return;
+  if (!h || h.mode === "none") {
+    liveBeforeHandles.delete(h);
+    return;
+  }
 
   const wtRoot = h.worktreeRoot ?? h.dir;
-  if (h.mode === "worktree" && h.worktreeAdded) {
-    await runGitAsync(h.root, ["worktree", "remove", "--force", wtRoot]);
-    // 念のため prune
-    await runGitAsync(h.root, ["worktree", "prune"]);
-  }
+  const isWorktree = h.mode === "worktree" && h.worktreeAdded;
   try {
-    rmSync(wtRoot, { recursive: true, force: true });
-  } catch {
-    // ベストエフォート
+    if (isWorktree) {
+      await runGitAsync(h.root, ["worktree", "remove", "--force", wtRoot]);
+    }
+    try {
+      rmSync(wtRoot, { recursive: true, force: true });
+    } catch {
+      // ベストエフォート
+    }
+    if (isWorktree) {
+      // remove が失敗しても rmSync 後に prune すれば .git/worktrees の残骸を確実に消せる
+      await runGitAsync(h.root, ["worktree", "prune"]);
+    }
+  } finally {
+    liveBeforeHandles.delete(h);
   }
 }
 
 function cleanupBeforeSync(h: BeforeHandle): void {
-  liveBeforeHandles.delete(h);
-  if (!h || h.mode === "none") return;
+  if (!h || h.mode === "none") {
+    liveBeforeHandles.delete(h);
+    return;
+  }
 
   const wtRoot = h.worktreeRoot ?? h.dir;
-  if (h.mode === "worktree" && h.worktreeAdded) {
-    runGitSync(h.root, ["worktree", "remove", "--force", wtRoot]);
-    // 念のため prune
-    runGitSync(h.root, ["worktree", "prune"]);
-  }
+  const isWorktree = h.mode === "worktree" && h.worktreeAdded;
   try {
-    rmSync(wtRoot, { recursive: true, force: true });
-  } catch {
-    // ベストエフォート
+    if (isWorktree) {
+      runGitSync(h.root, ["worktree", "remove", "--force", wtRoot]);
+    }
+    try {
+      rmSync(wtRoot, { recursive: true, force: true });
+    } catch {
+      // ベストエフォート
+    }
+    if (isWorktree) {
+      runGitSync(h.root, ["worktree", "prune"]);
+    }
+  } finally {
+    liveBeforeHandles.delete(h);
   }
 }
 
