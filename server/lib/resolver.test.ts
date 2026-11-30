@@ -568,3 +568,57 @@ describe("resolveSource layer A safety", () => {
     if (result !== "timeout") expect(result.file).not.toBe(fifo);
   });
 });
+
+describe("resolveSource / collectCandidates abort", () => {
+  const posix = process.platform !== "win32";
+
+  it.skipIf(!posix)("aborts in-flight ripgrep search when signal fires", async () => {
+    const root = await fixture({
+      "src/App.tsx": 'export const App = () => <button id="slow-target">Go</button>;\n',
+    });
+    const fakeBin = await fixture({
+      "rg": "#!/bin/sh\nsleep 2\n",
+    });
+    const { chmodSync } = await import("node:fs");
+    chmodSync(join(fakeBin, "rg"), 0o755);
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}:${prevPath ?? ""}`;
+    __resolverTestHooks.forceRgUsable(true);
+    try {
+      const controller = new AbortController();
+      const start = Date.now();
+      setTimeout(() => controller.abort(), 60);
+      await expect(
+        resolveSource(root, mkD({ id: "slow-target" }), {
+          signal: controller.signal,
+        })
+      ).rejects.toThrow();
+      expect(Date.now() - start).toBeLessThan(800);
+    } finally {
+      process.env.PATH = prevPath;
+      __resolverTestHooks.forceRgUsable(null);
+    }
+  });
+
+  it("aborts Node fallback candidate collection immediately when signal is aborted", async () => {
+    const root = await fixture({
+      "src/App.tsx": 'export const App = () => <button id="node-target">Go</button>;\n',
+    });
+    __resolverTestHooks.forceRgUsable(false);
+    __resolverTestHooks.resetNodeGrepTreeWalks();
+    try {
+      const controller = new AbortController();
+      controller.abort();
+      await expect(
+        (__resolverTestHooks.collectCandidates as (
+          root: string,
+          d: DomDescriptor,
+          signal?: AbortSignal
+        ) => Promise<unknown>)(root, mkD({ id: "node-target" }), controller.signal)
+      ).rejects.toThrow();
+      expect(__resolverTestHooks.getNodeGrepTreeWalks()).toBe(0);
+    } finally {
+      __resolverTestHooks.forceRgUsable(null);
+    }
+  });
+});
