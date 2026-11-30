@@ -4,6 +4,7 @@ import { delimiter, join, resolve } from "node:path";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { buildChildEnv } from "./child-env.ts";
+import { recordChild, removeChildRecord } from "./orphans.ts";
 import {
   detectPackageManager,
   packageBinaryPlan,
@@ -500,13 +501,62 @@ export type LoopbackHost = "127.0.0.1" | "::1";
 
 const liveChildren = new Set<ChildProcess>();
 
-function registerChild(proc: ChildProcess): void {
+function hasNonZombieInProcessGroup(pgid: number): boolean {
+  let entries: string[];
+  try {
+    entries = readdirSync("/proc");
+  } catch {
+    return true; // /proc が読めない場合は安全側(生存扱い)に倒す
+  }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const paren = stat.lastIndexOf(")");
+      if (paren === -1) continue;
+      const rest = stat.slice(paren + 2).split(" ");
+      if (rest[0] === "Z" || rest[0] === "X") continue;
+      if (Number(rest[2]) === pgid) return true;
+    } catch {
+      // 競合で消えた・読めないプロセスは無視
+    }
+  }
+  return false;
+}
+
+function isProcessGroupAlive(pgid: number): boolean {
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(-pgid, 0);
+    // Linux の kill(-pgid, 0) は未回収ゾンビだけのグループでも成功するため、非ゾンビの生存を確認する。
+    if (process.platform === "linux") return hasNonZombieInProcessGroup(pgid);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+export function registerChild(
+  proc: ChildProcess,
+  opts?: { keepUntilClose?: boolean }
+): () => void {
   liveChildren.add(proc);
+  // SIGKILL/OOM で server ごと落ちても次回起動で孤児を掃除できるよう識別情報を残す。
+  const childPid = proc.pid;
+  if (typeof childPid === "number" && childPid > 0) recordChild(childPid);
   const unregister = () => {
     liveChildren.delete(proc);
+    // 先頭が終了しても同一プロセスグループが生存中なら孤児記録を即削除しない。
+    if (typeof childPid === "number" && childPid > 0 && !isProcessGroupAlive(childPid)) {
+      removeChildRecord(childPid);
+    }
   };
-  proc.once("exit", unregister);
+  if (!opts?.keepUntilClose) {
+    proc.once("exit", unregister);
+  }
   proc.once("close", unregister);
+  proc.once("error", unregister);
+  return unregister;
 }
 
 function taskkill(pid: number, force: boolean): boolean {
@@ -524,10 +574,12 @@ export function killAllChildrenSync(): void {
     liveChildren.delete(proc);
     if (typeof proc.pid === "number" && proc.pid > 0) {
       if (process.platform === "win32" && taskkill(proc.pid, true)) {
+        removeChildRecord(proc.pid);
         continue;
       }
       try {
         process.kill(-proc.pid, "SIGKILL");
+        removeChildRecord(proc.pid);
         continue;
       } catch {
         // プロセスグループ kill に失敗したら直接子へフォールバック
@@ -537,6 +589,9 @@ export function killAllChildrenSync(): void {
       proc.kill("SIGKILL");
     } catch {
       // 既に終了済みなら無視
+    }
+    if (typeof proc.pid === "number" && proc.pid > 0 && !isProcessGroupAlive(proc.pid)) {
+      removeChildRecord(proc.pid);
     }
   }
 }
@@ -612,6 +667,139 @@ export async function killGroup(
   await waitForExit(proc, opts?.graceMs ?? 3_000);
   signalGroup(proc, "SIGKILL");
   await waitForExit(proc, 1_000);
+  if (typeof proc.pid === "number" && proc.pid > 0) {
+    // グループ停止後に孤児記録を削除する(先頭終了時点で残っていた記録もここで掃除)。
+    if (!isProcessGroupAlive(proc.pid)) {
+      removeChildRecord(proc.pid);
+    } else {
+      // SIGKILL 直後のカーネル回収を短く待って再確認
+      await new Promise((r) => setTimeout(r, 50));
+      if (!isProcessGroupAlive(proc.pid)) removeChildRecord(proc.pid);
+    }
+  }
+}
+
+/**
+ * 外部コマンド(git clone / パッケージインストール)を実行する。
+ * POSIX では detached(独立したプロセスグループ)で起動し、registerChild でシャットダウン時の
+ * 後始末に載せ、タイムアウト時は killGroup で孫プロセスまで止める。Windows は taskkill /t。
+ */
+export function execManaged(
+  command: string,
+  args: string[],
+  opts: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    timeout: number;
+    maxBuffer?: number;
+    shell?: boolean;
+    windowsVerbatimArguments?: boolean;
+  }
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const { timeout, maxBuffer = 8 * 1024 * 1024, ...spawnOptions } = opts;
+    const proc = spawn(command, args, {
+      ...spawnOptions,
+      env: opts.env ?? buildChildEnv(),
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const unregisterChild = registerChild(proc, { keepUntilClose: true });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let totalBytes = 0;
+    let failure: Error | null = null;
+    let settled = false;
+    const decodeOutput = () => ({
+      stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+      stderr: Buffer.concat(stderrChunks).toString("utf8"),
+    });
+    const killRemainingGroup = () => {
+      if (process.platform === "win32") {
+        if (!hasExited(proc)) {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // 既に終了済みなら無視
+          }
+        }
+        return;
+      }
+      if (typeof proc.pid === "number") {
+        try {
+          process.kill(-proc.pid, "SIGKILL");
+        } catch {
+          // 既に空
+        }
+      }
+    };
+    const releaseRegistration = () => {
+      if (hasExited(proc)) {
+        unregisterChild();
+      } else {
+        proc.once("exit", unregisterChild);
+      }
+    };
+    const settleResolve = (val: { stdout: string; stderr: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killRemainingGroup();
+      releaseRegistration();
+      resolve(val);
+    };
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killRemainingGroup();
+      releaseRegistration();
+      reject(err);
+    };
+    const fail = (message: string) => {
+      if (failure) return;
+      failure = new Error(message);
+      clearTimeout(timer);
+      // 別プロセスグループへ逃げた孫がパイプを握っていてもハングしないようローカル側を閉じる。
+      proc.stdout?.destroy();
+      proc.stderr?.destroy();
+      void killGroup(proc, { graceMs: 200 }).finally(() => {
+        settleReject(Object.assign(failure!, decodeOutput()));
+      });
+    };
+    const append = (kind: "stdout" | "stderr", chunk: Buffer | string) => {
+      if (failure) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      if (totalBytes + buf.byteLength > maxBuffer) {
+        fail(`${command}: 出力が上限(${maxBuffer} bytes)を超えました`);
+        return;
+      }
+      totalBytes += buf.byteLength;
+      if (kind === "stdout") stdoutChunks.push(buf);
+      else stderrChunks.push(buf);
+    };
+    proc.stdout?.on("data", (c: Buffer) => append("stdout", c));
+    proc.stderr?.on("data", (c: Buffer) => append("stderr", c));
+    const timer = setTimeout(
+      () => fail(`${command}: ${Math.round(timeout / 1000)} 秒でタイムアウトしました`),
+      timeout
+    );
+    proc.once("error", (err) => {
+      settleReject(Object.assign(err, decodeOutput()));
+    });
+    proc.once("close", (code, signal) => {
+      const { stdout, stderr } = decodeOutput();
+      if (failure) return settleReject(Object.assign(failure, { stdout, stderr }));
+      if (code === 0) return settleResolve({ stdout, stderr });
+      settleReject(
+        Object.assign(
+          new Error(`Command failed: ${command} (${signal ?? `exit ${code}`})\n${stderr}`),
+          { stdout, stderr, code }
+        )
+      );
+    });
+  });
 }
 
 /**
@@ -644,6 +832,10 @@ export function extractPort(line: string): number | null {
   for (const re of PORT_PATTERNS) {
     const m = line.match(re);
     if (m) {
+      // 16 KiB 切り詰め境界の "…" に接して途中で切れたポート番号は誤検出しない
+      if (m.index !== undefined && line[m.index + m[0].length] === "…") {
+        continue;
+      }
       const p = Number(m[1]);
       if (Number.isInteger(p) && p > 0 && p <= 65535) return p;
     }
@@ -683,12 +875,53 @@ export function reduceDetectedPort(
   return p;
 }
 
+/** 子プロセス出力 1 行の上限（UTF-8 バイト数）。改行のない出力で remainder が無制限に伸びるのを防ぐ。 */
+export const OUTPUT_LINE_MAX_BYTES = 16 * 1024;
+/** 互換エイリアス（実体は UTF-8 バイト上限）。 */
+export const OUTPUT_LINE_MAX_CHARS = OUTPUT_LINE_MAX_BYTES;
+const OUTPUT_LINE_TRUNCATED = "…(省略)";
+
+/** UTF-8 の文字境界を壊さずに maxBytes 以内へ切り詰める。 */
+function sliceUtf8Bytes(line: string, maxBytes: number): string {
+  if (Buffer.byteLength(line, "utf8") <= maxBytes) return line;
+  const buf = Buffer.from(line, "utf8");
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end--;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function capLine(line: string): string {
+  return Buffer.byteLength(line, "utf8") > OUTPUT_LINE_MAX_BYTES
+    ? sliceUtf8Bytes(line, OUTPUT_LINE_MAX_BYTES) + OUTPUT_LINE_TRUNCATED
+    : line;
+}
+
 export function splitOutputChunk(
   remainder: string,
   chunk: Buffer | string
 ): { lines: string[]; remainder: string } {
-  const parts = (remainder + chunk.toString()).split(/\r?\n/);
-  return { lines: parts.slice(0, -1), remainder: parts.at(-1) ?? "" };
+  const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk;
+  const pieces = text.split(/\r?\n/);
+  // 既に上限で切り詰め済みの行は、次の改行までの続きを捨てる。
+  const alreadyCapped =
+    remainder.endsWith(OUTPUT_LINE_TRUNCATED) &&
+    Buffer.byteLength(remainder, "utf8") > OUTPUT_LINE_MAX_BYTES;
+  if (alreadyCapped) {
+    if (pieces.length === 1) {
+      return { lines: [], remainder };
+    }
+    return {
+      lines: [remainder, ...pieces.slice(1, -1).map(capLine)],
+      remainder: capLine(pieces.at(-1) ?? ""),
+    };
+  }
+  const parts = (remainder + text).split(/\r?\n/);
+  return {
+    lines: parts.slice(0, -1).map(capLine),
+    remainder: capLine(parts.at(-1) ?? ""),
+  };
 }
 
 /** 対象を起動し、ポートが listen するまで待つ。 */

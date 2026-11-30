@@ -1,3 +1,4 @@
+import { isLoopbackBindHost } from "../lib/bind-host.ts";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -8,17 +9,28 @@ import {
   readFile,
   mkdir,
   rename,
+  rm,
   unlink,
   writeFile,
   open,
   chmod,
   stat,
 } from "node:fs/promises";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  type Dirent,
+} from "node:fs";
 import { resolve, join, relative, isAbsolute, basename, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { env } from "../lib/env.ts";
 import { buildChildEnv } from "../lib/child-env.ts";
+import { execManaged } from "../lib/runner.ts";
 import {
   EDIT_MODELS,
   isAllowedEditModel,
@@ -56,7 +68,121 @@ import {
 } from "../lib/package-manager.ts";
 
 const pExecFile = promisify(execFile);
-export const api = new Hono();
+// 実行中の clone の dest(同じ dest への並行 clone を 409 で拒否する)。
+const cloneLocks = new Set<string>();
+const activeCloneTempDirs = new Set<string>();
+const CLONE_TEMP_DIR_PATTERN =
+  /^\.clone-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CLONE_OWNER_MARKER_PATTERN =
+  /^\.clone-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.owner\.json$/i;
+const CLONE_OWNER_APP = "UImaneger";
+
+function cloneOwnerMarkerPath(tmpDest: string): string {
+  return `${tmpDest}.owner.json`;
+}
+
+/** 記録された PID のプロセスが確実に終了している場合のみ true を返す。 */
+function isPidDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err: unknown) {
+    // ESRCH のみ「プロセスが存在しない（終了済み）」と確定。EPERM 等は生存・不明扱い。
+    return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+  }
+}
+
+/** UImaneger が作成した所有者マーカーが存在し、かつ所有 PID が終了済みの場合のみ true。 */
+function hasDeadCloneOwnerMarker(markerPath: string): boolean {
+  try {
+    if (!lstatSync(markerPath).isFile()) return false;
+    const raw = readFileSync(markerPath, "utf8");
+    const parsed = JSON.parse(raw) as { app?: unknown; pid?: unknown };
+    if (parsed?.app !== CLONE_OWNER_APP) return false;
+    if (typeof parsed.pid !== "number") return false;
+    return isPidDead(parsed.pid);
+  } catch {
+    return false;
+  }
+}
+
+/** シャットダウン時に進行中 clone の一時ディレクトリを同期削除する。 */
+export function cleanupActiveCloneDirsSync(): void {
+  for (const dir of [...activeCloneTempDirs]) {
+    let dirRemoved = false;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      dirRemoved = true;
+    } catch {
+      // シャットダウン中の best-effort（削除失敗時は次回 sweep のためマーカーを残す）
+    }
+    if (dirRemoved) {
+      try {
+        rmSync(cloneOwnerMarkerPath(dir), { force: true });
+      } catch {
+        // シャットダウン中の best-effort
+      }
+    }
+    activeCloneTempDirs.delete(dir);
+  }
+}
+
+/**
+ * 起動時に workspacesDir 内に残った `.clone-<uuid>` ディレクトリを掃除する。
+ * UImaneger 作成の所有者マーカーが存在し、かつ記録された PID が終了済みの場合のみ削除する。
+ */
+export function sweepStaleCloneDirs(wsDir = env.workspacesDir): void {
+  if (!existsSync(wsDir)) return;
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(wsDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (CLONE_TEMP_DIR_PATTERN.test(entry.name) && entry.isDirectory()) {
+      const full = join(wsDir, entry.name);
+      const markerPath = cloneOwnerMarkerPath(full);
+      if (!hasDeadCloneOwnerMarker(markerPath)) continue;
+      let dirRemoved = false;
+      try {
+        rmSync(full, { recursive: true, force: true });
+        dirRemoved = true;
+      } catch {
+        // best-effort（ディレクトリ削除に失敗した場合は次回 sweep のためマーカーを残す）
+      }
+      if (dirRemoved) {
+        try {
+          rmSync(markerPath, { force: true });
+        } catch {
+          // best-effort
+        }
+      }
+      continue;
+    }
+    // 対応する .clone-<uuid> ディレクトリが無い単独の終了済み所有者マーカーも掃除する
+    if (CLONE_OWNER_MARKER_PATTERN.test(entry.name) && entry.isFile()) {
+      const markerPath = join(wsDir, entry.name);
+      const correspondingDir = markerPath.slice(0, -".owner.json".length);
+      if (existsSync(correspondingDir)) continue;
+      if (!hasDeadCloneOwnerMarker(markerPath)) continue;
+      try {
+        rmSync(markerPath, { force: true });
+      } catch {
+        // best-effort
+      }
+    }
+  }
+}
+
+export type ApiAppEnv = {
+  Variables: {
+    resolvedBindHost?: string;
+  };
+};
+
+export const api = new Hono<ApiAppEnv>();
 
 // --- diff提案フロー の メモリストア (プロセス内) ---
 type Confidence = "high" | "medium" | "low";
@@ -105,6 +231,10 @@ const GIT_CLONE_TIMEOUT_MS = 120_000;
 const GIT_OPERATION_TIMEOUT_MS = 30_000;
 const PACKAGE_INSTALL_TIMEOUT_MS = 300_000;
 const HISTORY_MAX = 100;
+// メモリ上ストア(proposal・undo/redo・history)の合計バイト上限。超えたら古いものから捨てる。
+const STORE_MAX_BYTES = 64 * 1024 * 1024;
+// テスト用に上限を差し替えられるようにする(本番は既定値のまま)。
+export const __limits = { storeMaxBytes: STORE_MAX_BYTES };
 
 const proposalStore = new Map<string, ProposalEntry>();
 const undoStack: UndoEntry[] = [];
@@ -234,6 +364,60 @@ async function readJsonBody<T extends Record<string, unknown>>(
   } catch {
     return c.json({ error: "JSON body が不正です" }, 400);
   }
+}
+
+async function readOptionalJsonBody<T extends Record<string, unknown>>(
+  c: Context
+): Promise<T | Response> {
+  const raw = await readJsonText(c);
+  if (raw instanceof Response) return raw;
+  if (!raw.trim()) return {} as T;
+  try {
+    const body = JSON.parse(raw) as unknown;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json({ error: "JSON body はオブジェクトである必要があります" }, 400);
+    }
+    return body as T;
+  } catch {
+    return c.json({ error: "JSON body が不正です" }, 400);
+  }
+}
+
+const EXPECTED_ROOT_MISMATCH_ERROR =
+  "開いているプロジェクトが切り替わっています。画面を更新してからやり直してください。";
+
+function isSameProjectRoot(currentRoot: string, expectedRoot: string): boolean {
+  if (!expectedRoot.trim()) return false;
+  return resolve(currentRoot) === resolve(expectedRoot);
+}
+
+function parseExpectedRoot(
+  value: unknown
+):
+  | { ok: true; expectedRoot: string | undefined }
+  | { ok: false; error: string } {
+  if (value === undefined) return { ok: true, expectedRoot: undefined };
+  if (typeof value !== "string") {
+    return { ok: false, error: "expectedRoot は文字列である必要があります" };
+  }
+  return { ok: true, expectedRoot: value };
+}
+
+function checkExpectedRoot(
+  currentRoot: string | null,
+  expectedRoot: string | undefined,
+  entryRoot?: string | null
+): { status: 409; error: string } | null {
+  if (expectedRoot !== undefined) {
+    if (!currentRoot || !isSameProjectRoot(currentRoot, expectedRoot)) {
+      return { status: 409, error: EXPECTED_ROOT_MISMATCH_ERROR };
+    }
+    return null;
+  }
+  if (entryRoot !== undefined && currentRoot !== entryRoot) {
+    return { status: 409, error: EXPECTED_ROOT_MISMATCH_ERROR };
+  }
+  return null;
 }
 
 function jsonBodyTooLarge(c: Context): Response {
@@ -402,12 +586,7 @@ export function isTrustedRunCommandHost(
   );
 }
 
-export function isLoopbackBindHost(
-  rawHost: string | undefined = process.env.UIM_HOST
-): boolean {
-  const host = rawHost?.trim().toLowerCase() || "127.0.0.1";
-  return host === "localhost" || host === "127.0.0.1" || host === "::1";
-}
+export { isLoopbackBindHost };
 
 function normalizeRunCommand(
   value: unknown
@@ -452,8 +631,11 @@ function normalizeInstruction(
   return { ok: true, instruction };
 }
 
-function runCommandAccessAllowed(host: string | undefined): boolean {
-  return isLoopbackBindHost() && isTrustedRunCommandHost(host);
+function runCommandAccessAllowed(
+  host: string | undefined,
+  bindHost?: string
+): boolean {
+  return isLoopbackBindHost(bindHost ?? process.env.UIM_HOST) && isTrustedRunCommandHost(host);
 }
 
 function cloneDirectoryName(repo: string): string {
@@ -659,6 +841,13 @@ function restoreDominantCrLf(original: string, edited: string): string {
   return restored;
 }
 
+function restoreTrailingNewline(original: string, edited: string): string {
+  if (!edited || !original.endsWith("\n") || edited.endsWith("\n")) {
+    return edited;
+  }
+  return edited + (original.endsWith("\r\n") ? "\r\n" : "\n");
+}
+
 /** 期限切れ・過剰件数の提案を破棄(TTL 30分 / 上限 PROPOSAL_MAX)。 */
 function pruneProposals(): void {
   const now = Date.now();
@@ -674,22 +863,100 @@ function pruneProposals(): void {
   }
 }
 
-/** undo スタックへ積みつつ件数上限(UNDO_MAX)を維持。古いものから破棄。 */
+const utf8Bytes = (s: string | undefined): number =>
+  s ? Buffer.byteLength(s, "utf8") : 0;
+const proposalBytes = (e: ProposalEntry): number =>
+  e.originalBytes.byteLength +
+  utf8Bytes(e.original) +
+  utf8Bytes(e.proposed) +
+  utf8Bytes(e.instruction);
+const undoEntryBytes = (e: UndoEntry): number =>
+  utf8Bytes(e.previousContent) + utf8Bytes(e.appliedContent);
+const historyEntryBytes = (e: HistoryEntry): number =>
+  utf8Bytes(e.summary) + utf8Bytes(e.instruction) + utf8Bytes(e.relFile);
+
+/** 提案追加時に退避できない領域（in-flight 提案 + undo + redo + history）の合計バイト。 */
+function nonEvictableBytesForProposal(): number {
+  let bytes = 0;
+  for (const [id, e] of proposalStore.entries()) {
+    if (inFlight.has(id)) bytes += proposalBytes(e);
+  }
+  for (const e of undoStack) bytes += undoEntryBytes(e);
+  for (const e of redoStack) bytes += undoEntryBytes(e);
+  for (const e of historyLog) bytes += historyEntryBytes(e);
+  return bytes;
+}
+
+/** 履歴系（historyLog + redoStack + undoStack）の合計上限割合。残余 25% を新規提案枠として予約し 413 デッドロックを防ぐ。 */
+const HISTORY_BUDGET_RATIO = 0.75;
+
+/**
+ * ストア全体の合計バイトが上限を超えたら古いものから捨てる。
+ * 順序: 提案(一時的・処理中と keepProposalId は除外) → 表示用 historyLog → redoStack → undoStack。
+ * proposalsOnly では提案だけを対象にする(提案の追加で undo を失わせない)。
+ * 非 proposalsOnly（apply/undo/redo 履歴追加時）は、履歴系合計も storeMaxBytes の 75% 以内に抑えて
+ * 新規提案用の予約枠を確保する。
+ */
+function enforceStoreByteLimit(
+  keepProposalId?: string,
+  proposalsOnly = false
+): void {
+  const sum = (items: Iterable<number>) => {
+    let n = 0;
+    for (const v of items) n += v;
+    return n;
+  };
+  let proposalTotal = sum([...proposalStore.values()].map(proposalBytes));
+  let historyTotal =
+    sum(undoStack.map(undoEntryBytes)) +
+    sum(redoStack.map(undoEntryBytes)) +
+    sum(historyLog.map(historyEntryBytes));
+  const limit = __limits.storeMaxBytes;
+  if (proposalTotal + historyTotal > limit) {
+    const oldestProposals = [...proposalStore.entries()]
+      .filter(([id]) => id !== keepProposalId && !inFlight.has(id))
+      .sort((a, b) => a[1].createdAt - b[1].createdAt);
+    for (const [id, entry] of oldestProposals) {
+      if (proposalTotal + historyTotal <= limit) break;
+      proposalStore.delete(id);
+      proposalTotal -= proposalBytes(entry);
+    }
+  }
+  // 新しい提案の追加では、undo/redo/history(ユーザーの復元手段)を押し出さない。
+  if (proposalsOnly) return;
+  const historyLimit = Math.floor(limit * HISTORY_BUDGET_RATIO);
+  const needsEvict = () =>
+    proposalTotal + historyTotal > limit || historyTotal > historyLimit;
+  // 表示用 historyLog は復元手段ではないため、redo/undo より先に退避する。
+  while (needsEvict() && historyLog.length > 0) {
+    historyTotal -= historyEntryBytes(historyLog.shift()!);
+  }
+  for (const stack of [redoStack, undoStack]) {
+    while (needsEvict() && stack.length > 0) {
+      historyTotal -= undoEntryBytes(stack.shift()!);
+    }
+  }
+}
+
+/** undo スタックへ積みつつ件数上限(UNDO_MAX)・合計バイト上限を維持。古いものから破棄。 */
 function pushUndo(entry: UndoEntry): void {
   undoStack.push(entry);
   while (undoStack.length > UNDO_MAX) undoStack.shift();
+  enforceStoreByteLimit();
 }
 
-/** redo スタックへ積みつつ件数上限(UNDO_MAX)を維持。古いものから破棄。 */
+/** redo スタックへ積みつつ件数上限(UNDO_MAX)・合計バイト上限を維持。古いものから破棄。 */
 function pushRedo(entry: UndoEntry): void {
   redoStack.push(entry);
   while (redoStack.length > UNDO_MAX) redoStack.shift();
+  enforceStoreByteLimit();
 }
 
-/** 編集履歴へ記録しつつ件数上限(HISTORY_MAX)を維持。古いものから破棄。 */
+/** 編集履歴へ記録しつつ件数上限(HISTORY_MAX)・合計バイト上限を維持。古いものから破棄。 */
 function pushHistory(entry: HistoryEntry): void {
   historyLog.push(entry);
   while (historyLog.length > HISTORY_MAX) historyLog.shift();
+  enforceStoreByteLimit();
 }
 
 /**
@@ -834,7 +1101,7 @@ api.post("/project/open", async (c) => {
     return c.json({ error: normalizedCommand.error }, 400);
   }
   const runCommand = normalizedCommand.command;
-  if (runCommand && !runCommandAccessAllowed(c.req.header("host"))) {
+  if (runCommand && !runCommandAccessAllowed(c.req.header("host"), c.get("resolvedBindHost"))) {
     return c.json(
       { error: "runCommand の実行にはローカルからのアクセスが必要です" },
       403
@@ -872,7 +1139,7 @@ api.post("/project/clone", async (c) => {
     return c.json({ error: normalizedCommand.error }, 400);
   }
   const runCommand = normalizedCommand.command;
-  if (runCommand && !runCommandAccessAllowed(c.req.header("host"))) {
+  if (runCommand && !runCommandAccessAllowed(c.req.header("host"), c.get("resolvedBindHost"))) {
     return c.json(
       { error: "runCommand の実行にはローカルからのアクセスが必要です" },
       403
@@ -882,34 +1149,70 @@ api.post("/project/clone", async (c) => {
   if (!isSafeGitRepoUrl(repo))
     return c.json({ error: "対応していないリポジトリURL形式です" }, 400);
   let installError: string | null = null;
+  let lockedDest: string | null = null;
   try {
     const wsDir = resolve(env.workspacesDir);
     await mkdir(wsDir, { recursive: true });
     const dest = join(wsDir, cloneDirectoryName(repo));
-    if (!existsSync(dest)) {
-      await pExecFile(
-        "git",
-        [
-          "-c",
-          "protocol.ext.allow=never",
-          "clone",
-          "--depth",
-          "1",
-          "--",
-          repo,
-          dest,
-        ],
-        {
-          cwd: wsDir,
-          env: buildChildEnv({
-            GIT_ALLOW_PROTOCOL: "https:ssh",
-            GIT_TERMINAL_PROMPT: "0",
-          }),
-          maxBuffer: 8 * 1024 * 1024,
-          timeout: GIT_CLONE_TIMEOUT_MS,
-          windowsHide: true,
-        }
+    if (cloneLocks.has(dest)) {
+      return c.json(
+        { error: "同じリポジトリのクローンが進行中です。完了までお待ちください" },
+        409
       );
+    }
+    cloneLocks.add(dest);
+    lockedDest = dest;
+    if (!existsSync(dest)) {
+      // 同じ親ディレクトリの一時ディレクトリへ clone し、成功時だけ rename で確定する。
+      // 失敗・タイムアウトで不完全な dest が「クローン済み」と判定されるのを防ぐ。
+      const tmpDest = join(wsDir, `.clone-${randomUUID()}`);
+      const markerPath = cloneOwnerMarkerPath(tmpDest);
+      activeCloneTempDirs.add(tmpDest);
+      try {
+        await writeFile(
+          markerPath,
+          JSON.stringify({
+            app: CLONE_OWNER_APP,
+            pid: process.pid,
+            startedAt: Date.now(),
+          }),
+          "utf8"
+        );
+        await execManaged(
+          "git",
+          [
+            "-c",
+            "protocol.ext.allow=never",
+            "clone",
+            "--depth",
+            "1",
+            "--",
+            repo,
+            tmpDest,
+          ],
+          {
+            cwd: wsDir,
+            env: buildChildEnv({
+              GIT_ALLOW_PROTOCOL: "https:ssh",
+              GIT_TERMINAL_PROMPT: "0",
+            }),
+            maxBuffer: 8 * 1024 * 1024,
+            timeout: GIT_CLONE_TIMEOUT_MS,
+          }
+        );
+        await rename(tmpDest, dest);
+        await rm(markerPath, { force: true }).catch(() => {});
+      } catch (e) {
+        const dirRemoved = await rm(tmpDest, { recursive: true, force: true })
+          .then(() => true)
+          .catch(() => false);
+        if (dirRemoved) {
+          await rm(markerPath, { force: true }).catch(() => {});
+        }
+        throw e;
+      } finally {
+        activeCloneTempDirs.delete(tmpDest);
+      }
     } else {
       if (!existsSync(join(dest, ".git"))) {
         throw new Error(
@@ -934,12 +1237,10 @@ api.post("/project/clone", async (c) => {
     if (existsSync(join(dest, "package.json"))) {
       const packageManager = detectPackageManager(dest);
       const installPlan = packageInstallPlan(packageManager);
-      const { command, args, ...spawnOptions } = prepareCommandInvocation(
-        installPlan.command,
-        installPlan.args
-      );
+      const { command, args, detached: _detached, ...spawnOptions } =
+        prepareCommandInvocation(installPlan.command, installPlan.args);
       if (!hasInstalledDependencies(dest, packageManager.name)) {
-        await pExecFile(command, args, {
+        await execManaged(command, args, {
           ...spawnOptions,
           cwd: dest,
           env: buildChildEnv({
@@ -948,7 +1249,6 @@ api.post("/project/clone", async (c) => {
           }),
           maxBuffer: 32 * 1024 * 1024,
           timeout: PACKAGE_INSTALL_TIMEOUT_MS,
-          windowsHide: true,
         }).catch((e: any) => {
           installError = `${packageManager.name}: ${String(
             e?.stderr || e?.message || e
@@ -980,6 +1280,8 @@ api.post("/project/clone", async (c) => {
       );
     }
     return serverError(c, e);
+  } finally {
+    if (lockedDest) cloneLocks.delete(lockedDest);
   }
 });
 
@@ -1002,16 +1304,34 @@ type EditRequestBody = {
   instruction: string;
   previousProposalId?: string;
   model?: string;
+  expectedRoot?: unknown;
 };
 
+// 編集生成(Anthropic への課金・長時間ストリーム)の同時実行数の上限。
+const MAX_CONCURRENT_GENERATIONS = 2;
+const GENERATION_BUSY_MESSAGE =
+  "編集の生成が混み合っています。進行中の生成が終わってからやり直してください";
+let activeGenerations = 0;
+function acquireGenerationSlot(): (() => void) | null {
+  if (activeGenerations >= MAX_CONCURRENT_GENERATIONS) return null;
+  activeGenerations++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeGenerations--;
+  };
+}
+
 interface EditFlowHooks {
+  signal?: AbortSignal;
   onResolving?: () => void;
   onGenerating?: (relFile: string) => void;
   onProgress?: (info: { chars: number; tail: string }) => void;
 }
 
 type EditFlowResponse = {
-  status: 200 | 400 | 403 | 409;
+  status: 200 | 400 | 403 | 409 | 413;
   body: Record<string, unknown>;
 };
 
@@ -1019,8 +1339,16 @@ async function runEditFlow(
   request: EditRequestBody,
   hooks: EditFlowHooks = {}
 ): Promise<EditFlowResponse> {
+  const parsedExpectedRoot = parseExpectedRoot(request.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return { status: 400, body: { error: parsedExpectedRoot.error } };
+  }
   ensureStoresForCurrentRoot();
   const root = getRoot();
+  const mismatch = checkExpectedRoot(root, parsedExpectedRoot.expectedRoot);
+  if (mismatch) {
+    return { status: 409, body: { error: mismatch.error } };
+  }
   if (!root)
     return { status: 400, body: { error: "プロジェクト未オープン" } };
   const epoch = projectEpoch;
@@ -1045,7 +1373,9 @@ async function runEditFlow(
   const descriptor = remapBeforeSource(root, normalizeDescriptor(rawDescriptor));
 
   hooks.onResolving?.();
-  const resolved = await resolveSource(root, descriptor);
+  const resolved = await resolveSource(root, descriptor, {
+    signal: hooks.signal,
+  });
   if (!resolved.file) {
     return {
       status: 200,
@@ -1089,6 +1419,7 @@ async function runEditFlow(
       previousProposalId,
       model: chosenModel,
       projectEpoch: epoch,
+      signal: hooks.signal,
     }
   );
 
@@ -1097,6 +1428,11 @@ async function runEditFlow(
       status: 409,
       body: { error: "プロジェクトが切り替わったため中断しました" },
     };
+  }
+
+  if (!result.ok && result.status === 413) {
+    const { status: _status, ...rest } = result;
+    return { status: 413, body: rest };
   }
 
   // 複数候補時は candidates を同梱 (low は生成前に選択必須として返却済み)
@@ -1111,30 +1447,68 @@ async function runEditFlow(
 }
 
 api.post("/edit", async (c) => {
+  const entryRoot = getRoot();
+  let release: (() => void) | null = null;
   try {
     const request = await readJsonBody<EditRequestBody>(c);
     if (request instanceof Response) return request;
-    const result = await runEditFlow(request);
+    const parsedExpectedRoot = parseExpectedRoot(request.expectedRoot);
+    if (!parsedExpectedRoot.ok) {
+      return c.json({ error: parsedExpectedRoot.error }, 400);
+    }
+    ensureStoresForCurrentRoot();
+    const mismatch = checkExpectedRoot(
+      getRoot(),
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
+    if (mismatch) return c.json({ error: mismatch.error }, 409);
+    release = acquireGenerationSlot();
+    if (!release) return c.json({ error: GENERATION_BUSY_MESSAGE }, 429);
+    const result = await runEditFlow(request, { signal: c.req.raw.signal });
     return c.json(result.body, result.status);
   } catch (e) {
     return serverError(c, e);
+  } finally {
+    release?.();
   }
 });
 
 api.post("/edit/stream", async (c) => {
-  // body の不正・過大はストリーム開始前に通常の JSON エラー (400/413) で返す
+  const entryRoot = getRoot();
+  // body の不正・過大や expectedRoot 不一致はストリーム開始前に通常の JSON エラー (400/409/413) で返す
   const request = await readJsonBody<EditRequestBody>(c);
   if (request instanceof Response) return request;
+  const parsedExpectedRoot = parseExpectedRoot(request.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
+  ensureStoresForCurrentRoot();
+  const mismatch = checkExpectedRoot(
+    getRoot(),
+    parsedExpectedRoot.expectedRoot,
+    entryRoot
+  );
+  if (mismatch) return c.json({ error: mismatch.error }, 409);
+  const release = acquireGenerationSlot();
+  if (!release) return c.json({ error: GENERATION_BUSY_MESSAGE }, 429);
   return streamSSE(c, async (stream) => {
     let writes = Promise.resolve();
     const send = (event: Record<string, unknown>): void => {
-      writes = writes.then(() =>
-        stream.writeSSE({ data: JSON.stringify(event) })
-      );
+      writes = writes
+        .then(() => stream.writeSSE({ data: JSON.stringify(event) }))
+        .catch(() => {});
     };
+    // クライアント切断で生成(Anthropic ストリーム)を止める。
+    const abort = new AbortController();
+    const rawSignal = c.req.raw.signal;
+    if (rawSignal.aborted) abort.abort();
+    else rawSignal.addEventListener("abort", () => abort.abort(), { once: true });
+    stream.onAbort(() => abort.abort());
 
     try {
       const result = await runEditFlow(request, {
+        signal: abort.signal,
         onResolving: () => send({ type: "stage", stage: "resolving" }),
         onGenerating: (file) =>
           send({ type: "stage", stage: "generating", file }),
@@ -1147,6 +1521,8 @@ api.post("/edit/stream", async (c) => {
       });
     } catch (e) {
       send({ type: "result", ok: false, ...serverErrorPayload(c, e) });
+    } finally {
+      release();
     }
     await writes;
   });
@@ -1169,6 +1545,7 @@ async function buildProposalForFile(
     previousProposalId?: string;
     model?: string;
     projectEpoch?: number;
+    signal?: AbortSignal;
   } = {}
 ): Promise<
   | {
@@ -1183,6 +1560,7 @@ async function buildProposalForFile(
     }
   | {
       ok: false;
+      status?: 413;
       file: string;
       relFile: string;
       line?: number;
@@ -1246,6 +1624,7 @@ async function buildProposalForFile(
         maxTokens: 64000,
         model: chosenModel,
         adaptive: supportsAdaptiveThinking(chosenModel),
+        signal: options.signal,
       },
       options.onProgress
     );
@@ -1263,9 +1642,9 @@ async function buildProposalForFile(
     }
     throw e;
   }
-  const edited = restoreDominantCrLf(
+  const edited = restoreTrailingNewline(
     original,
-    withBom(stripCodeFence(raw), false)
+    restoreDominantCrLf(original, withBom(stripCodeFence(raw), false))
   );
 
   if (!edited || edited === original) {
@@ -1295,7 +1674,7 @@ async function buildProposalForFile(
     };
   }
   pruneProposals();
-  proposalStore.set(proposalId, {
+  const entry: ProposalEntry = {
     file,
     originalBytes,
     original,
@@ -1306,8 +1685,22 @@ async function buildProposalForFile(
     instruction,
     createdAt: Date.now(),
     hadBom: decoded.hadBom,
-  });
+  };
+  if (nonEvictableBytesForProposal() + proposalBytes(entry) > __limits.storeMaxBytes) {
+    return {
+      ok: false,
+      status: 413,
+      file,
+      relFile,
+      line,
+      confidence,
+      error:
+        "生成された提案のサイズがストア上限を超えているため保存できませんでした。対象ファイルを小さくするか変更範囲を絞ってください。",
+    };
+  }
+  proposalStore.set(proposalId, entry);
   pruneProposals();
+  enforceStoreByteLimit(proposalId, true);
 
   return {
     ok: true,
@@ -1323,18 +1716,29 @@ async function buildProposalForFile(
 
 /** 候補選択時: 指定ファイルで提案を作る。 */
 api.post("/edit/candidate", async (c) => {
-  ensureStoresForCurrentRoot();
-  const root = getRoot();
-  if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
-
+  const entryRoot = getRoot();
   const body = await readJsonBody<{
     file: string;
     line?: number;
     descriptor?: DomDescriptor;
     instruction: string;
     model?: string;
+    expectedRoot?: unknown;
   }>(c);
   if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
+  ensureStoresForCurrentRoot();
+  const root = getRoot();
+  const mismatch = checkExpectedRoot(
+    root,
+    parsedExpectedRoot.expectedRoot,
+    entryRoot
+  );
+  if (mismatch) return c.json({ error: mismatch.error }, 409);
+  if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
   const { file, line, descriptor: rawDescriptor, model } = body;
   if (typeof file !== "string" || !file)
     return c.json({ error: "file が必要です" }, 400);
@@ -1374,6 +1778,8 @@ api.post("/edit/candidate", async (c) => {
     : { tag: "", classes: [], attrs: {}, domPath: "" };
 
   const epoch = projectEpoch;
+  const release = acquireGenerationSlot();
+  if (!release) return c.json({ error: GENERATION_BUSY_MESSAGE }, 429);
   try {
     const result = await buildProposalForFile(
       root,
@@ -1382,18 +1788,29 @@ api.post("/edit/candidate", async (c) => {
       desc,
       instruction,
       "medium",
-      { projectEpoch: epoch, model }
+      { projectEpoch: epoch, model, signal: c.req.raw.signal }
     );
+    if (!result.ok && result.status === 413) {
+      const { status: _status, ...rest } = result;
+      return c.json(rest, 413);
+    }
     return c.json(result);
   } catch (e) {
     return serverError(c, e);
+  } finally {
+    release();
   }
 });
 
 /** 提案を適用: ここで初めてファイルを書き、直前内容を undo スタックへ。 */
 api.post("/edit/apply", async (c) => {
-  const body = await readJsonBody<{ proposalId: string }>(c);
+  const entryRoot = getRoot();
+  const body = await readJsonBody<{ proposalId: string; expectedRoot?: unknown }>(c);
   if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
   const { proposalId } = body;
   if (!proposalId)
     return c.json({ error: "proposalId が必要です" }, 400);
@@ -1403,6 +1820,12 @@ api.post("/edit/apply", async (c) => {
   return withHistoryLock(async () => {
     ensureStoresForCurrentRoot();
     const root = getRoot();
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
+    if (mismatch) return c.json({ error: mismatch.error }, 409);
     if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
     const epoch = projectEpoch;
     pruneProposals();
@@ -1445,6 +1868,9 @@ api.post("/edit/apply", async (c) => {
             409
           );
         }
+        // 同期区間内なので順序は挙動に影響しない。バイト上限判定で適用済み提案・破棄予定の redo を計上しない。
+        proposalStore.delete(proposalId);
+        redoStack.splice(0);
         pushUndo({
           file: p.file,
           relFile: p.relFile,
@@ -1452,7 +1878,6 @@ api.post("/edit/apply", async (c) => {
           appliedContent,
           proposalId,
         });
-        redoStack.splice(0);
         pushHistory({
           id: randomUUID(),
           relFile: p.relFile,
@@ -1461,7 +1886,6 @@ api.post("/edit/apply", async (c) => {
           appliedAt: new Date().toISOString(),
           kind: "apply",
         });
-        proposalStore.delete(proposalId);
         return c.json({
           ok: true,
           file: p.file,
@@ -1481,12 +1905,23 @@ api.post("/edit/apply", async (c) => {
 
 /** 提案を破棄。 */
 api.post("/edit/reject", async (c) => {
+  const entryRoot = getRoot();
   ensureStoresForCurrentRoot();
-  const body = await readJsonBody<{ proposalId: string }>(c);
+  const body = await readJsonBody<{ proposalId: string; expectedRoot?: unknown }>(c);
   if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
   const { proposalId } = body;
   if (!proposalId)
     return c.json({ error: "proposalId が必要です" }, 400);
+  const mismatch = checkExpectedRoot(
+    getRoot(),
+    parsedExpectedRoot.expectedRoot,
+    entryRoot
+  );
+  if (mismatch) return c.json({ error: mismatch.error }, 409);
   if (inFlight.has(proposalId))
     return c.json({ error: "この提案は現在処理中です。" }, 409);
   pruneProposals();
@@ -1497,11 +1932,24 @@ api.post("/edit/reject", async (c) => {
 
 /** 最後の適用を取り消す。 */
 api.post("/edit/undo", async (c) => {
+  const entryRoot = getRoot();
+  const body = await readOptionalJsonBody<{ expectedRoot?: unknown }>(c);
+  if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
   const switching = rejectDuringSwitch(c);
   if (switching) return switching;
   return withHistoryLock(async () => {
     ensureStoresForCurrentRoot();
     const root = getRoot();
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
+    if (mismatch) return c.json({ error: mismatch.error }, 409);
     if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
     const epoch = projectEpoch;
     const entry = undoStack.at(-1);
@@ -1568,11 +2016,24 @@ api.post("/edit/undo", async (c) => {
 
 /** 最後に取り消した適用をやり直す。 */
 api.post("/edit/redo", async (c) => {
+  const entryRoot = getRoot();
+  const body = await readOptionalJsonBody<{ expectedRoot?: unknown }>(c);
+  if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
   const switching = rejectDuringSwitch(c);
   if (switching) return switching;
   return withHistoryLock(async () => {
     ensureStoresForCurrentRoot();
     const root = getRoot();
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
+    if (mismatch) return c.json({ error: mismatch.error }, 409);
     if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
     const epoch = projectEpoch;
     const entry = redoStack.at(-1);
@@ -1643,6 +2104,14 @@ api.get("/edit/history", (c) => {
   return c.json({ history: [...historyLog].reverse() });
 });
 
+function codeFenceFor(content: string): string {
+  let maxRun = 0;
+  for (const match of content.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  return "`".repeat(Math.max(3, maxRun + 1));
+}
+
 function buildEditPrompt(
   relFile: string,
   content: string,
@@ -1651,6 +2120,11 @@ function buildEditPrompt(
   instruction: string,
   isRefinement = false
 ): string {
+  const fence = codeFenceFor(content);
+  const fenceNote =
+    fence.length > 3
+      ? `\n- ソース内にバッククォート列が含まれるため、出力のコードブロックも ${fence} で囲む。`
+      : "";
   return `あなたは熟練のフロントエンド開発者です。ユーザーが画面上の要素を選び、自然言語で変更を指示しました。
 対象ファイルを編集し、**ファイル全体を1つのコードブロックで** 返してください。説明文は不要です。
 
@@ -1668,16 +2142,16 @@ ${instruction}
 # 制約
 - 指示に関係する最小限の変更に留め、それ以外の挙動・整形を変えない。
 - 既存のコードスタイル/インデント/フレームワーク作法に合わせる。
-- ファイル全体を完全な形で返す(省略やプレースホルダ禁止)。
+- ファイル全体を完全な形で返す(省略やプレースホルダ禁止)。${fenceNote}
 
 # ${
     isRefinement
       ? "現在の作業版（ユーザーの前回の指示を反映済み）"
       : "現在のファイル内容"
   }
-\`\`\`
+${fence}
 ${content}
-\`\`\``;
+${fence}`;
 }
 
 // --- git (MVP minimal) ---
@@ -1722,68 +2196,123 @@ async function gitOperationInProgress(
     .filter(Boolean)
     .some((p) => existsSync(resolve(root, p)));
 }
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+
+export function decodeGitStatusLine(buf: Buffer): string {
+  try {
+    return utf8FatalDecoder.decode(buf);
+  } catch {
+    let out = "";
+    for (const byte of buf) {
+      if (byte < 0x20 || byte >= 0x7f) {
+        out += `\\${byte.toString(8).padStart(3, "0")}`;
+      } else {
+        out += String.fromCharCode(byte);
+      }
+    }
+    return out;
+  }
+}
+
+function parseGitStatusLines(stdout: Buffer): string[] {
+  const changes: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= stdout.length; i++) {
+    if (i < stdout.length && stdout[i] !== 0x0a) continue;
+    let end = i;
+    if (end > start && stdout[end - 1] === 0x0d) end--;
+    if (end > start) {
+      changes.push(decodeGitStatusLine(stdout.subarray(start, end)));
+    }
+    start = i + 1;
+  }
+  return changes;
+}
+
 api.get("/git/status", async (c) => {
   const root = getRoot();
   if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
   try {
     const pathspec = await gitPathspec(root);
-    const { stdout } = await pExecFile("git", ["status", "--porcelain", ...pathspec], {
-      cwd: root,
-      env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
-      timeout: GIT_OPERATION_TIMEOUT_MS,
-      windowsHide: true,
-    });
-    return c.json({ changes: stdout.split("\n").filter(Boolean) });
+    const { stdout } = await pExecFile(
+      "git",
+      ["-c", "core.quotepath=false", "status", "--porcelain", ...pathspec],
+      {
+        cwd: root,
+        env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
+        timeout: GIT_OPERATION_TIMEOUT_MS,
+        windowsHide: true,
+        encoding: "buffer",
+      }
+    );
+    return c.json({ changes: parseGitStatusLines(stdout) });
   } catch (e) {
     return serverError(c, e);
   }
 });
 
 api.post("/git/commit", async (c) => {
-  const root = getRoot();
-  const body = await readJsonBody<{ message: string }>(c);
+  const entryRoot = getRoot();
+  const body = await readJsonBody<{ message: string; expectedRoot?: unknown }>(c);
   if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
   const { message } = body;
-  if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
   const commitMessage = normalizeCommitMessage(message);
   if (!commitMessage.ok) return c.json({ error: commitMessage.error }, 400);
-  try {
-    const pathspec = await gitPathspec(root);
-    // サブディレクトリから pathspec 付きでコミットするとマージ等を完了できず、範囲外の
-    // 解決結果も扱えないため、git add の前に止める(副作用なし)。
-    if (pathspec.length > 0 && (await gitOperationInProgress(root))) {
-      return c.json(
-        {
-          error:
-            "親リポジトリでマージ(または cherry-pick・revert・rebase)が進行中のため、サブディレクトリからはコミットできません。リポジトリ直下で完了してください。",
-        },
-        409
-      );
-    }
-    await pExecFile("git", ["add", "-A", ...pathspec], {
-      cwd: root,
-      env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
-      timeout: GIT_OPERATION_TIMEOUT_MS,
-      windowsHide: true,
-    });
-    if (!(await hasStagedGitChanges(root, pathspec))) {
-      // マージ結果が HEAD と同じ場合も、リポジトリ直下ならマージを完了できる。
-      const isRootMerge =
-        pathspec.length === 0 && (await gitOperationInProgress(root, ["MERGE_HEAD"]));
-      if (!isRootMerge) return c.json({ error: "コミットする変更がありません" }, 409);
-    }
-    await pExecFile(
-      "git",
-      ["commit", "--no-gpg-sign", "-m", commitMessage.message, ...pathspec],
-      {
+
+  const switching = rejectDuringSwitch(c);
+  if (switching) return switching;
+  return withHistoryLock(async () => {
+    ensureStoresForCurrentRoot();
+    const root = getRoot();
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
+    if (mismatch) return c.json({ error: mismatch.error }, 409);
+    if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
+    try {
+      const pathspec = await gitPathspec(root);
+      // サブディレクトリから pathspec 付きでコミットするとマージ等を完了できず、範囲外の
+      // 解決結果も扱えないため、git add の前に止める(副作用なし)。
+      if (pathspec.length > 0 && (await gitOperationInProgress(root))) {
+        return c.json(
+          {
+            error:
+              "親リポジトリでマージ(または cherry-pick・revert・rebase)が進行中のため、サブディレクトリからはコミットできません。リポジトリ直下で完了してください。",
+          },
+          409
+        );
+      }
+      await pExecFile("git", ["add", "-A", ...pathspec], {
         cwd: root,
         env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
         timeout: GIT_OPERATION_TIMEOUT_MS,
         windowsHide: true,
+      });
+      if (!(await hasStagedGitChanges(root, pathspec))) {
+        // マージ結果が HEAD と同じ場合も、リポジトリ直下ならマージを完了できる。
+        const isRootMerge =
+          pathspec.length === 0 && (await gitOperationInProgress(root, ["MERGE_HEAD"]));
+        if (!isRootMerge) return c.json({ error: "コミットする変更がありません" }, 409);
       }
-    );
-    return c.json({ ok: true });
-  } catch (e) {
-    return serverError(c, e);
-  }
+      await pExecFile(
+        "git",
+        ["commit", "--no-gpg-sign", "-m", commitMessage.message, ...pathspec],
+        {
+          cwd: root,
+          env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
+          timeout: GIT_OPERATION_TIMEOUT_MS,
+          windowsHide: true,
+        }
+      );
+      return c.json({ ok: true });
+    } catch (e) {
+      return serverError(c, e);
+    }
+  });
 });

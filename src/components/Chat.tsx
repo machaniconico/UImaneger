@@ -5,8 +5,14 @@ import type {
   EditProposal,
 } from "../lib/types.ts";
 import { api, getErrorMessage } from "../lib/api.ts";
+import {
+  instructionDraftKey,
+  pruneInstructionDrafts,
+  readDraft,
+  writeDraft,
+} from "../lib/draft.ts";
 import type { EditModel } from "../lib/api.ts";
-import { DiffView } from "./DiffView.tsx";
+import { DIFF_LINE_LIMIT, DiffView, splitDiffLines } from "./DiffView.tsx";
 import { Candidates } from "./Candidates.tsx";
 
 interface Msg {
@@ -20,6 +26,12 @@ interface Props {
   hasKey: boolean;
   selectionModeActive?: boolean;
   onDeselect?: () => void;
+  /** プロジェクトを開く/clone/停止している間は旧プロジェクトへの操作を止める */
+  projectBusy?: boolean;
+  /** 指示文の下書きをプロジェクトごとに退避するためのキー */
+  root?: string;
+  /** 明示的な停止時に未送信の指示文下書きだけをクリアするためのカウンタ */
+  clearDraftNonce?: number;
 }
 
 function descriptorLabel(d: DomDescriptor) {
@@ -41,11 +53,41 @@ export function Chat({
   hasKey,
   selectionModeActive = false,
   onDeselect,
+  projectBusy = false,
+  root = "",
+  clearDraftNonce = 0,
 }: Props) {
-  const [instruction, setInstruction] = useState("");
+  const draftKey = root ? instructionDraftKey(root) : "";
+  const [instruction, setInstruction] = useState(() =>
+    draftKey ? readDraft(draftKey) : ""
+  );
+  const clearDraftNonceRef = useRef(clearDraftNonce);
+  clearDraftNonceRef.current = clearDraftNonce;
+  const lastClearDraftNonceRef = useRef(clearDraftNonce);
+  // unmount(= プロジェクト切替)後に届いた応答で状態・イベントを動かさない
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (clearDraftNonce !== lastClearDraftNonceRef.current) {
+      lastClearDraftNonceRef.current = clearDraftNonce;
+      setInstruction("");
+    }
+  }, [clearDraftNonce]);
+  useEffect(() => {
+    if (root) pruneInstructionDrafts(root);
+  }, [root]);
+  useEffect(() => {
+    if (draftKey) writeDraft(draftKey, instruction);
+  }, [draftKey, instruction]);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [busy, setBusy] = useState(false);
   const [proposal, setProposal] = useState<EditProposal | null>(null);
+  const [diffExpanded, setDiffExpanded] = useState(false);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [lastInstruction, setLastInstruction] = useState("");
   const [undoDepth, setUndoDepth] = useState(0);
@@ -194,7 +236,8 @@ export function Chat({
 
   async function send() {
     const text = instruction.trim();
-    if (!text || !selected || busy) return;
+    if (!text || !selected || busy || projectBusy) return;
+    const startClearNonce = clearDraftNonceRef.current;
     const previousProposal = proposal;
     const previousEditDescriptor = editDescriptor;
     setInstruction("");
@@ -219,6 +262,7 @@ export function Chat({
           instruction: text,
           ...(previousProposalId ? { previousProposalId } : {}),
           ...(editModelRef.current ? { model: editModelRef.current } : {}),
+          ...(root ? { expectedRoot: root } : {}),
         },
         {
           onStage: ({ stage, file }) =>
@@ -238,7 +282,10 @@ export function Chat({
         },
         { signal: ac.signal }
       );
-      handleProposal(result, text);
+      handleProposal(
+        result,
+        clearDraftNonceRef.current === startClearNonce ? text : undefined
+      );
       // 前の提案を戻すのは同じ要素への追い込み失敗だけ。別要素への指示や候補選択待ち
       // (low) では前の提案を破棄し、候補確定がこの指示の descriptor を使うようにする
       if (!result.ok && previousProposalId && !result.candidates?.length) {
@@ -246,7 +293,9 @@ export function Chat({
         setEditDescriptor(previousEditDescriptor);
       }
     } catch (e) {
-      setInstruction(text);
+      if (clearDraftNonceRef.current === startClearNonce) {
+        setInstruction(text);
+      }
       if (previousProposalId) {
         setProposal(previousProposal);
         setEditDescriptor(previousEditDescriptor);
@@ -262,18 +311,27 @@ export function Chat({
 
   async function pickCandidate(c: Candidate) {
     const desc = editDescriptor ?? selected;
-    if (!desc || busy) return;
+    if (!desc || busy || projectBusy) return;
     setBusy(true);
     const ac = beginAbortable();
     try {
       handleProposal(
-        await api.editCandidate(
-          c,
-          desc,
-          lastInstruction,
-          editModelRef.current || undefined,
-          ac.signal
-        ),
+        await (root
+          ? api.editCandidate(
+              c,
+              desc,
+              lastInstruction,
+              editModelRef.current || undefined,
+              ac.signal,
+              root
+            )
+          : api.editCandidate(
+              c,
+              desc,
+              lastInstruction,
+              editModelRef.current || undefined,
+              ac.signal
+            )),
         lastInstruction
       );
     } catch (e) {
@@ -286,10 +344,13 @@ export function Chat({
   }
 
   async function apply() {
-    if (!proposal?.proposalId || busy) return;
+    if (!proposal?.proposalId || busy || projectBusy) return;
     setBusy(true);
     try {
-      const res = await api.applyEdit(proposal.proposalId);
+      const res = await (root
+        ? api.applyEdit(proposal.proposalId, root)
+        : api.applyEdit(proposal.proposalId));
+      if (!aliveRef.current) return;
       if (res.ok) {
         log({
           role: "system",
@@ -307,6 +368,7 @@ export function Chat({
         // proposal を保持したまま → 再試行可能
       }
     } catch (e) {
+      if (!aliveRef.current) return;
       log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
       // proposal を保持したまま → 再試行可能
     } finally {
@@ -315,25 +377,37 @@ export function Chat({
   }
 
   async function reject() {
-    if (busy) return; // apply とのレースを防ぐ
+    if (busy || projectBusy) return; // apply とのレースを防ぐ
     setBusy(true);
     try {
       if (proposal?.proposalId) {
-        await api.rejectEdit(proposal.proposalId).catch(() => {});
+        const res = await (root
+          ? api.rejectEdit(proposal.proposalId, root)
+          : api.rejectEdit(proposal.proposalId));
+        if (!aliveRef.current) return;
+        if (!res.ok) {
+          log({ role: "system", ok: false, text: "✗ " + (res.error || "却下失敗") });
+          return;
+        }
       }
+      if (!aliveRef.current) return;
       setProposal(null);
       setCandidates([]);
       log({ role: "system", text: "提案を却下しました" });
+    } catch (e) {
+      if (!aliveRef.current) return;
+      log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
     } finally {
       setBusy(false);
     }
   }
 
   async function undo() {
-    if (busy || undoDepth <= 0) return;
+    if (busy || projectBusy || undoDepth <= 0) return;
     setBusy(true);
     try {
-      const res = await api.undoEdit();
+      const res = await (root ? api.undoEdit(root) : api.undoEdit());
+      if (!aliveRef.current) return;
       if (res.ok) {
         log({
           role: "system",
@@ -366,10 +440,11 @@ export function Chat({
   }
 
   async function redo() {
-    if (busy || redoDepth <= 0) return;
+    if (busy || projectBusy || redoDepth <= 0) return;
     setBusy(true);
     try {
-      const res = await api.redoEdit();
+      const res = await (root ? api.redoEdit(root) : api.redoEdit());
+      if (!aliveRef.current) return;
       if (res.ok) {
         log({
           role: "system",
@@ -397,6 +472,28 @@ export function Chat({
   }
 
   useEffect(() => {
+    setDiffExpanded(false);
+  }, [proposal?.proposalId, proposal?.diff]);
+
+  const isDiffCollapsed = Boolean(
+    proposal?.diff &&
+      !diffExpanded &&
+      splitDiffLines(proposal.diff).length > DIFF_LINE_LIMIT
+  );
+
+  function applyFromShortcut() {
+    if (isDiffCollapsed) {
+      setDiffExpanded(true);
+      log({
+        role: "system",
+        text: "未表示の差分を展開しました。内容を確認してから再度承認してください。",
+      });
+      return;
+    }
+    void apply();
+  }
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement | null;
@@ -409,16 +506,21 @@ export function Chat({
       const isModifierEnter =
         event.key === "Enter" && (event.metaKey || event.ctrlKey);
 
+      if (isModifierEnter && event.repeat) {
+        event.preventDefault();
+        return;
+      }
+
       if (isModifierEnter && target === textareaRef.current) {
         event.preventDefault();
         if (instruction.trim()) void send();
-        else if (proposal?.diff) void apply();
+        else if (proposal?.diff) applyFromShortcut();
         return;
       }
       if (isTextInput) return;
       if (isModifierEnter && selected && proposal?.diff) {
         event.preventDefault();
-        void apply();
+        applyFromShortcut();
       } else if (
         event.key === "Escape" &&
         (selectionModeActive || selected)
@@ -461,7 +563,7 @@ export function Chat({
             <button
               type="button"
               onClick={undo}
-              disabled={busy}
+              disabled={busy || projectBusy}
               className="cursor-pointer rounded-md border border-neutral-700 bg-neutral-800 px-2 py-0.5 text-xs text-neutral-300 transition-colors duration-150 hover:border-neutral-600 hover:bg-neutral-700 disabled:cursor-default disabled:opacity-50"
             >
               ↩ undo ({undoDepth})
@@ -471,7 +573,7 @@ export function Chat({
             <button
               type="button"
               onClick={redo}
-              disabled={busy}
+              disabled={busy || projectBusy}
               className="cursor-pointer rounded-md border border-neutral-700 bg-neutral-800 px-2 py-0.5 text-xs text-neutral-300 transition-colors duration-150 hover:border-neutral-600 hover:bg-neutral-700 disabled:cursor-default disabled:opacity-50"
             >
               ↪ redo ({redoDepth})
@@ -485,7 +587,7 @@ export function Chat({
         {selected ? (
           <div className="space-y-1.5 rounded-lg border border-neutral-800 bg-neutral-900 p-2.5 shadow-sm">
             <div className="flex items-center justify-between gap-2">
-              <div className="truncate font-mono text-accent-300">
+              <div className="truncate font-mono text-accent-300" title={descriptorLabel(selected)}>
                 &lt;{selected.tag}
                 {selected.id ? ` #${selected.id}` : ""}&gt;
               </div>
@@ -500,12 +602,12 @@ export function Chat({
               </span>
             </div>
             {selected.textSnippet && (
-              <div className="truncate text-neutral-400">
+              <div className="truncate text-neutral-400" title={selected.textSnippet}>
                 “{selected.textSnippet}”
               </div>
             )}
             {selected.classes.length > 0 && (
-              <div className="truncate text-neutral-500">
+              <div className="truncate text-neutral-500" title={`.${selected.classes.join(" .")}`}>
                 .{selected.classes.join(" .")}
               </div>
             )}
@@ -538,7 +640,7 @@ export function Chat({
           {msgs.map((m, i) => (
             <div
               key={i}
-              className={
+              className={`break-words [overflow-wrap:anywhere] ${
                 m.role === "user"
                   ? "ml-8 rounded-lg rounded-br-sm bg-neutral-800 px-2.5 py-1.5 text-neutral-200"
                   : m.ok === true
@@ -546,7 +648,7 @@ export function Chat({
                   : m.ok === false
                   ? "mr-8 rounded-lg rounded-bl-sm bg-red-500/10 px-2.5 py-1.5 text-red-400"
                   : "mr-8 rounded-lg rounded-bl-sm bg-neutral-900 px-2.5 py-1.5 text-neutral-400"
-              }
+              }`}
             >
               {m.text}
             </div>
@@ -607,7 +709,7 @@ export function Chat({
         )}
 
         {candidates.length > 0 && (
-          <Candidates candidates={candidates} busy={busy} onPick={pickCandidate} />
+          <Candidates candidates={candidates} busy={busy || projectBusy} onPick={pickCandidate} />
         )}
 
         {proposal && proposal.diff && (
@@ -615,7 +717,9 @@ export function Chat({
             diff={proposal.diff}
             relFile={proposal.relFile}
             confidence={proposal.confidence}
-            busy={busy}
+            busy={busy || projectBusy}
+            expanded={diffExpanded}
+            onExpand={() => setDiffExpanded(true)}
             onApply={apply}
             onReject={reject}
           />
@@ -645,13 +749,13 @@ export function Chat({
                 ? "例: この見出しを大きく赤くして / 余白を広げて / 角を丸く"
                 : "先に要素を選択"
             }
-            disabled={!selected || busy}
+            disabled={!selected || busy || projectBusy}
             rows={3}
             className="w-full resize-none border-0 bg-transparent px-2.5 py-2 text-sm outline-none disabled:opacity-50"
           />
           <button
             onClick={send}
-            disabled={!selected || busy || !instruction.trim()}
+            disabled={!selected || busy || projectBusy || !instruction.trim()}
             className="w-full border-t border-accent-500/30 bg-accent-600 py-1.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-accent-500 disabled:bg-neutral-800 disabled:text-neutral-500 disabled:opacity-70"
           >
             差分を生成 (⌘/Ctrl+Enter)

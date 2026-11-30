@@ -124,6 +124,34 @@ describe("stripCodeFence", () => {
       "const ok = true;"
     );
   });
+
+  it("strips 4-backtick outer fence while preserving inner triple-backtick code blocks", () => {
+    const inner = [
+      "# Guide",
+      "",
+      "```ts",
+      "const x = 1;",
+      "```",
+      "",
+      "Footer text",
+    ].join("\n");
+    const wrapped = ["````markdown", inner, "````"].join("\n");
+
+    expect(stripCodeFence(wrapped)).toBe(inner);
+  });
+
+  it("strips outer fence when closing fence has more backticks than opening fence", () => {
+    const inner = "```ts\nconst a = 1;\n```";
+    const wrapped = `\`\`\`\`md\n${inner}\n\`\`\`\`\`\n`;
+
+    expect(stripCodeFence(wrapped)).toBe(inner);
+  });
+
+  it("extracts code when the opening fence is indented", () => {
+    const input =
+      "Here is the component:\n  ```tsx\nexport const A = () => <div/>;\n```";
+    expect(stripCodeFence(input)).toBe("export const A = () => <div/>;");
+  });
 });
 
 describe("complete", () => {
@@ -292,5 +320,57 @@ describe("streamComplete", () => {
     await expect(
       streamComplete("prompt", { allowTruncated: true })
     ).resolves.toBe("partial");
+  });
+});
+
+describe("streamComplete abort", () => {
+  it("passes the signal to the SDK stream and aborts the stream when it fires", async () => {
+    const abort = vi.fn();
+    let rejectFinal: (e: Error) => void = () => {};
+    anthropicMock.stream.mockReturnValue({
+      on: vi.fn(),
+      abort,
+      finalMessage: () => new Promise((_r, reject) => (rejectFinal = reject)),
+    });
+    const controller = new AbortController();
+    const pending = streamComplete("p", { signal: controller.signal });
+    expect(anthropicMock.stream).toHaveBeenCalledWith(
+      expect.objectContaining({ messages: expect.any(Array) }),
+      { signal: controller.signal }
+    );
+    controller.abort();
+    expect(abort).toHaveBeenCalled();
+    rejectFinal(new Error("aborted"));
+    await expect(pending).rejects.toThrow("aborted");
+  });
+
+  it("does not call the SDK when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(streamComplete("p", { signal: controller.signal })).rejects.toThrow();
+    expect(anthropicMock.stream).not.toHaveBeenCalled();
+  });
+});
+
+describe("complete abort", () => {
+  it("passes the signal to messages.create", async () => {
+    anthropicMock.create.mockResolvedValueOnce({
+      content: [{ type: "text", text: "0" }],
+      stop_reason: "end_turn",
+    });
+    const controller = new AbortController();
+    const res = await complete("p", { signal: controller.signal });
+    expect(res).toBe("0");
+    expect(anthropicMock.create).toHaveBeenCalledWith(
+      expect.objectContaining({ messages: expect.any(Array) }),
+      { signal: controller.signal }
+    );
+  });
+
+  it("does not call messages.create when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(complete("p", { signal: controller.signal })).rejects.toThrow();
+    expect(anthropicMock.create).not.toHaveBeenCalled();
   });
 });
