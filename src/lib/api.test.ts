@@ -239,6 +239,35 @@ describe("api.editStream", () => {
       )
     ).rejects.toThrow(SERVER_UNREACHABLE_MESSAGE);
   });
+
+  it("onStage コールバック内の TypeError はネットワークエラーへ誤変換せずそのまま送出する", async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"type":"stage","stage":"resolving"}\n\n')
+        );
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(stream, { status: 200 }))
+    );
+    const callbackError = new TypeError("Failed to fetch");
+
+    await expect(
+      api.editStream(
+        { descriptor, instruction: "赤くして" },
+        {
+          onStage: () => {
+            throw callbackError;
+          },
+          onProgress: vi.fn(),
+        }
+      )
+    ).rejects.toBe(callbackError);
+  });
 });
 
 describe("api.editCandidate", () => {

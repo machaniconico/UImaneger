@@ -273,11 +273,13 @@ async function editStream(
     if (!res.body) {
       throw new Error("編集ストリームの応答本文を読み取れませんでした");
     }
-    try {
-      return await readEditStream(res.body.getReader(), handlers, aborted, resetIdle);
-    } catch (e) {
-      throw idleTimedOut || isAbortError(e) ? e : translateFetchError(e);
-    }
+    return await readEditStream(
+      res.body.getReader(),
+      handlers,
+      aborted,
+      resetIdle,
+      () => idleTimedOut
+    );
   } finally {
     clearTimeout(idleTimer);
     options.signal?.removeEventListener("abort", onAbort);
@@ -288,7 +290,8 @@ async function readEditStream(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   handlers: EditStreamHandlers,
   aborted: Promise<never>,
-  onChunk: () => void
+  onChunk: () => void,
+  isIdleTimedOut: () => boolean
 ): Promise<EditProposal> {
   const decoder = new TextDecoder();
   let buffer = "";
@@ -336,7 +339,13 @@ async function readEditStream(
 
   try {
     while (true) {
-      const { done, value } = await Promise.race([reader.read(), aborted]);
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await Promise.race([reader.read(), aborted]);
+      } catch (e) {
+        throw isIdleTimedOut() || isAbortError(e) ? e : translateFetchError(e);
+      }
+      const { done, value } = chunk;
       onChunk();
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       let boundary = buffer.search(/\r?\n\r?\n/);

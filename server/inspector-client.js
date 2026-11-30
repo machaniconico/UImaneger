@@ -251,11 +251,54 @@
     return false;
   }
 
+  // \s から U+FEFF (BOM) を除いた空白文字群。BOM は呼び出し側(describeCandidate)で空白化せず除去するため残す。
+  var TEXT_WS_RE = /[ \t\n\v\f\r\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+/g;
+
   function textWithBoundaries(el, maxLen) {
     if (!el || !el.childNodes) return "";
     var limit = typeof maxLen === "number" && maxLen >= 0 ? maxLen : 256;
     var parts = [];
     var len = 0;
+    var pendingSpace = false;
+
+    function appendToken(tok) {
+      if (!tok || len >= limit) return;
+      if (pendingSpace) {
+        if (len + 1 >= limit) {
+          len = limit;
+          return;
+        }
+        parts.push(" ");
+        len += 1;
+        pendingSpace = false;
+      }
+      var remain = limit - len;
+      if (tok.length > remain) {
+        parts.push(tok.slice(0, remain));
+        len = limit;
+      } else {
+        parts.push(tok);
+        len += tok.length;
+      }
+    }
+
+    function appendText(t) {
+      if (!t || len >= limit) return;
+      TEXT_WS_RE.lastIndex = 0;
+      var pos = 0;
+      var match;
+      while ((match = TEXT_WS_RE.exec(t)) !== null) {
+        if (match.index > pos) {
+          appendToken(t.slice(pos, match.index));
+          if (len >= limit) return;
+        }
+        if (len > 0) pendingSpace = true;
+        pos = match.index + match[0].length;
+      }
+      if (pos < t.length) {
+        appendToken(t.slice(pos));
+      }
+    }
 
     function walk(node) {
       if (len >= limit || !node || !node.childNodes) return;
@@ -264,26 +307,12 @@
         if (len >= limit) break;
         var n = children[i];
         if (n.nodeType === 3) {
-          var t = n.textContent || "";
-          if (t) {
-            var remain = limit - len;
-            if (t.length > remain) {
-              parts.push(t.slice(0, remain));
-              len = limit;
-              break;
-            }
-            parts.push(t);
-            len += t.length;
-          }
+          appendText(n.textContent || "");
         } else if (n.nodeType === 1) {
           if (shouldSkipTextNode(n)) continue;
-          parts.push(" ");
-          len += 1;
+          if (len > 0) pendingSpace = true;
           walk(n);
-          if (len < limit) {
-            parts.push(" ");
-            len += 1;
-          }
+          if (len > 0) pendingSpace = true;
         }
       }
     }

@@ -265,6 +265,14 @@ describe("inspector-client helpers", () => {
     expect(customText.length).toBeGreaterThan(0);
   });
 
+  it("applies maxLen to normalized text so leading whitespace does not hide headings", () => {
+    const { helpers, doc } = loadInspector();
+    doc.body.innerHTML = `<main>${" ".repeat(300)}<h1>Unique heading</h1></main>`;
+
+    const payload = helpers.describe(doc.querySelector("main")!);
+    expect(payload.textSnippet).toBe("Unique heading");
+  });
+
   it("uses the innermost composed-path element inside open shadow DOM", () => {
     const { helpers, doc } = loadInspector();
     const host = doc.createElement("preview-card");
