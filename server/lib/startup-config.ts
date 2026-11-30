@@ -1,14 +1,35 @@
+import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { parsePort } from "./dotenv.ts";
-import { isLoopbackBindHost } from "./bind-host.ts";
+import { formatDiagnosticValue, parsePort } from "./dotenv.ts";
+import {
+  isLoopbackAddress,
+  isLoopbackBindHost,
+  normalizeBindHost,
+} from "./bind-host.ts";
 
 export interface StartupConfigReport {
   /** 起動を止めるべき問題。1 件 1 行。 */
   errors: string[];
   /** 起動は続けるが目立たせる警告。1 件 1 行。 */
   warnings: string[];
-  /** bind するホスト(未指定なら 127.0.0.1)。 */
+  /** bind するホスト(未指定なら 127.0.0.1、[::1] は ::1 に正規化)。 */
   host: string;
+  /** UIM_ALLOW_REMOTE が厳密に "1" かどうか。 */
+  allowRemote: boolean;
+}
+
+export type LookupAllFn = (
+  hostname: string,
+  options: { all: true }
+) => Promise<Array<{ address: string; family: number }>>;
+
+export type ResolveBindHostResult =
+  | { ok: true; address: string; isLoopback: boolean; warning?: string }
+  | { ok: false; error: string };
+
+/** URL 表示用に IPv6 アドレスを角括弧で囲む。 */
+export function formatHostForUrl(host: string): string {
+  return isIP(host) === 6 || host.includes(":") ? `[${host}]` : host;
 }
 
 /** 起動時の設定を一括検証する。副作用なし。 */
@@ -37,51 +58,105 @@ export function validateStartupConfig(
     );
   }
 
-  const host = source.UIM_HOST?.trim() || "127.0.0.1";
+  const host = normalizeBindHost(source.UIM_HOST);
+  const safeHost = formatDiagnosticValue(host);
   let hostValid = true;
   if (/^[\d.]+$/.test(host) && isIP(host) !== 4) {
     hostValid = false;
-    errors.push(`[UImaneger] UIM_HOST が不正な IPv4 アドレスです: ${host}`);
+    errors.push(`[UImaneger] UIM_HOST が不正な IPv4 アドレスです: ${safeHost}`);
   } else if (
     isIP(host) === 0 &&
     !/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(host)
   ) {
     hostValid = false;
-    errors.push(`[UImaneger] UIM_HOST に使えない文字が含まれています: ${host}`);
+    errors.push(`[UImaneger] UIM_HOST に使えない文字が含まれています: ${safeHost}`);
   }
 
+  const allowRemote = source.UIM_ALLOW_REMOTE === "1";
+
   if (hostValid && !isLoopbackBindHost(host)) {
-    if (source.UIM_ALLOW_REMOTE?.trim() === "1") {
+    if (allowRemote) {
       warnings.push(
-        `[UImaneger] 警告: UIM_HOST=${host} はループバック以外です。認証なしの API がネットワークに公開されます。信頼できるネットワーク以外では使わないでください。`
+        `[UImaneger] 警告: UIM_HOST=${safeHost} はループバック以外です。認証なしの API がネットワークに公開されます。信頼できるネットワーク以外では使わないでください。`
       );
     } else {
       errors.push(
-        `[UImaneger] UIM_HOST=${host} はループバック以外のため起動を拒否しました。認証なしの API が公開されます。承知のうえで公開する場合のみ UIM_ALLOW_REMOTE=1 を設定してください。`
+        `[UImaneger] UIM_HOST=${safeHost} はループバック以外のため起動を拒否しました。認証なしの API が公開されます。承知のうえで公開する場合のみ UIM_ALLOW_REMOTE=1 を設定してください。`
       );
     }
   }
 
-  return { errors, warnings, host };
+  return { errors, warnings, host, allowRemote };
 }
 
-/** listen の失敗を 1 行の日本語メッセージにする。扱わないエラーは null。 */
+/**
+ * bind 先ホストを数値アドレスへ解決し、全アドレスがループバックかを検証する。
+ * localhost 等が LAN アドレスに解決される環境での意図しない外部公開を防ぐ。
+ */
+export async function resolveBindHost(
+  host: string,
+  allowRemote: boolean,
+  lookupFn: LookupAllFn = dnsLookup as LookupAllFn
+): Promise<ResolveBindHostResult> {
+  const safeHost = formatDiagnosticValue(host);
+  let addresses: Array<{ address: string; family: number }>;
+  const ipVer = isIP(host);
+  if (ipVer !== 0) {
+    addresses = [{ address: host, family: ipVer }];
+  } else {
+    try {
+      addresses = await lookupFn(host, { all: true });
+    } catch (e) {
+      return { ok: false, error: describeListenError(e as NodeJS.ErrnoException, host, 0) };
+    }
+  }
+  if (!addresses || addresses.length === 0) {
+    return {
+      ok: false,
+      error: `[UImaneger] UIM_HOST のホスト名を解決できません: ${safeHost}`,
+    };
+  }
+
+  const allLoopback = addresses.every((a) => isLoopbackAddress(a.address));
+  const chosen = addresses[0].address;
+  if (allLoopback) {
+    return { ok: true, address: chosen, isLoopback: true };
+  }
+  if (!allowRemote) {
+    return {
+      ok: false,
+      error: `[UImaneger] UIM_HOST=${safeHost} (${chosen}) はループバック以外のため起動を拒否しました。認証なしの API が公開されます。承知のうえで公開する場合のみ UIM_ALLOW_REMOTE=1 を設定してください。`,
+    };
+  }
+  return {
+    ok: true,
+    address: chosen,
+    isLoopback: false,
+    warning: `[UImaneger] 警告: UIM_HOST=${safeHost} (${chosen}) はループバック以外です。認証なしの API がネットワークに公開されます。信頼できるネットワーク以外では使わないでください。`,
+  };
+}
+
+/** listen の失敗を常に 1 行の日本語メッセージにする。未知のエラーコードも 1 行で返す。 */
 export function describeListenError(
   e: NodeJS.ErrnoException,
   host: string,
   port: number
-): string | null {
+): string {
+  const safeHost = formatDiagnosticValue(host);
   switch (e.code) {
     case "EADDRINUSE":
       return `[UImaneger] ポート ${port} は使用中です。別のプロセスが起動していないか確認し、必要なら UIM_SERVER_PORT を変更してください。`;
     case "ENOTFOUND":
     case "EAI_AGAIN":
-      return `[UImaneger] UIM_HOST のホスト名を解決できません: ${host}`;
+      return `[UImaneger] UIM_HOST のホスト名を解決できません: ${safeHost}`;
     case "EADDRNOTAVAIL":
-      return `[UImaneger] UIM_HOST=${host} はこのマシンで使えるアドレスではありません。`;
+      return `[UImaneger] UIM_HOST=${safeHost} はこのマシンで使えるアドレスではありません。`;
     case "EACCES":
       return `[UImaneger] ポート ${port} を使う権限がありません。別のポートを UIM_SERVER_PORT に指定してください。`;
-    default:
-      return null;
+    default: {
+      const code = e.code ? `(${formatDiagnosticValue(e.code)}) ` : "";
+      const detail = formatDiagnosticValue(e.message || "不明なエラー");
+      return `[UImaneger] サーバの待受に失敗しました ${code}${safeHost}:${port}: ${detail}`;
+    }
   }
 }

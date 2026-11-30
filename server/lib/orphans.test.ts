@@ -1,6 +1,16 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -20,6 +30,7 @@ afterEach(() => {
 });
 
 const ID: ProcessIdentity = { startTime: "100", cmdline: "node vite --port 3000" };
+const SERVER_ID: ProcessIdentity = { startTime: "10", cmdline: "node server/index.ts" };
 function fakeDeps(live: Record<number, ProcessIdentity | null>) {
   const killed: number[] = [];
   const warnings: string[] = [];
@@ -40,7 +51,11 @@ const records = () => readdirSync(dir).filter((f) => f.startsWith("uim-child-"))
 describe("孤児 dev server の掃除", () => {
   it("記録どおりのプロセスなら kill して記録を消す", () => {
     const f = fakeDeps({ 500: ID });
-    recordChild(500, { ...f.deps, selfPid: 400, readIdentity: (p) => (p === 500 ? ID : null) });
+    recordChild(500, {
+      ...f.deps,
+      selfPid: 400,
+      readIdentity: (p) => (p === 500 ? ID : p === 400 ? SERVER_ID : null),
+    });
     expect(records()).toHaveLength(1);
     const r = reapOrphanedChildren(f.deps);
     expect(f.killed).toEqual([500]);
@@ -67,7 +82,11 @@ describe("孤児 dev server の掃除", () => {
 
   it("記録時に識別情報が取れなかった PID は kill せず警告する", () => {
     const f = fakeDeps({ 500: ID });
-    recordChild(500, { ...f.deps, selfPid: 400, readIdentity: () => null });
+    recordChild(500, {
+      ...f.deps,
+      selfPid: 400,
+      readIdentity: (p) => (p === 400 ? SERVER_ID : null),
+    });
     reapOrphanedChildren(f.deps);
     expect(f.killed).toEqual([]);
     expect(f.warnings).toHaveLength(1);
@@ -102,10 +121,136 @@ describe("孤児 dev server の掃除", () => {
   });
 
   it("壊れた記録ファイルは無視して消す", () => {
-    writeFileSync(join(dir, "uim-child-1-2.json"), "{not json");
+    writeFileSync(join(dir, "uim-child-1-2.json"), "{not json", { mode: 0o600 });
     const f = fakeDeps({});
     reapOrphanedChildren(f.deps);
     expect(records()).toHaveLength(0);
+  });
+
+  it("記録先に既存 symlink があってもリンク先を書き換えない (項目1)", () => {
+    const victim = join(dir, "victim.txt");
+    writeFileSync(victim, "keep-me", { mode: 0o600 });
+    symlinkSync(victim, join(dir, "uim-child-400-500.json"));
+    recordChild(500, { dir, selfPid: 400, readIdentity: () => ID });
+    expect(readFileSync(victim, "utf8")).toBe("keep-me");
+  });
+
+  it("グループ/他者権限のあるディレクトリには記録しない (項目1)", () => {
+    const looseDir = join(dir, "loose");
+    mkdirSync(looseDir, { mode: 0o755 });
+    chmodSync(looseDir, 0o755);
+    recordChild(500, { dir: looseDir, selfPid: 400, readIdentity: () => ID });
+    expect(readdirSync(looseDir)).toEqual([]);
+  });
+
+  it("他者書き込み可の記録ファイルは kill しない (項目2)", () => {
+    const file = join(dir, "uim-child-400-500.json");
+    writeFileSync(
+      file,
+      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", child: ID }),
+      { mode: 0o600 }
+    );
+    chmodSync(file, 0o666);
+    const f = fakeDeps({ 500: ID });
+    reapOrphanedChildren(f.deps);
+    expect(f.killed).toEqual([]);
+  });
+
+  it("pgid が pid と異なる記録は kill しない (項目2)", () => {
+    const file = join(dir, "uim-child-400-500.json");
+    writeFileSync(
+      file,
+      JSON.stringify({ pid: 500, pgid: 999, serverPid: 400, serverStart: "10", child: ID }),
+      { mode: 0o600 }
+    );
+    const f = fakeDeps({ 500: ID });
+    reapOrphanedChildren(f.deps);
+    expect(f.killed).toEqual([]);
+  });
+
+  it("serverStart が null の記録は親終了を確認できないため kill せず保留する (項目3)", () => {
+    const file = join(dir, "uim-child-400-500.json");
+    writeFileSync(
+      file,
+      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: null, child: ID }),
+      { mode: 0o600 }
+    );
+    const f = fakeDeps({ 500: ID });
+    reapOrphanedChildren(f.deps);
+    expect(f.killed).toEqual([]);
+    expect(records()).toHaveLength(1);
+  });
+
+  it("親の情報が一時的に取れない場合も kill せず保留する (項目3)", () => {
+    const file = join(dir, "uim-child-400-500.json");
+    writeFileSync(
+      file,
+      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", child: ID }),
+      { mode: 0o600 }
+    );
+    const killed: number[] = [];
+    reapOrphanedChildren({
+      dir,
+      selfPid: 1,
+      probeProcess: (p) =>
+        p === 400 ? { status: "unknown" } : p === 500 ? { status: "alive", identity: ID } : { status: "dead" },
+      kill: (pid) => void killed.push(pid),
+      warn: () => {},
+    });
+    expect(killed).toEqual([]);
+    expect(records()).toHaveLength(1);
+  });
+
+  it("グループ kill が失敗しても PID 単体への再試行をしない (項目4)", () => {
+    const file = join(dir, "uim-child-400-500.json");
+    writeFileSync(
+      file,
+      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", child: ID }),
+      { mode: 0o600 }
+    );
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    });
+    const warnings: string[] = [];
+    try {
+      const r = reapOrphanedChildren({
+        dir,
+        selfPid: 1,
+        readIdentity: (p) => (p === 500 ? ID : null),
+        warn: (m) => void warnings.push(m),
+      });
+      expect(r.killed).toEqual([]);
+      expect(killSpy).toHaveBeenCalledTimes(1);
+      expect(killSpy).toHaveBeenCalledWith(-500, "SIGKILL");
+      expect(warnings.length).toBeGreaterThan(0);
+    } finally {
+      killSpy.mockRestore();
+    }
+  });
+
+  it("kill 直前の再確認で識別情報が変わっていれば kill しない (項目4)", () => {
+    const file = join(dir, "uim-child-400-500.json");
+    writeFileSync(
+      file,
+      JSON.stringify({ pid: 500, pgid: 500, serverPid: 400, serverStart: "10", child: ID }),
+      { mode: 0o600 }
+    );
+    let childCalls = 0;
+    const killed: number[] = [];
+    const warnings: string[] = [];
+    reapOrphanedChildren({
+      dir,
+      selfPid: 1,
+      readIdentity: (p) => {
+        if (p !== 500) return null;
+        childCalls += 1;
+        return childCalls === 1 ? ID : { ...ID, startTime: "999" };
+      },
+      kill: (pid) => void killed.push(pid),
+      warn: (m) => void warnings.push(m),
+    });
+    expect(killed).toEqual([]);
+    expect(warnings.length).toBeGreaterThan(0);
   });
 });
 
@@ -125,31 +270,75 @@ describe.skipIf(process.platform === "win32")("実プロセスでの確認", () 
   };
 
   it("識別情報を改ざんした記録では実プロセスを kill しない / 正しい記録では kill する", async () => {
+    const parent = spawnSleeper();
     const p = spawnSleeper();
+    const parentPid = parent.pid as number;
     const pid = p.pid as number;
     try {
-      const dead = spawn("true");
-      await new Promise((r) => dead.on("exit", r));
-      const base = { dir, selfPid: dead.pid as number };
+      // 親が生きている間に記録する
+      const base = { dir, selfPid: parentPid };
       recordChild(pid, base);
       const file = join(dir, records()[0]);
       const rec = JSON.parse(readFileSync(file, "utf8"));
+      expect(rec.serverStart).toBeTruthy();
       expect(rec.child.startTime).toBeTruthy();
-      writeFileSync(file, JSON.stringify({ ...rec, child: { ...rec.child, startTime: "1" } }));
+
+      // 親が生存中なら第 2 サーバが掃除しても kill しない (項目3)
       reapOrphanedChildren({ dir, selfPid: process.pid, warn: () => {} });
       expect(alive(pid)).toBe(true);
 
-      recordChild(pid, base);
+      // 親を SIGKILL で終了させる
+      process.kill(-parentPid, "SIGKILL");
+      await new Promise((r) => parent.on("exit", r));
+
+      // 識別情報を改ざんした記録では kill しない
+      writeFileSync(file, JSON.stringify({ ...rec, child: { ...rec.child, startTime: "1" } }), {
+        mode: 0o600,
+      });
+      reapOrphanedChildren({ dir, selfPid: process.pid, warn: () => {} });
+      expect(alive(pid)).toBe(true);
+
+      // 正しい記録では kill する
+      writeFileSync(file, JSON.stringify(rec), { mode: 0o600 });
       reapOrphanedChildren({ dir, selfPid: process.pid, warn: () => {} });
       await new Promise((r) => setTimeout(r, 300));
       expect(readProcessIdentity(pid)).toBeNull();
     } finally {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        // 既に終了
+      for (const target of [parentPid, pid]) {
+        try {
+          process.kill(-target, "SIGKILL");
+        } catch {
+          // 既に終了
+        }
       }
     }
     expect(existsSync(dir)).toBe(true);
+  });
+
+  it("2 つの server が同時に起動していても互いの子を kill しない (項目3)", async () => {
+    const server1 = spawnSleeper();
+    const server2 = spawnSleeper();
+    const child1 = spawnSleeper();
+    const child2 = spawnSleeper();
+    const pids = [server1.pid!, server2.pid!, child1.pid!, child2.pid!];
+    try {
+      recordChild(child1.pid!, { dir, selfPid: server1.pid! });
+      recordChild(child2.pid!, { dir, selfPid: server2.pid! });
+
+      reapOrphanedChildren({ dir, selfPid: server2.pid!, warn: () => {} });
+      reapOrphanedChildren({ dir, selfPid: server1.pid!, warn: () => {} });
+
+      expect(alive(child1.pid!)).toBe(true);
+      expect(alive(child2.pid!)).toBe(true);
+      expect(records()).toHaveLength(2);
+    } finally {
+      for (const target of pids) {
+        try {
+          process.kill(-target, "SIGKILL");
+        } catch {
+          // 既に終了
+        }
+      }
+    }
   });
 });

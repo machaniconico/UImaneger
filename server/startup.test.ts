@@ -22,15 +22,21 @@ function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   return { ...base, ...extra };
 }
 
-/** 終了を待つか、waitFor が出力に現れた時点で kill して結果を返す。 */
-function run(extra: Record<string, string>, waitFor?: RegExp, cwd = repoRoot): Promise<Result> {
-  return new Promise((resolveRun) => {
+/** 終了を待つか、waitFor が出力に現れた時点で(必要なら onReady 実行後に) kill して結果を返す。 */
+function run(
+  extra: Record<string, string>,
+  waitFor?: RegExp,
+  cwd = repoRoot,
+  onReady?: () => Promise<void>
+): Promise<Result> {
+  return new Promise((resolveRun, rejectRun) => {
     const child = spawn(process.execPath, ["--import", "tsx", join(repoRoot, "server/index.ts")], {
       cwd,
       env: childEnv(extra),
     });
     let out = "";
     let done = false;
+    let readyTriggered = false;
     const finish = (code: number | null) => {
       if (done) return;
       done = true;
@@ -39,9 +45,20 @@ function run(extra: Record<string, string>, waitFor?: RegExp, cwd = repoRoot): P
     };
     const onData = (d: Buffer) => {
       out += d.toString();
-      if (waitFor && waitFor.test(out)) {
-        child.once("exit", () => finish(0));
-        child.kill("SIGTERM");
+      if (waitFor && !readyTriggered && waitFor.test(out)) {
+        readyTriggered = true;
+        Promise.resolve(onReady?.())
+          .then(() => {
+            child.once("exit", () => finish(0));
+            child.kill("SIGTERM");
+          })
+          .catch((err) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            child.kill("SIGKILL");
+            rejectRun(err);
+          });
       }
     };
     child.stdout.on("data", onData);
@@ -119,12 +136,30 @@ describe("ループバック以外への bind", () => {
     expect(r.out).not.toMatch(/listening/);
   }, 30_000);
 
-  it("UIM_ALLOW_REMOTE=1 なら起動でき、強い警告を出す", async () => {
+  it("UIM_ALLOW_REMOTE=1 なら起動でき、強い警告を出し、実際に接続できる (項目9)", async () => {
+    const port = await freePort();
+    let status = 0;
     const r = await run(
-      { UIM_HOST: "0.0.0.0", UIM_ALLOW_REMOTE: "1", UIM_SERVER_PORT: String(await freePort()) },
-      /listening/
+      { UIM_HOST: "0.0.0.0", UIM_ALLOW_REMOTE: "1", UIM_SERVER_PORT: String(port) },
+      /listening/,
+      repoRoot,
+      async () => {
+        const res = await fetch(`http://127.0.0.1:${port}/health`);
+        status = res.status;
+      }
     );
     expect(r.out).toMatch(/警告.*認証/);
+    expect(status).toBe(200);
+  }, 30_000);
+
+  it("UIM_HOST=[::1] で起動でき、URL は http://[::1]:port 形式で表示される (項目6)", async () => {
+    const port = await freePort();
+    const r = await run(
+      { UIM_HOST: "[::1]", UIM_SERVER_PORT: String(port) },
+      /listening/
+    );
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`http://[::1]:${port}`);
   }, 30_000);
 });
 

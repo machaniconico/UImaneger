@@ -40,8 +40,11 @@ describe("parsePort", () => {
   });
 });
 
-import { readFileSync } from "node:fs";
-import { normalizeApiKey } from "./env.ts";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { normalizeApiKey, formatDotEnvStatusLog } from "./env.ts";
+import { readDotEnvFileResult } from "./dotenv.ts";
 
 describe("normalizeApiKey (プレースホルダは未設定扱い)", () => {
   it("x だけのプレースホルダ・空白のみ・未設定は空文字", () => {
@@ -65,5 +68,47 @@ describe(".env.example", () => {
     expect(text).toMatch(/^ANTHROPIC_API_KEY=$/m);
     expect(text).not.toMatch(/sk-ant-x/);
     expect(text).toMatch(/console\.anthropic\.com/);
+  });
+});
+
+describe(".env の読み取り結果とログ (項目8)", () => {
+  it("ディレクトリや読み取り不能ファイルは読み込み成功扱いにせず 1 行警告にする", () => {
+    const dir = mkdtempSync(join(tmpdir(), "uim-env-test-"));
+    try {
+      const envDir = join(dir, ".env-dir");
+      mkdirSync(envDir);
+      const dirRes = readDotEnvFileResult(envDir);
+      expect(dirRes.status).toBe("error");
+      const dirLog = formatDotEnvStatusLog(dirRes, envDir);
+      expect(dirLog.level).toBe("warn");
+      expect(dirLog.message).not.toMatch(/読み込みました/);
+      expect(dirLog.message).not.toMatch(/[\r\n]/);
+
+      const missingRes = readDotEnvFileResult(join(dir, "missing.env"));
+      expect(missingRes.status).toBe("missing");
+
+      const okFile = join(dir, "ok.env");
+      writeFileSync(okFile, "FOO=bar\n", "utf8");
+      const okRes = readDotEnvFileResult(okFile);
+      expect(okRes.status).toBe("loaded");
+      expect(okRes.values).toEqual({ FOO: "bar" });
+
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const unreadable = join(dir, "unreadable.env");
+        writeFileSync(unreadable, "FOO=bar\n", { mode: 0o000 });
+        chmodSync(unreadable, 0o000);
+        try {
+          const errRes = readDotEnvFileResult(unreadable);
+          expect(errRes.status).toBe("error");
+          const errLog = formatDotEnvStatusLog(errRes, unreadable);
+          expect(errLog.level).toBe("warn");
+          expect(errLog.message).not.toMatch(/読み込みました/);
+        } finally {
+          chmodSync(unreadable, 0o600);
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

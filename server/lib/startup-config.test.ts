@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { validateStartupConfig, describeListenError } from "./startup-config.ts";
+import {
+  validateStartupConfig,
+  describeListenError,
+  formatHostForUrl,
+  resolveBindHost,
+} from "./startup-config.ts";
 
 const v = (e: Record<string, string>) => validateStartupConfig(e as NodeJS.ProcessEnv);
 
@@ -39,10 +44,79 @@ describe("validateStartupConfig", () => {
   it("空白や記号を含むホスト名はエラー", () => {
     expect(v({ UIM_HOST: "a b", UIM_ALLOW_REMOTE: "1" }).errors).toHaveLength(1);
   });
+  it("UIM_HOST=[::1] を受理して ::1 に正規化しループバック扱い (項目6)", () => {
+    const r = v({ UIM_HOST: "[::1]" });
+    expect(r.errors).toEqual([]);
+    expect(r.warnings).toEqual([]);
+    expect(r.host).toBe("::1");
+  });
+  it("UIM_ALLOW_REMOTE=' 1 ' のように前後空白がある値は許可しない (項目6)", () => {
+    const r = v({ UIM_HOST: "192.168.1.5", UIM_ALLOW_REMOTE: " 1 " });
+    expect(r.errors).toHaveLength(1);
+    expect(r.errors[0]).toMatch(/UIM_ALLOW_REMOTE=1/);
+  });
+  it("値に改行や制御文字が含まれても診断は 1 行に収まる (項目7)", () => {
+    const r1 = v({ UIM_SERVER_PORT: "abc\ninjected" });
+    expect(r1.errors).toHaveLength(1);
+    expect(r1.errors[0]).not.toMatch(/[\r\n]/);
+
+    const r2 = v({ UIM_HOST: "bad\nhost", UIM_ALLOW_REMOTE: "1" });
+    expect(r2.errors).toHaveLength(1);
+    expect(r2.errors[0]).not.toMatch(/[\r\n]/);
+  });
+});
+
+describe("formatHostForUrl (項目6)", () => {
+  it("IPv6 アドレスは角括弧で囲む", () => {
+    expect(formatHostForUrl("::1")).toBe("[::1]");
+    expect(formatHostForUrl("127.0.0.1")).toBe("127.0.0.1");
+    expect(formatHostForUrl("0.0.0.0")).toBe("0.0.0.0");
+  });
+});
+
+describe("resolveBindHost (項目5)", () => {
+  it("localhost が LAN アドレスに解決された場合 UIM_ALLOW_REMOTE なしで拒否する", async () => {
+    const res = await resolveBindHost("localhost", false, async () => [
+      { address: "192.168.1.10", family: 4 },
+    ]);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error).toMatch(/UIM_ALLOW_REMOTE=1/);
+      expect(res.error).not.toMatch(/[\r\n]/);
+    }
+  });
+
+  it("一部でも非ループバックに解決された場合は拒否する", async () => {
+    const res = await resolveBindHost("localhost", false, async () => [
+      { address: "127.0.0.1", family: 4 },
+      { address: "10.0.0.5", family: 4 },
+    ]);
+    expect(res.ok).toBe(false);
+  });
+
+  it("全アドレスがループバックなら許可し数値アドレスを返す", async () => {
+    const res = await resolveBindHost("localhost", false, async () => [
+      { address: "127.0.0.1", family: 4 },
+      { address: "::1", family: 6 },
+    ]);
+    expect(res).toEqual({ ok: true, address: "127.0.0.1", isLoopback: true });
+  });
+
+  it("UIM_ALLOW_REMOTE=1 なら非ループバック解決でも数値アドレスを返す", async () => {
+    const res = await resolveBindHost("localhost", true, async () => [
+      { address: "192.168.1.10", family: 4 },
+    ]);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.address).toBe("192.168.1.10");
+      expect(res.isLoopback).toBe(false);
+      expect(res.warning).toMatch(/認証/);
+    }
+  });
 });
 
 describe("describeListenError", () => {
-  const e = (code: string) => Object.assign(new Error(code), { code });
+  const e = (code: string, msg = code) => Object.assign(new Error(msg), { code });
   it("EADDRINUSE / ENOTFOUND / EADDRNOTAVAIL / EACCES は 1 行", () => {
     for (const code of ["EADDRINUSE", "ENOTFOUND", "EAI_AGAIN", "EADDRNOTAVAIL", "EACCES"]) {
       const m = describeListenError(e(code), "example.test", 5174);
@@ -50,7 +124,9 @@ describe("describeListenError", () => {
       expect(m).not.toContain("\n");
     }
   });
-  it("未知のエラーは null", () => {
-    expect(describeListenError(e("EOTHER"), "h", 1)).toBeNull();
+  it("未知のエラー(EAFNOSUPPORT等)もコードとメッセージを含む 1 行を返す (項目7)", () => {
+    const m = describeListenError(e("EAFNOSUPPORT", "address family\nnot supported"), "::1", 5174);
+    expect(m).toContain("EAFNOSUPPORT");
+    expect(m).not.toMatch(/[\r\n]/);
   });
 });

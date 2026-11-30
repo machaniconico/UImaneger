@@ -1,7 +1,11 @@
-import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parsePort, readDotEnvFile } from "./dotenv.ts";
+import {
+  formatDiagnosticValue,
+  parsePort,
+  readDotEnvFileResult,
+  type DotEnvReadResult,
+} from "./dotenv.ts";
 
 export { parsePort };
 
@@ -24,11 +28,35 @@ export function normalizeApiKey(raw: string | undefined): string {
 export const dotenvInjectedKeys: string[] = [];
 /** 実際に .env を読み込めたか(起動ログ用)。 */
 export let dotenvLoaded = false;
+/** .env の実際の読み取り結果(loaded / missing / error)。 */
+export let dotenvResult: DotEnvReadResult = { status: "missing", values: {} };
+
+/** .env の読み取り結果を 1 行の起動ログ/警告に整形する。 */
+export function formatDotEnvStatusLog(
+  result: DotEnvReadResult,
+  shownPath: string
+): { level: "log" | "warn"; message: string } {
+  const safePath = formatDiagnosticValue(shownPath);
+  if (result.status === "loaded") {
+    return { level: "log", message: `[UImaneger] .env を読み込みました: ${safePath}` };
+  }
+  if (result.status === "missing") {
+    return {
+      level: "log",
+      message: `[UImaneger] .env は見つかりません(探した場所: ${safePath})`,
+    };
+  }
+  const detail = formatDiagnosticValue(result.code ? `${result.code}: ${result.message}` : result.message);
+  return {
+    level: "warn",
+    message: `[UImaneger] 警告: .env を読み込めませんでした(${detail}): ${safePath}`,
+  };
+}
 
 function loadDotEnv() {
-  const values = readDotEnvFile(dotenvPath);
-  dotenvLoaded = existsSync(dotenvPath);
-  for (const [key, val] of Object.entries(values)) {
+  dotenvResult = readDotEnvFileResult(dotenvPath);
+  dotenvLoaded = dotenvResult.status === "loaded";
+  for (const [key, val] of Object.entries(dotenvResult.values)) {
     if (process.env[key] === undefined) {
       process.env[key] = val;
       dotenvInjectedKeys.push(key);

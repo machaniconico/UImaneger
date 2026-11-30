@@ -1,11 +1,16 @@
 import { serve } from "@hono/node-server";
 import { homedir } from "node:os";
-import { env, dotenvPath, dotenvLoaded } from "./lib/env.ts";
+import { env, dotenvPath, dotenvResult, formatDotEnvStatusLog } from "./lib/env.ts";
 import { stopProject } from "./lib/state.ts";
 import { killAllChildrenSync } from "./lib/runner.ts";
 import { cleanupAllBefore, sweepStaleBeforeDirs } from "./lib/worktree.ts";
 import { reapOrphanedChildren } from "./lib/orphans.ts";
-import { describeListenError, validateStartupConfig } from "./lib/startup-config.ts";
+import {
+  describeListenError,
+  formatHostForUrl,
+  resolveBindHost,
+  validateStartupConfig,
+} from "./lib/startup-config.ts";
 import { createApp, resolveSecurityPorts } from "./app.ts";
 import { allowedApiOrigins } from "./middleware/security.ts";
 
@@ -17,24 +22,33 @@ if (config.errors.length > 0) {
 }
 for (const message of config.warnings) console.warn(message);
 
+const resolved = await resolveBindHost(config.host, config.allowRemote);
+if (!resolved.ok) {
+  console.error(resolved.error);
+  process.exit(1);
+}
+if (resolved.warning && config.warnings.length === 0) {
+  console.warn(resolved.warning);
+}
+
 const app = createApp();
 
 sweepStaleBeforeDirs();
 reapOrphanedChildren();
 
-const bindHost = config.host;
+const bindHost = resolved.address;
 const server = serve(
   { fetch: app.fetch, hostname: bindHost, port: env.serverPort },
   (info) => {
-    console.log(`[UImaneger] server listening on http://${bindHost}:${info.port}`);
+    console.log(
+      `[UImaneger] server listening on http://${formatHostForUrl(bindHost)}:${info.port}`
+    );
     // ホーム配下は ~ に置き換えて出す(ユーザー名をログに残さない)
     const home = homedir();
     const shown = dotenvPath.startsWith(home) ? `~${dotenvPath.slice(home.length)}` : dotenvPath;
-    console.log(
-      dotenvLoaded
-        ? `[UImaneger] .env を読み込みました: ${shown}`
-        : `[UImaneger] .env は見つかりません(探した場所: ${shown})`
-    );
+    const dotenvLog = formatDotEnvStatusLog(dotenvResult, shown);
+    if (dotenvLog.level === "warn") console.warn(dotenvLog.message);
+    else console.log(dotenvLog.message);
     const origins = allowedApiOrigins(resolveSecurityPorts());
     console.log(`[UImaneger] 許可 Origin: ${origins.join(", ")}`);
     if (!env.anthropicKey) {
@@ -45,15 +59,11 @@ const server = serve(
   }
 );
 
-// listen 失敗(ポート使用中・ホスト名解決失敗など)は生スタックでなく一行の対処メッセージで終了。
+// listen 失敗(ポート使用中・ホスト名解決失敗・未知のエラー等)は生スタックでなく一行の対処メッセージで終了。
 // vite.config.ts は触らない(別プロセス)。サーバ起動時点で弾けば十分。
 server.on("error", (e: NodeJS.ErrnoException) => {
-  const message = describeListenError(e, bindHost, env.serverPort);
-  if (message) {
-    console.error(message);
-    process.exit(1);
-  }
-  throw e;
+  console.error(describeListenError(e, bindHost, env.serverPort));
+  process.exit(1);
 });
 
 // --- S4: クラッシュ安全シャットダウン ---
