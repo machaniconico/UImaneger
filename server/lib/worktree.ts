@@ -13,7 +13,7 @@
  * node_modules は worktree / snapshot 側に存在しないため、作業ツリーの
  * node_modules を symlink で共有して before 側の install をスキップできるようにする。
  */
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, spawnSync, type ChildProcess } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -95,6 +95,7 @@ interface GitResult {
 }
 
 const liveBeforeHandles = new Set<BeforeHandle>();
+const activeGitChildren = new Set<ChildProcess>();
 const WORKTREE_SOURCE_MARKER = ".uim-worktree-source";
 
 function trackBefore(h: BeforeHandle): BeforeHandle {
@@ -140,8 +141,9 @@ function runGitAsync(
   timeoutMs: number = GIT_ASYNC_TIMEOUT_MS
 ): Promise<GitResult> {
   return new Promise((resolveResult) => {
+    let child: ChildProcess | undefined;
     try {
-      execFile(
+      child = execFile(
         "git",
         args,
         {
@@ -153,6 +155,7 @@ function runGitAsync(
           windowsHide: true,
         },
         (error, stdout, stderr) => {
+          if (child) activeGitChildren.delete(child);
           resolveResult({
             ok: !error,
             out: (stdout ?? "").trim(),
@@ -160,7 +163,11 @@ function runGitAsync(
           });
         }
       );
+      if (child) {
+        activeGitChildren.add(child);
+      }
     } catch (err) {
+      if (child) activeGitChildren.delete(child);
       resolveResult({
         ok: false,
         out: "",
@@ -168,6 +175,24 @@ function runGitAsync(
       });
     }
   });
+}
+
+function killActiveGitChildren(): void {
+  for (const child of Array.from(activeGitChildren)) {
+    activeGitChildren.delete(child);
+    try {
+      if (
+        typeof child.kill === "function" &&
+        child.exitCode == null &&
+        child.signalCode == null &&
+        !child.killed
+      ) {
+        child.kill("SIGKILL");
+      }
+    } catch {
+      // ベストエフォート
+    }
+  }
 }
 
 async function isGitRepo(root: string, timeoutMs?: number): Promise<boolean> {
@@ -220,6 +245,16 @@ function isPidAlive(pid: number): boolean {
  * ランタイム依存ディレクトリ。Node / Laravel / Python(Django 等) の起動を壊さないため。
  */
 const LINKED_DEPENDENCY_DIRS = ["node_modules", "vendor", ".venv", "venv"] as const;
+const LINKED_DEPENDENCY_DIR_SET = new Set<string>(LINKED_DEPENDENCY_DIRS);
+
+function linkDirectory(src: string, dst: string): void {
+  if (!existsSync(src) || existsSync(dst)) return;
+  try {
+    symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
+  } catch {
+    // symlink 不可環境では静かに無視。before 起動時に install が必要になる可能性がある。
+  }
+}
 
 /**
  * 作業ツリー直下の依存ディレクトリ(node_modules / vendor / .venv / venv)を
@@ -228,15 +263,7 @@ const LINKED_DEPENDENCY_DIRS = ["node_modules", "vendor", ".venv", "venv"] as co
  */
 function linkDependencyDirs(root: string, dir: string): void {
   for (const name of LINKED_DEPENDENCY_DIRS) {
-    const src = join(root, name);
-    if (!existsSync(src)) continue;
-    const dst = join(dir, name);
-    if (existsSync(dst)) continue;
-    try {
-      symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
-    } catch {
-      // symlink 不可環境では静かに無視。before 起動時に install が必要になる可能性がある。
-    }
+    linkDirectory(join(root, name), join(dir, name));
   }
 }
 
@@ -247,8 +274,8 @@ function makeTempDir(kind: "before" | "snap"): string {
 
 /**
  * 失敗した worktree のメタデータと一時ディレクトリを確実に掃除する。
- * `worktree remove --force` → `rmSync` → 失敗時は `worktree prune` の順で実行し、
- * `.git/worktrees` への残骸リークを防ぐ。
+ * `worktree remove --force` → `rmSync` → 失敗時は `worktree remove --force --force`
+ * の順で実行し、ロック済みの自 worktree も無関係な worktree を巻き込まず確実に除去する。
  */
 async function rollbackWorktreeDir(
   absRoot: string,
@@ -276,7 +303,11 @@ async function rollbackWorktreeDir(
   }
   if (worktreeAdded && !removedOk) {
     try {
-      await runGitAsync(absRoot, ["worktree", "prune"], timeoutMs);
+      await runGitAsync(
+        absRoot,
+        ["worktree", "remove", "--force", "--force", wtDir],
+        timeoutMs
+      );
     } catch {
       // ベストエフォート
     }
@@ -374,6 +405,7 @@ export async function prepareBefore(
   let snapDir = "";
   let copiedEntries = 0;
   let copiedBytes = 0;
+  const skippedDepRelPaths: string[] = [];
   try {
     snapDir = makeTempDir("snap");
     cpSync(absRoot, snapDir, {
@@ -382,7 +414,15 @@ export async function prepareBefore(
         if (src === absRoot || src === snapDir) return true;
         const base = src.split(/[/\\]/).pop() || "";
         // node_modules/.git/vendor/.venv 等は subtree ごと除外される。
-        if (SKIP_DIRS.has(base)) return false;
+        if (SKIP_DIRS.has(base)) {
+          if (LINKED_DEPENDENCY_DIR_SET.has(base)) {
+            const relPath = relative(absRoot, src);
+            if (relPath && !relPath.startsWith("..") && !isAbsolute(relPath)) {
+              skippedDepRelPaths.push(relPath);
+            }
+          }
+          return false;
+        }
         const st = lstatSync(src);
         copiedEntries += 1;
         if (copiedEntries > maxFiles) {
@@ -401,6 +441,9 @@ export async function prepareBefore(
         return true;
       },
     });
+    for (const relPath of skippedDepRelPaths) {
+      linkDirectory(join(absRoot, relPath), join(snapDir, relPath));
+    }
     linkDependencyDirs(absRoot, snapDir);
     return trackBefore({
       dir: snapDir,
@@ -442,18 +485,31 @@ export async function cleanupBefore(h: BeforeHandle): Promise<void> {
 
   const wtRoot = h.worktreeRoot ?? h.dir;
   const isWorktree = h.mode === "worktree" && h.worktreeAdded;
+  let removedOk = false;
   try {
     if (isWorktree) {
-      await runGitAsync(h.root, ["worktree", "remove", "--force", wtRoot]);
+      const removed = await runGitAsync(h.root, [
+        "worktree",
+        "remove",
+        "--force",
+        wtRoot,
+      ]);
+      removedOk = removed.ok;
     }
     try {
       rmSync(wtRoot, { recursive: true, force: true });
     } catch {
       // ベストエフォート
     }
-    if (isWorktree) {
-      // remove が失敗しても rmSync 後に prune すれば .git/worktrees の残骸を確実に消せる
-      await runGitAsync(h.root, ["worktree", "prune"]);
+    if (isWorktree && !removedOk) {
+      // ロック済み自 worktree も無関係な worktree を巻き込まず確実に除去する
+      await runGitAsync(h.root, [
+        "worktree",
+        "remove",
+        "--force",
+        "--force",
+        wtRoot,
+      ]);
     }
   } finally {
     liveBeforeHandles.delete(h);
@@ -468,17 +524,30 @@ function cleanupBeforeSync(h: BeforeHandle): void {
 
   const wtRoot = h.worktreeRoot ?? h.dir;
   const isWorktree = h.mode === "worktree" && h.worktreeAdded;
+  let removedOk = false;
   try {
     if (isWorktree) {
-      runGitSync(h.root, ["worktree", "remove", "--force", wtRoot]);
+      const removed = runGitSync(h.root, [
+        "worktree",
+        "remove",
+        "--force",
+        wtRoot,
+      ]);
+      removedOk = removed.ok;
     }
     try {
       rmSync(wtRoot, { recursive: true, force: true });
     } catch {
       // ベストエフォート
     }
-    if (isWorktree) {
-      runGitSync(h.root, ["worktree", "prune"]);
+    if (isWorktree && !removedOk) {
+      runGitSync(h.root, [
+        "worktree",
+        "remove",
+        "--force",
+        "--force",
+        wtRoot,
+      ]);
     }
   } finally {
     liveBeforeHandles.delete(h);
@@ -486,6 +555,8 @@ function cleanupBeforeSync(h: BeforeHandle): void {
 }
 
 export function cleanupAllBefore(): void {
+  // 進行中の非同期 git 子プロセスを先に停止し、削除処理との競合を防ぐ。
+  killActiveGitChildren();
   for (const h of Array.from(liveBeforeHandles)) {
     try {
       cleanupBeforeSync(h);
