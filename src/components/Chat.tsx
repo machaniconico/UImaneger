@@ -262,6 +262,7 @@ export function Chat({
           instruction: text,
           ...(previousProposalId ? { previousProposalId } : {}),
           ...(editModelRef.current ? { model: editModelRef.current } : {}),
+          ...(root ? { expectedRoot: root } : {}),
         },
         {
           onStage: ({ stage, file }) =>
@@ -315,13 +316,22 @@ export function Chat({
     const ac = beginAbortable();
     try {
       handleProposal(
-        await api.editCandidate(
-          c,
-          desc,
-          lastInstruction,
-          editModelRef.current || undefined,
-          ac.signal
-        ),
+        await (root
+          ? api.editCandidate(
+              c,
+              desc,
+              lastInstruction,
+              editModelRef.current || undefined,
+              ac.signal,
+              root
+            )
+          : api.editCandidate(
+              c,
+              desc,
+              lastInstruction,
+              editModelRef.current || undefined,
+              ac.signal
+            )),
         lastInstruction
       );
     } catch (e) {
@@ -337,7 +347,9 @@ export function Chat({
     if (!proposal?.proposalId || busy || projectBusy) return;
     setBusy(true);
     try {
-      const res = await api.applyEdit(proposal.proposalId);
+      const res = await (root
+        ? api.applyEdit(proposal.proposalId, root)
+        : api.applyEdit(proposal.proposalId));
       if (!aliveRef.current) return;
       if (res.ok) {
         log({
@@ -369,11 +381,22 @@ export function Chat({
     setBusy(true);
     try {
       if (proposal?.proposalId) {
-        await api.rejectEdit(proposal.proposalId).catch(() => {});
+        const res = await (root
+          ? api.rejectEdit(proposal.proposalId, root)
+          : api.rejectEdit(proposal.proposalId));
+        if (!aliveRef.current) return;
+        if (!res.ok) {
+          log({ role: "system", ok: false, text: "✗ " + (res.error || "却下失敗") });
+          return;
+        }
       }
+      if (!aliveRef.current) return;
       setProposal(null);
       setCandidates([]);
       log({ role: "system", text: "提案を却下しました" });
+    } catch (e) {
+      if (!aliveRef.current) return;
+      log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
     } finally {
       setBusy(false);
     }
@@ -383,7 +406,7 @@ export function Chat({
     if (busy || projectBusy || undoDepth <= 0) return;
     setBusy(true);
     try {
-      const res = await api.undoEdit();
+      const res = await (root ? api.undoEdit(root) : api.undoEdit());
       if (!aliveRef.current) return;
       if (res.ok) {
         log({
@@ -420,7 +443,7 @@ export function Chat({
     if (busy || projectBusy || redoDepth <= 0) return;
     setBusy(true);
     try {
-      const res = await api.redoEdit();
+      const res = await (root ? api.redoEdit(root) : api.redoEdit());
       if (!aliveRef.current) return;
       if (res.ok) {
         log({
