@@ -88,4 +88,34 @@ describe.skipIf(process.platform === "win32")("execManaged", () => {
       1024
     );
   }, 15_000);
+
+  it("別プロセスグループへ逃げた孫がパイプを継承していてもタイムアウトでハングせず短時間で reject する", async () => {
+    const start = Date.now();
+    // 親 node は別 PG(detached: true) で stdout/stderr を継承して 800ms 寝る孫を起動して即終了
+    const script = `
+      const { spawn } = require("node:child_process");
+      const c = spawn(process.execPath, ["-e", "setTimeout(() => {}, 800)"], {
+        detached: true,
+        stdio: ["ignore", 1, 2],
+      });
+      c.unref();
+    `;
+    await expect(
+      execManaged(process.execPath, ["-e", script], { timeout: 100 })
+    ).rejects.toThrow(/タイムアウト/);
+    const elapsed = Date.now() - start;
+    expect(elapsed).toBeLessThan(650);
+  }, 10_000);
+
+  it("親シェルが先に exit しても同グループのバックグラウンド子を killAllChildrenSync で即終了できる", async () => {
+    const start = Date.now();
+    const p = execManaged("sh", ["-c", "sleep 0.8 &"], { timeout: 10_000 });
+    p.catch(() => {});
+    // sh 自体は即 exit するが、同グループの sleep 0.8 がパイプを保持して残っている
+    await sleep(100);
+    killAllChildrenSync();
+    await p.catch(() => {});
+    const elapsed = Date.now() - start;
+    expect(elapsed).toBeLessThan(600);
+  }, 10_000);
 });

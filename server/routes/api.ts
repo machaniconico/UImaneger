@@ -17,7 +17,9 @@ import {
 } from "node:fs/promises";
 import {
   existsSync,
+  lstatSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -70,6 +72,37 @@ const cloneLocks = new Set<string>();
 const activeCloneTempDirs = new Set<string>();
 const CLONE_TEMP_DIR_PATTERN =
   /^\.clone-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CLONE_OWNER_APP = "UImaneger";
+
+function cloneOwnerMarkerPath(tmpDest: string): string {
+  return `${tmpDest}.owner.json`;
+}
+
+/** 記録された PID のプロセスが確実に終了している場合のみ true を返す。 */
+function isPidDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err: unknown) {
+    // ESRCH のみ「プロセスが存在しない（終了済み）」と確定。EPERM 等は生存・不明扱い。
+    return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+  }
+}
+
+/** UImaneger が作成した所有者マーカーが存在し、かつ所有 PID が終了済みの場合のみ true。 */
+function hasDeadCloneOwnerMarker(markerPath: string): boolean {
+  try {
+    if (!lstatSync(markerPath).isFile()) return false;
+    const raw = readFileSync(markerPath, "utf8");
+    const parsed = JSON.parse(raw) as { app?: unknown; pid?: unknown };
+    if (parsed?.app !== CLONE_OWNER_APP) return false;
+    if (typeof parsed.pid !== "number") return false;
+    return isPidDead(parsed.pid);
+  } catch {
+    return false;
+  }
+}
 
 /** シャットダウン時に進行中 clone の一時ディレクトリを同期削除する。 */
 export function cleanupActiveCloneDirsSync(): void {
@@ -79,11 +112,19 @@ export function cleanupActiveCloneDirsSync(): void {
     } catch {
       // シャットダウン中の best-effort
     }
+    try {
+      rmSync(cloneOwnerMarkerPath(dir), { force: true });
+    } catch {
+      // シャットダウン中の best-effort
+    }
     activeCloneTempDirs.delete(dir);
   }
 }
 
-/** 起動時に workspacesDir 内に残った `.clone-<uuid>` ディレクトリを掃除する。 */
+/**
+ * 起動時に workspacesDir 内に残った `.clone-<uuid>` ディレクトリを掃除する。
+ * UImaneger 作成の所有者マーカーが存在し、かつ記録された PID が終了済みの場合のみ削除する。
+ */
 export function sweepStaleCloneDirs(wsDir = env.workspacesDir): void {
   if (!existsSync(wsDir)) return;
   let entries: Dirent[];
@@ -95,8 +136,16 @@ export function sweepStaleCloneDirs(wsDir = env.workspacesDir): void {
   for (const entry of entries) {
     if (!CLONE_TEMP_DIR_PATTERN.test(entry.name)) continue;
     if (!entry.isDirectory()) continue;
+    const full = join(wsDir, entry.name);
+    const markerPath = cloneOwnerMarkerPath(full);
+    if (!hasDeadCloneOwnerMarker(markerPath)) continue;
     try {
-      rmSync(join(wsDir, entry.name), { recursive: true, force: true });
+      rmSync(full, { recursive: true, force: true });
+    } catch {
+      // best-effort
+    }
+    try {
+      rmSync(markerPath, { force: true });
     } catch {
       // best-effort
     }
@@ -736,6 +785,18 @@ const undoEntryBytes = (e: UndoEntry): number =>
 const historyEntryBytes = (e: HistoryEntry): number =>
   utf8Bytes(e.summary) + utf8Bytes(e.instruction) + utf8Bytes(e.relFile);
 
+/** 提案追加時に退避できない領域（in-flight 提案 + undo + redo + history）の合計バイト。 */
+function nonEvictableBytesForProposal(): number {
+  let bytes = 0;
+  for (const [id, e] of proposalStore.entries()) {
+    if (inFlight.has(id)) bytes += proposalBytes(e);
+  }
+  for (const e of undoStack) bytes += undoEntryBytes(e);
+  for (const e of redoStack) bytes += undoEntryBytes(e);
+  for (const e of historyLog) bytes += historyEntryBytes(e);
+  return bytes;
+}
+
 /**
  * ストア全体の合計バイトが上限を超えたら古いものから捨てる。
  * 順序: 提案(一時的・処理中と keepProposalId は除外) → 表示用 historyLog → redoStack → undoStack。
@@ -1008,8 +1069,18 @@ api.post("/project/clone", async (c) => {
       // 同じ親ディレクトリの一時ディレクトリへ clone し、成功時だけ rename で確定する。
       // 失敗・タイムアウトで不完全な dest が「クローン済み」と判定されるのを防ぐ。
       const tmpDest = join(wsDir, `.clone-${randomUUID()}`);
+      const markerPath = cloneOwnerMarkerPath(tmpDest);
       activeCloneTempDirs.add(tmpDest);
       try {
+        await writeFile(
+          markerPath,
+          JSON.stringify({
+            app: CLONE_OWNER_APP,
+            pid: process.pid,
+            startedAt: Date.now(),
+          }),
+          "utf8"
+        );
         await execManaged(
           "git",
           [
@@ -1033,8 +1104,10 @@ api.post("/project/clone", async (c) => {
           }
         );
         await rename(tmpDest, dest);
+        await rm(markerPath, { force: true }).catch(() => {});
       } catch (e) {
         await rm(tmpDest, { recursive: true, force: true }).catch(() => {});
+        await rm(markerPath, { force: true }).catch(() => {});
         throw e;
       } finally {
         activeCloneTempDirs.delete(tmpDest);
@@ -1479,7 +1552,7 @@ async function buildProposalForFile(
     createdAt: Date.now(),
     hadBom: decoded.hadBom,
   };
-  if (proposalBytes(entry) > __limits.storeMaxBytes) {
+  if (nonEvictableBytesForProposal() + proposalBytes(entry) > __limits.storeMaxBytes) {
     return {
       ok: false,
       status: 413,

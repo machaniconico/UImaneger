@@ -3,6 +3,7 @@
 // 偽の git を PATH の先頭に置いて検証する(POSIX のみ)。
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -105,31 +106,61 @@ exit 128
     // 一時ディレクトリが作られるまで待つ
     let tmpEntries: string[] = [];
     for (let i = 0; i < 40; i++) {
-      tmpEntries = readdirSync(ws).filter((n) => n.startsWith(".clone-"));
+      tmpEntries = readdirSync(ws).filter(
+        (n) => n.startsWith(".clone-") && !n.endsWith(".owner.json")
+      );
       if (tmpEntries.length > 0) break;
       await sleep(50);
     }
     expect(tmpEntries).toHaveLength(1);
+    // 進行中（生存 PID）の clone は別サーバ起動時の sweepStaleCloneDirs で消されないこと
+    sweepStaleCloneDirs(ws);
+    expect(existsSync(join(ws, tmpEntries[0]))).toBe(true);
+
     killAllChildrenSync();
     cleanupActiveCloneDirsSync();
-    // 非同期 rm を待たずに即座に消えていること
+    // 非同期 rm を待たずに即座に消えていること（マーカーも含め空）
     expect(readdirSync(ws)).toEqual([]);
     await Promise.resolve(pending).catch(() => {});
   }, 15_000);
 
-  it("sweepStaleCloneDirs は .clone-<uuid> のみ削除し無関係なディレクトリは残す", () => {
-    const staleUuid = ".clone-12345678-1234-4123-8123-1234567890ab";
+  it("sweepStaleCloneDirs は終了済み PID マーカーのある .clone-<uuid> のみ削除し、生存中・無マーカー・無関係は残す", () => {
+    // 確実に終了済みの PID を取得
+    const exited = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    const deadPid = exited.pid!;
+    expect(deadPid).toBeGreaterThan(0);
+
+    const deadUuid = ".clone-12345678-1234-4123-8123-1234567890ab";
+    const liveUuid = ".clone-22222222-1234-4123-8123-1234567890ab";
+    const unmarkedUuid = ".clone-33333333-1234-4123-8123-1234567890ab";
     const unrelatedDir = "repo-0123456789";
     const nonUuidCloneDir = ".clone-keep-me";
     const staleFile = ".clone-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-    mkdirSync(join(ws, staleUuid, ".git"), { recursive: true });
+
+    mkdirSync(join(ws, deadUuid, ".git"), { recursive: true });
+    writeFileSync(
+      join(ws, `${deadUuid}.owner.json`),
+      JSON.stringify({ app: "UImaneger", pid: deadPid })
+    );
+    mkdirSync(join(ws, liveUuid, ".git"), { recursive: true });
+    writeFileSync(
+      join(ws, `${liveUuid}.owner.json`),
+      JSON.stringify({ app: "UImaneger", pid: process.pid })
+    );
+    mkdirSync(join(ws, unmarkedUuid), { recursive: true });
     mkdirSync(join(ws, unrelatedDir), { recursive: true });
     mkdirSync(join(ws, nonUuidCloneDir), { recursive: true });
     writeFileSync(join(ws, staleFile), "not a dir");
 
     sweepStaleCloneDirs(ws);
 
-    const remaining = readdirSync(ws).sort();
-    expect(remaining).toEqual([nonUuidCloneDir, staleFile, unrelatedDir].sort());
+    expect(existsSync(join(ws, deadUuid))).toBe(false);
+    expect(existsSync(join(ws, `${deadUuid}.owner.json`))).toBe(false);
+    expect(existsSync(join(ws, liveUuid))).toBe(true);
+    expect(existsSync(join(ws, `${liveUuid}.owner.json`))).toBe(true);
+    expect(existsSync(join(ws, unmarkedUuid))).toBe(true);
+    expect(existsSync(join(ws, unrelatedDir))).toBe(true);
+    expect(existsSync(join(ws, nonUuidCloneDir))).toBe(true);
+    expect(existsSync(join(ws, staleFile))).toBe(true);
   });
 });

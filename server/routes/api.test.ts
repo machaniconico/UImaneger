@@ -808,13 +808,17 @@ describe("edit proposal API", () => {
 
     it("drops the oldest undo entries first, exactly like the count cap", async () => {
       const applied: string[] = [];
+      let undoCap = originalLimit;
       for (let i = 1; i <= 4; i++) {
+        // 提案作成時は共有上限を超えないよう余裕を持たせ、apply 時の undo 上限退避を検証する
+        __limits.storeMaxBytes = originalLimit;
         const p = await requestProposal(variant(i));
         if (i === 1) {
           const e = __stores.proposalStore.get(p.proposalId)!;
           // undo 1 件 ≒ previous + applied。2.8 件分まで許す(履歴の分を含め undo は 2 件が残る)。
-          __limits.storeMaxBytes = Math.floor((e.original.length + e.proposed.length) * 2.8);
+          undoCap = Math.floor((e.original.length + e.proposed.length) * 2.8);
         }
+        __limits.storeMaxBytes = undoCap;
         const { res } = await postJson("/api/edit/apply", { proposalId: p.proposalId });
         expect(res.status).toBe(200);
         applied.push(p.proposalId);
@@ -928,6 +932,59 @@ describe("edit proposal API", () => {
         __stores.historyLog.some((h) => h.id === "old-display-history")
       ).toBe(false);
       expect(__stores.historyLog.length).toBeLessThanOrEqual(historyCountBefore);
+    });
+
+    it("rejects a proposal with 413 when it exceeds the remaining shared store budget without dropping undo", async () => {
+      // 1 件適用して undoStack にエントリを積む
+      const p1 = await requestProposal(variant(1));
+      const apply1 = await postJson("/api/edit/apply", {
+        proposalId: p1.proposalId,
+      });
+      expect(apply1.res.status).toBe(200);
+      expect(__stores.undoStack.length).toBe(1);
+
+      const u1 = __stores.undoStack[0];
+      const undoBytes =
+        Buffer.byteLength(u1.previousContent, "utf8") +
+        Buffer.byteLength(u1.appliedContent, "utf8");
+      const historyBytes = __stores.historyLog.reduce(
+        (acc, h) =>
+          acc +
+          Buffer.byteLength(h.summary ?? "", "utf8") +
+          Buffer.byteLength(h.instruction ?? "", "utf8") +
+          Buffer.byteLength(h.relFile, "utf8"),
+        0
+      );
+      const existingBytes = undoBytes + historyBytes;
+
+      // 新提案は単体では storeMaxBytes 以下だが、existingBytes + newProposal > storeMaxBytes になる上限
+      const nextProposed = variant(2);
+      const nextProposalBytes =
+        Buffer.byteLength(variant(1), "utf8") * 2 +
+        Buffer.byteLength(nextProposed, "utf8") +
+        Buffer.byteLength("Small edit", "utf8");
+      __limits.storeMaxBytes = Math.max(
+        nextProposalBytes + 50,
+        existingBytes + Math.floor(nextProposalBytes / 2)
+      );
+      expect(nextProposalBytes).toBeLessThanOrEqual(__limits.storeMaxBytes);
+      expect(existingBytes + nextProposalBytes).toBeGreaterThan(
+        __limits.storeMaxBytes
+      );
+
+      claudeMock.streamComplete.mockResolvedValueOnce(nextProposed);
+      const { res, body } = await postJson<{ ok: boolean; error: string }>(
+        "/api/edit",
+        {
+          descriptor: descriptorFor(filePath),
+          instruction: "Small edit",
+        }
+      );
+      expect(res.status).toBe(413);
+      expect(body.error).toMatch(/上限/);
+      expect(__stores.proposalStore.size).toBe(0);
+      // 既存の undo は削られずに残る
+      expect(__stores.undoStack.length).toBe(1);
     });
   });
 

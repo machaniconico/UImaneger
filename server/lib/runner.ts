@@ -500,13 +500,20 @@ export type LoopbackHost = "127.0.0.1" | "::1";
 
 const liveChildren = new Set<ChildProcess>();
 
-function registerChild(proc: ChildProcess): void {
+function registerChild(
+  proc: ChildProcess,
+  opts?: { keepUntilClose?: boolean }
+): () => void {
   liveChildren.add(proc);
   const unregister = () => {
     liveChildren.delete(proc);
   };
-  proc.once("exit", unregister);
+  if (!opts?.keepUntilClose) {
+    proc.once("exit", unregister);
+  }
   proc.once("close", unregister);
+  proc.once("error", unregister);
+  return unregister;
 }
 
 function taskkill(pid: number, force: boolean): boolean {
@@ -640,19 +647,51 @@ export function execManaged(
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    registerChild(proc);
+    const unregisterChild = registerChild(proc, { keepUntilClose: true });
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let totalBytes = 0;
     let failure: Error | null = null;
+    let settled = false;
     const decodeOutput = () => ({
       stdout: Buffer.concat(stdoutChunks).toString("utf8"),
       stderr: Buffer.concat(stderrChunks).toString("utf8"),
     });
+    const killRemainingGroup = () => {
+      if (process.platform !== "win32" && typeof proc.pid === "number") {
+        try {
+          process.kill(-proc.pid, "SIGKILL");
+        } catch {
+          // 既に空
+        }
+      }
+    };
+    const settleResolve = (val: { stdout: string; stderr: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killRemainingGroup();
+      unregisterChild();
+      resolve(val);
+    };
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killRemainingGroup();
+      unregisterChild();
+      reject(err);
+    };
     const fail = (message: string) => {
       if (failure) return;
       failure = new Error(message);
-      void killGroup(proc, { graceMs: 1_000 });
+      clearTimeout(timer);
+      // 別プロセスグループへ逃げた孫がパイプを握っていてもハングしないようローカル側を閉じる。
+      proc.stdout?.destroy();
+      proc.stderr?.destroy();
+      void killGroup(proc, { graceMs: 200 }).finally(() => {
+        settleReject(Object.assign(failure!, decodeOutput()));
+      });
     };
     const append = (kind: "stdout" | "stderr", chunk: Buffer | string) => {
       if (failure) return;
@@ -672,23 +711,13 @@ export function execManaged(
       timeout
     );
     proc.once("error", (err) => {
-      clearTimeout(timer);
-      reject(Object.assign(err, decodeOutput()));
+      settleReject(Object.assign(err, decodeOutput()));
     });
     proc.once("close", (code, signal) => {
-      clearTimeout(timer);
-      // 孫が残っていないことを保証する(グループ全体を最後に掃除)。
-      if (process.platform !== "win32" && typeof proc.pid === "number") {
-        try {
-          process.kill(-proc.pid, "SIGKILL");
-        } catch {
-          // 既に空
-        }
-      }
       const { stdout, stderr } = decodeOutput();
-      if (failure) return reject(Object.assign(failure, { stdout, stderr }));
-      if (code === 0) return resolve({ stdout, stderr });
-      reject(
+      if (failure) return settleReject(Object.assign(failure, { stdout, stderr }));
+      if (code === 0) return settleResolve({ stdout, stderr });
+      settleReject(
         Object.assign(
           new Error(`Command failed: ${command} (${signal ?? `exit ${code}`})\n${stderr}`),
           { stdout, stderr, code }
