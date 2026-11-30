@@ -366,6 +366,60 @@ async function readJsonBody<T extends Record<string, unknown>>(
   }
 }
 
+async function readOptionalJsonBody<T extends Record<string, unknown>>(
+  c: Context
+): Promise<T | Response> {
+  const raw = await readJsonText(c);
+  if (raw instanceof Response) return raw;
+  if (!raw.trim()) return {} as T;
+  try {
+    const body = JSON.parse(raw) as unknown;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json({ error: "JSON body はオブジェクトである必要があります" }, 400);
+    }
+    return body as T;
+  } catch {
+    return c.json({ error: "JSON body が不正です" }, 400);
+  }
+}
+
+const EXPECTED_ROOT_MISMATCH_ERROR =
+  "開いているプロジェクトが切り替わっています。画面を更新してからやり直してください。";
+
+function isSameProjectRoot(currentRoot: string, expectedRoot: string): boolean {
+  if (!expectedRoot.trim()) return false;
+  return resolve(currentRoot) === resolve(expectedRoot);
+}
+
+function parseExpectedRoot(
+  value: unknown
+):
+  | { ok: true; expectedRoot: string | undefined }
+  | { ok: false; error: string } {
+  if (value === undefined) return { ok: true, expectedRoot: undefined };
+  if (typeof value !== "string") {
+    return { ok: false, error: "expectedRoot は文字列である必要があります" };
+  }
+  return { ok: true, expectedRoot: value };
+}
+
+function checkExpectedRoot(
+  currentRoot: string | null,
+  expectedRoot: string | undefined,
+  entryRoot?: string | null
+): { status: 409; error: string } | null {
+  if (expectedRoot !== undefined) {
+    if (!currentRoot || !isSameProjectRoot(currentRoot, expectedRoot)) {
+      return { status: 409, error: EXPECTED_ROOT_MISMATCH_ERROR };
+    }
+    return null;
+  }
+  if (entryRoot !== undefined && currentRoot !== entryRoot) {
+    return { status: 409, error: EXPECTED_ROOT_MISMATCH_ERROR };
+  }
+  return null;
+}
+
 function jsonBodyTooLarge(c: Context): Response {
   return c.json(
     { error: `JSON body が大きすぎます (${JSON_BODY_MAX_BYTES} bytes まで)` },
@@ -1250,6 +1304,7 @@ type EditRequestBody = {
   instruction: string;
   previousProposalId?: string;
   model?: string;
+  expectedRoot?: unknown;
 };
 
 // 編集生成(Anthropic への課金・長時間ストリーム)の同時実行数の上限。
@@ -1284,8 +1339,16 @@ async function runEditFlow(
   request: EditRequestBody,
   hooks: EditFlowHooks = {}
 ): Promise<EditFlowResponse> {
+  const parsedExpectedRoot = parseExpectedRoot(request.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return { status: 400, body: { error: parsedExpectedRoot.error } };
+  }
   ensureStoresForCurrentRoot();
   const root = getRoot();
+  const mismatch = checkExpectedRoot(root, parsedExpectedRoot.expectedRoot);
+  if (mismatch) {
+    return { status: 409, body: { error: mismatch.error } };
+  }
   if (!root)
     return { status: 400, body: { error: "プロジェクト未オープン" } };
   const epoch = projectEpoch;
@@ -1384,10 +1447,22 @@ async function runEditFlow(
 }
 
 api.post("/edit", async (c) => {
+  const entryRoot = getRoot();
   let release: (() => void) | null = null;
   try {
     const request = await readJsonBody<EditRequestBody>(c);
     if (request instanceof Response) return request;
+    const parsedExpectedRoot = parseExpectedRoot(request.expectedRoot);
+    if (!parsedExpectedRoot.ok) {
+      return c.json({ error: parsedExpectedRoot.error }, 400);
+    }
+    ensureStoresForCurrentRoot();
+    const mismatch = checkExpectedRoot(
+      getRoot(),
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
+    if (mismatch) return c.json({ error: mismatch.error }, 409);
     release = acquireGenerationSlot();
     if (!release) return c.json({ error: GENERATION_BUSY_MESSAGE }, 429);
     const result = await runEditFlow(request, { signal: c.req.raw.signal });
@@ -1400,9 +1475,21 @@ api.post("/edit", async (c) => {
 });
 
 api.post("/edit/stream", async (c) => {
-  // body の不正・過大はストリーム開始前に通常の JSON エラー (400/413) で返す
+  const entryRoot = getRoot();
+  // body の不正・過大や expectedRoot 不一致はストリーム開始前に通常の JSON エラー (400/409/413) で返す
   const request = await readJsonBody<EditRequestBody>(c);
   if (request instanceof Response) return request;
+  const parsedExpectedRoot = parseExpectedRoot(request.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
+  ensureStoresForCurrentRoot();
+  const mismatch = checkExpectedRoot(
+    getRoot(),
+    parsedExpectedRoot.expectedRoot,
+    entryRoot
+  );
+  if (mismatch) return c.json({ error: mismatch.error }, 409);
   const release = acquireGenerationSlot();
   if (!release) return c.json({ error: GENERATION_BUSY_MESSAGE }, 429);
   return streamSSE(c, async (stream) => {
@@ -1629,18 +1716,29 @@ async function buildProposalForFile(
 
 /** 候補選択時: 指定ファイルで提案を作る。 */
 api.post("/edit/candidate", async (c) => {
-  ensureStoresForCurrentRoot();
-  const root = getRoot();
-  if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
-
+  const entryRoot = getRoot();
   const body = await readJsonBody<{
     file: string;
     line?: number;
     descriptor?: DomDescriptor;
     instruction: string;
     model?: string;
+    expectedRoot?: unknown;
   }>(c);
   if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
+  ensureStoresForCurrentRoot();
+  const root = getRoot();
+  const mismatch = checkExpectedRoot(
+    root,
+    parsedExpectedRoot.expectedRoot,
+    entryRoot
+  );
+  if (mismatch) return c.json({ error: mismatch.error }, 409);
+  if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
   const { file, line, descriptor: rawDescriptor, model } = body;
   if (typeof file !== "string" || !file)
     return c.json({ error: "file が必要です" }, 400);
@@ -1706,8 +1804,13 @@ api.post("/edit/candidate", async (c) => {
 
 /** 提案を適用: ここで初めてファイルを書き、直前内容を undo スタックへ。 */
 api.post("/edit/apply", async (c) => {
-  const body = await readJsonBody<{ proposalId: string }>(c);
+  const entryRoot = getRoot();
+  const body = await readJsonBody<{ proposalId: string; expectedRoot?: unknown }>(c);
   if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
   const { proposalId } = body;
   if (!proposalId)
     return c.json({ error: "proposalId が必要です" }, 400);
@@ -1717,6 +1820,12 @@ api.post("/edit/apply", async (c) => {
   return withHistoryLock(async () => {
     ensureStoresForCurrentRoot();
     const root = getRoot();
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
+    if (mismatch) return c.json({ error: mismatch.error }, 409);
     if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
     const epoch = projectEpoch;
     pruneProposals();
@@ -1796,12 +1905,23 @@ api.post("/edit/apply", async (c) => {
 
 /** 提案を破棄。 */
 api.post("/edit/reject", async (c) => {
+  const entryRoot = getRoot();
   ensureStoresForCurrentRoot();
-  const body = await readJsonBody<{ proposalId: string }>(c);
+  const body = await readJsonBody<{ proposalId: string; expectedRoot?: unknown }>(c);
   if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
   const { proposalId } = body;
   if (!proposalId)
     return c.json({ error: "proposalId が必要です" }, 400);
+  const mismatch = checkExpectedRoot(
+    getRoot(),
+    parsedExpectedRoot.expectedRoot,
+    entryRoot
+  );
+  if (mismatch) return c.json({ error: mismatch.error }, 409);
   if (inFlight.has(proposalId))
     return c.json({ error: "この提案は現在処理中です。" }, 409);
   pruneProposals();
@@ -1812,11 +1932,24 @@ api.post("/edit/reject", async (c) => {
 
 /** 最後の適用を取り消す。 */
 api.post("/edit/undo", async (c) => {
+  const entryRoot = getRoot();
+  const body = await readOptionalJsonBody<{ expectedRoot?: unknown }>(c);
+  if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
   const switching = rejectDuringSwitch(c);
   if (switching) return switching;
   return withHistoryLock(async () => {
     ensureStoresForCurrentRoot();
     const root = getRoot();
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
+    if (mismatch) return c.json({ error: mismatch.error }, 409);
     if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
     const epoch = projectEpoch;
     const entry = undoStack.at(-1);
@@ -1883,11 +2016,24 @@ api.post("/edit/undo", async (c) => {
 
 /** 最後に取り消した適用をやり直す。 */
 api.post("/edit/redo", async (c) => {
+  const entryRoot = getRoot();
+  const body = await readOptionalJsonBody<{ expectedRoot?: unknown }>(c);
+  if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
   const switching = rejectDuringSwitch(c);
   if (switching) return switching;
   return withHistoryLock(async () => {
     ensureStoresForCurrentRoot();
     const root = getRoot();
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
+    if (mismatch) return c.json({ error: mismatch.error }, 409);
     if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
     const epoch = projectEpoch;
     const entry = redoStack.at(-1);
@@ -2068,50 +2214,67 @@ api.get("/git/status", async (c) => {
 });
 
 api.post("/git/commit", async (c) => {
-  const root = getRoot();
-  const body = await readJsonBody<{ message: string }>(c);
+  const entryRoot = getRoot();
+  const body = await readJsonBody<{ message: string; expectedRoot?: unknown }>(c);
   if (body instanceof Response) return body;
+  const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
+  if (!parsedExpectedRoot.ok) {
+    return c.json({ error: parsedExpectedRoot.error }, 400);
+  }
   const { message } = body;
-  if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
   const commitMessage = normalizeCommitMessage(message);
   if (!commitMessage.ok) return c.json({ error: commitMessage.error }, 400);
-  try {
-    const pathspec = await gitPathspec(root);
-    // サブディレクトリから pathspec 付きでコミットするとマージ等を完了できず、範囲外の
-    // 解決結果も扱えないため、git add の前に止める(副作用なし)。
-    if (pathspec.length > 0 && (await gitOperationInProgress(root))) {
-      return c.json(
-        {
-          error:
-            "親リポジトリでマージ(または cherry-pick・revert・rebase)が進行中のため、サブディレクトリからはコミットできません。リポジトリ直下で完了してください。",
-        },
-        409
-      );
-    }
-    await pExecFile("git", ["add", "-A", ...pathspec], {
-      cwd: root,
-      env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
-      timeout: GIT_OPERATION_TIMEOUT_MS,
-      windowsHide: true,
-    });
-    if (!(await hasStagedGitChanges(root, pathspec))) {
-      // マージ結果が HEAD と同じ場合も、リポジトリ直下ならマージを完了できる。
-      const isRootMerge =
-        pathspec.length === 0 && (await gitOperationInProgress(root, ["MERGE_HEAD"]));
-      if (!isRootMerge) return c.json({ error: "コミットする変更がありません" }, 409);
-    }
-    await pExecFile(
-      "git",
-      ["commit", "--no-gpg-sign", "-m", commitMessage.message, ...pathspec],
-      {
+
+  const switching = rejectDuringSwitch(c);
+  if (switching) return switching;
+  return withHistoryLock(async () => {
+    ensureStoresForCurrentRoot();
+    const root = getRoot();
+    const mismatch = checkExpectedRoot(
+      root,
+      parsedExpectedRoot.expectedRoot,
+      entryRoot
+    );
+    if (mismatch) return c.json({ error: mismatch.error }, 409);
+    if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
+    try {
+      const pathspec = await gitPathspec(root);
+      // サブディレクトリから pathspec 付きでコミットするとマージ等を完了できず、範囲外の
+      // 解決結果も扱えないため、git add の前に止める(副作用なし)。
+      if (pathspec.length > 0 && (await gitOperationInProgress(root))) {
+        return c.json(
+          {
+            error:
+              "親リポジトリでマージ(または cherry-pick・revert・rebase)が進行中のため、サブディレクトリからはコミットできません。リポジトリ直下で完了してください。",
+          },
+          409
+        );
+      }
+      await pExecFile("git", ["add", "-A", ...pathspec], {
         cwd: root,
         env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
         timeout: GIT_OPERATION_TIMEOUT_MS,
         windowsHide: true,
+      });
+      if (!(await hasStagedGitChanges(root, pathspec))) {
+        // マージ結果が HEAD と同じ場合も、リポジトリ直下ならマージを完了できる。
+        const isRootMerge =
+          pathspec.length === 0 && (await gitOperationInProgress(root, ["MERGE_HEAD"]));
+        if (!isRootMerge) return c.json({ error: "コミットする変更がありません" }, 409);
       }
-    );
-    return c.json({ ok: true });
-  } catch (e) {
-    return serverError(c, e);
-  }
+      await pExecFile(
+        "git",
+        ["commit", "--no-gpg-sign", "-m", commitMessage.message, ...pathspec],
+        {
+          cwd: root,
+          env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
+          timeout: GIT_OPERATION_TIMEOUT_MS,
+          windowsHide: true,
+        }
+      );
+      return c.json({ ok: true });
+    } catch (e) {
+      return serverError(c, e);
+    }
+  });
 });
