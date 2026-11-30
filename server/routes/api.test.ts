@@ -32,6 +32,7 @@ import {
   atomicWrite,
   WriteTargetRejectedError,
   withFileLock,
+  decodeGitStatusLine,
 } from "./api.ts";
 import * as state from "../lib/state.ts";
 import { openProject, stopProject } from "../lib/state.ts";
@@ -2572,6 +2573,31 @@ describe("git API", () => {
       expect(line).not.toMatch(/\\[0-7]{3}/);
     }
   }, 15_000);
+
+  it("decodes valid UTF-8 git status lines and preserves distinct invalid UTF-8 bytes", () => {
+    const validUtf8 = Buffer.from("?? src/見出し.tsx", "utf8");
+    expect(decodeGitStatusLine(validUtf8)).toBe("?? src/見出し.tsx");
+
+    const invalidFe = Buffer.concat([
+      Buffer.from("?? src/", "ascii"),
+      Buffer.from([0xfe]),
+      Buffer.from(".tsx", "ascii"),
+    ]);
+    const invalidFf = Buffer.concat([
+      Buffer.from("?? src/", "ascii"),
+      Buffer.from([0xff]),
+      Buffer.from(".tsx", "ascii"),
+    ]);
+
+    const decodedFe = decodeGitStatusLine(invalidFe);
+    const decodedFf = decodeGitStatusLine(invalidFf);
+
+    expect(decodedFe).not.toContain("\uFFFD");
+    expect(decodedFf).not.toContain("\uFFFD");
+    expect(decodedFe).not.toBe(decodedFf);
+    expect(decodedFe).toBe("?? src/\\376.tsx");
+    expect(decodedFf).toBe("?? src/\\377.tsx");
+  });
 });
 
 describe("project switch while a history write is in flight", () => {

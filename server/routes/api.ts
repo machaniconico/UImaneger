@@ -2030,6 +2030,39 @@ async function gitOperationInProgress(
     .filter(Boolean)
     .some((p) => existsSync(resolve(root, p)));
 }
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+
+export function decodeGitStatusLine(buf: Buffer): string {
+  try {
+    return utf8FatalDecoder.decode(buf);
+  } catch {
+    let out = "";
+    for (const byte of buf) {
+      if (byte < 0x20 || byte >= 0x7f) {
+        out += `\\${byte.toString(8).padStart(3, "0")}`;
+      } else {
+        out += String.fromCharCode(byte);
+      }
+    }
+    return out;
+  }
+}
+
+function parseGitStatusLines(stdout: Buffer): string[] {
+  const changes: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= stdout.length; i++) {
+    if (i < stdout.length && stdout[i] !== 0x0a) continue;
+    let end = i;
+    if (end > start && stdout[end - 1] === 0x0d) end--;
+    if (end > start) {
+      changes.push(decodeGitStatusLine(stdout.subarray(start, end)));
+    }
+    start = i + 1;
+  }
+  return changes;
+}
+
 api.get("/git/status", async (c) => {
   const root = getRoot();
   if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
@@ -2043,9 +2076,10 @@ api.get("/git/status", async (c) => {
         env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
         timeout: GIT_OPERATION_TIMEOUT_MS,
         windowsHide: true,
+        encoding: "buffer",
       }
     );
-    return c.json({ changes: stdout.split(/\r?\n/).filter(Boolean) });
+    return c.json({ changes: parseGitStatusLines(stdout) });
   } catch (e) {
     return serverError(c, e);
   }
