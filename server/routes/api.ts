@@ -787,6 +787,13 @@ function restoreDominantCrLf(original: string, edited: string): string {
   return restored;
 }
 
+function restoreTrailingNewline(original: string, edited: string): string {
+  if (!edited || !original.endsWith("\n") || edited.endsWith("\n")) {
+    return edited;
+  }
+  return edited + (original.endsWith("\r\n") ? "\r\n" : "\n");
+}
+
 /** 期限切れ・過剰件数の提案を破棄(TTL 30分 / 上限 PROPOSAL_MAX)。 */
 function pruneProposals(): void {
   const now = Date.now();
@@ -1548,9 +1555,9 @@ async function buildProposalForFile(
     }
     throw e;
   }
-  const edited = restoreDominantCrLf(
+  const edited = restoreTrailingNewline(
     original,
-    withBom(stripCodeFence(raw), false)
+    restoreDominantCrLf(original, withBom(stripCodeFence(raw), false))
   );
 
   if (!edited || edited === original) {
@@ -1951,6 +1958,14 @@ api.get("/edit/history", (c) => {
   return c.json({ history: [...historyLog].reverse() });
 });
 
+function codeFenceFor(content: string): string {
+  let maxRun = 0;
+  for (const match of content.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  return "`".repeat(Math.max(3, maxRun + 1));
+}
+
 function buildEditPrompt(
   relFile: string,
   content: string,
@@ -1959,6 +1974,11 @@ function buildEditPrompt(
   instruction: string,
   isRefinement = false
 ): string {
+  const fence = codeFenceFor(content);
+  const fenceNote =
+    fence.length > 3
+      ? `\n- ソース内にバッククォート列が含まれるため、出力のコードブロックも ${fence} で囲む。`
+      : "";
   return `あなたは熟練のフロントエンド開発者です。ユーザーが画面上の要素を選び、自然言語で変更を指示しました。
 対象ファイルを編集し、**ファイル全体を1つのコードブロックで** 返してください。説明文は不要です。
 
@@ -1976,16 +1996,16 @@ ${instruction}
 # 制約
 - 指示に関係する最小限の変更に留め、それ以外の挙動・整形を変えない。
 - 既存のコードスタイル/インデント/フレームワーク作法に合わせる。
-- ファイル全体を完全な形で返す(省略やプレースホルダ禁止)。
+- ファイル全体を完全な形で返す(省略やプレースホルダ禁止)。${fenceNote}
 
 # ${
     isRefinement
       ? "現在の作業版（ユーザーの前回の指示を反映済み）"
       : "現在のファイル内容"
   }
-\`\`\`
+${fence}
 ${content}
-\`\`\``;
+${fence}`;
 }
 
 // --- git (MVP minimal) ---

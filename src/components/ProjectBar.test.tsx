@@ -52,7 +52,10 @@ function setup(overrides: Record<string, unknown> = {}) {
 }
 
 describe("ProjectBar.stop()", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    sessionStorage.clear();
+  });
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
