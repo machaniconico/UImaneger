@@ -216,13 +216,17 @@ describe("Chat instruction draft", () => {
     });
 
     // 1回目の Ctrl+Enter: 折りたたみ中なので適用せず展開して確認を促す
-    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true, repeat: false });
     expect(api.applyEdit).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /残り/ })).toBeNull();
     expect(screen.getByRole("button", { name: "承認して適用" })).not.toBeNull();
 
-    // 展開後の Ctrl+Enter: 適用が実行される
-    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    // 長押しによる自動リピート(repeat: true)では適用しない
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true, repeat: true });
+    expect(api.applyEdit).not.toHaveBeenCalled();
+
+    // 展開後の新しい Ctrl+Enter 押下: 適用が実行される
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true, repeat: false });
     await waitFor(() => expect(api.applyEdit).toHaveBeenCalledWith("p1"));
   });
 });

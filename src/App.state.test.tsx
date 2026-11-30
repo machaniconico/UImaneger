@@ -386,4 +386,51 @@ describe("App status polling is the single source of project info", () => {
     expect(screen.getByText(/offline:true/)).not.toBeNull();
     expect(screen.getByText("git-root:none")).not.toBeNull();
   });
+
+  it("preserves instruction draft and Chat state when polling reports running:false for the same root (preview crash)", async () => {
+    vi.mocked(api.status).mockResolvedValue(resp(info));
+    render(<App />);
+    await act(async () => {});
+
+    fireEvent.change(screen.getByLabelText("mock-chat-draft"), {
+      target: { value: "クラッシュ前の下書き" },
+    });
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBe("クラッシュ前の下書き");
+
+    // 同一 root のまま dev server クラッシュ等でポーリングが running:false を返しても下書き・Chat を保持
+    vi.mocked(api.status).mockResolvedValue(resp({ ...info, running: false }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBe("クラッシュ前の下書き");
+    expect((screen.getByLabelText("mock-chat-draft") as HTMLInputElement).value).toBe("クラッシュ前の下書き");
+  });
+
+  it("keeps retrying and shows startupFailed when a background poll fails before the delayed initial status fails", async () => {
+    let rejectInitial!: (e: Error) => void;
+    vi.mocked(api.status)
+      .mockReturnValueOnce(
+        new Promise((_, reject) => {
+          rejectInitial = reject;
+        })
+      )
+      .mockRejectedValue(new Error("down"));
+
+    render(<App />);
+    // 3 秒後の定期ポーリングが先に失敗して offline になる
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(screen.getByText(/offline:true/)).not.toBeNull();
+
+    // その後、遅延していた初回要求およびリトライも全失敗する
+    await act(async () => {
+      rejectInitial(new Error("initial down"));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+    });
+    expect(screen.getByRole("alert")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "再試行" })).not.toBeNull();
+  });
 });

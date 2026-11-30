@@ -465,6 +465,11 @@ export function Chat({
       const isModifierEnter =
         event.key === "Enter" && (event.metaKey || event.ctrlKey);
 
+      if (isModifierEnter && event.repeat) {
+        event.preventDefault();
+        return;
+      }
+
       if (isModifierEnter && target === textareaRef.current) {
         event.preventDefault();
         if (instruction.trim()) void send();

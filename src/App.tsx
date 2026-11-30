@@ -50,6 +50,8 @@ export function App() {
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<DomDescriptor | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  // ユーザ操作による明示的な停止ごとに進め、Chat の未送信入力をリセットする
+  const [stopGen, setStopGen] = useState(0);
   // ステータス取得はここ 1 か所(StatusPanel は props で受ける)。取得失敗中は offline
   const [status, setStatus] = useState<StatusResp | null>(null);
   const [offline, setOffline] = useState(false);
@@ -62,16 +64,19 @@ export function App() {
   // 初回取得と定期取得で共有する発行順・適用済み順。応答順逆転で古い応答を適用しない
   const statusReqSeqRef = useRef(0);
   const statusAppliedSeqRef = useRef(0);
+  // 最後に成功応答を適用したシーケンス(定期失敗だけでは初回リトライを打ち切らないため分離)
+  const statusAppliedSuccessSeqRef = useRef(0);
   // 定期取得の重複発行を防ぐ
   const pollInFlightRef = useRef(false);
 
-  function activeDraftRoot(next: ProjectInfo | null | undefined): string | undefined {
-    return next?.running ? next.root : undefined;
-  }
-
   function handleInfo(next: ProjectInfo | null) {
     statusGenRef.current++;
-    pruneInstructionDrafts(activeDraftRoot(next));
+    if (!next || !next.running) {
+      pruneInstructionDrafts(undefined);
+      setStopGen((g) => g + 1);
+    } else {
+      pruneInstructionDrafts(next.root);
+    }
     setInfo(next);
   }
 
@@ -99,6 +104,7 @@ export function App() {
       return false;
     }
     statusAppliedSeqRef.current = reqSeq;
+    statusAppliedSuccessSeqRef.current = reqSeq;
     setStatus(s);
     setOffline(false);
     setHasKey(s.hasKey);
@@ -108,7 +114,8 @@ export function App() {
       setStartupFailed(false);
     }
     if (busyRef.current) return true;
-    pruneInstructionDrafts(activeDraftRoot(s.info));
+    // 同一 root のクラッシュ(running: false)では下書きを残し、別 root への切替・未オープン時だけ整理する
+    pruneInstructionDrafts(s.info?.root);
     // サーバ再起動・別タブでの切替・dev server 停止で root / port が変わったら追従する
     setInfo((prev) =>
       JSON.stringify(prev) === JSON.stringify(s.info) ? prev : s.info
@@ -178,7 +185,7 @@ export function App() {
         } catch (e) {
           lastError = e;
           if (!alive) return;
-          if (reqGen !== statusGenRef.current || statusAppliedSeqRef.current > reqSeq) return;
+          if (reqGen !== statusGenRef.current || statusAppliedSuccessSeqRef.current > reqSeq) return;
           const delay = STATUS_RETRY_DELAYS_MS[attempt];
           if (delay == null) break;
           await wait(delay);
@@ -188,9 +195,11 @@ export function App() {
       if (
         alive &&
         lastReqGen === statusGenRef.current &&
-        statusAppliedSeqRef.current < lastReqSeq
+        statusAppliedSuccessSeqRef.current < lastReqSeq
       ) {
-        statusAppliedSeqRef.current = lastReqSeq;
+        if (lastReqSeq > statusAppliedSeqRef.current) {
+          statusAppliedSeqRef.current = lastReqSeq;
+        }
         setOffline(true);
         setError(
           isNetworkError(lastError)
@@ -282,8 +291,8 @@ export function App() {
         )}
         <div className="min-h-[420px] flex-1">
           <Chat
-            key={info?.running ? info.root : "none"}
-            root={info?.running ? info.root : undefined}
+            key={`${info?.root ?? "none"}:${stopGen}`}
+            root={info?.root}
             projectBusy={busy}
             selected={selected}
             hasKey={hasKey}
