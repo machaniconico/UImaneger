@@ -159,17 +159,20 @@ describe("起動時の設定検証", () => {
   it("npm run dev でも UIM_SERVER_PORT=abc はスタックなしの 1 行日本語診断で exit 1", async () => {
     const testTmp = mkdtempSync(join(tmpdir(), "uim-dev-startup-"));
     try {
-      const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+      const env = childEnv({
+        TMPDIR: testTmp,
+        TEMP: testTmp,
+        TMP: testTmp,
+        UIM_SERVER_PORT: "abc",
+      });
       const r = await new Promise<Result>((resolveRun) => {
-        const child = spawn(npmCmd, ["run", "dev"], {
-          cwd: repoRoot,
-          env: childEnv({
-            TMPDIR: testTmp,
-            TEMP: testTmp,
-            TMP: testTmp,
-            UIM_SERVER_PORT: "abc",
-          }),
-        });
+        const child =
+          process.platform === "win32"
+            ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "npm run dev"], {
+                cwd: repoRoot,
+                env,
+              })
+            : spawn("npm", ["run", "dev"], { cwd: repoRoot, env });
         let out = "";
         child.stdout.on("data", (d) => (out += d.toString()));
         child.stderr.on("data", (d) => (out += d.toString()));
@@ -180,6 +183,24 @@ describe("起動時の設定検証", () => {
     } finally {
       rmSync(testTmp, { recursive: true, force: true });
     }
+  }, 30_000);
+
+  it("check-startup.ts は解決不能ホスト名も事前検証で 1 行エラー exit 1 にする", async () => {
+    const r = await new Promise<Result>((resolveRun) => {
+      const child = spawn(
+        process.execPath,
+        ["--import", "tsx", join(repoRoot, "server/lib/check-startup.ts")],
+        {
+          cwd: repoRoot,
+          env: childEnv({ UIM_HOST: "nonexistent-uim-host.invalid" }),
+        }
+      );
+      let out = "";
+      child.stdout.on("data", (d) => (out += d.toString()));
+      child.stderr.on("data", (d) => (out += d.toString()));
+      child.on("exit", (code) => resolveRun({ code, ready: false, out }));
+    });
+    expectOneLineError(r, /UIM_HOST.*解決できません/);
   }, 30_000);
 });
 

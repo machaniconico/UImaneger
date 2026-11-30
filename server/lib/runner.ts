@@ -501,10 +501,35 @@ export type LoopbackHost = "127.0.0.1" | "::1";
 
 const liveChildren = new Set<ChildProcess>();
 
+function hasNonZombieInProcessGroup(pgid: number): boolean {
+  let entries: string[];
+  try {
+    entries = readdirSync("/proc");
+  } catch {
+    return true; // /proc が読めない場合は安全側(生存扱い)に倒す
+  }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+      const paren = stat.lastIndexOf(")");
+      if (paren === -1) continue;
+      const rest = stat.slice(paren + 2).split(" ");
+      if (rest[0] === "Z" || rest[0] === "X") continue;
+      if (Number(rest[2]) === pgid) return true;
+    } catch {
+      // 競合で消えた・読めないプロセスは無視
+    }
+  }
+  return false;
+}
+
 function isProcessGroupAlive(pgid: number): boolean {
   if (process.platform === "win32") return false;
   try {
     process.kill(-pgid, 0);
+    // Linux の kill(-pgid, 0) は未回収ゾンビだけのグループでも成功するため、非ゾンビの生存を確認する。
+    if (process.platform === "linux") return hasNonZombieInProcessGroup(pgid);
     return true;
   } catch (e) {
     return (e as NodeJS.ErrnoException).code !== "ESRCH";
