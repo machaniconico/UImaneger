@@ -155,6 +155,32 @@ describe("起動時の設定検証", () => {
       blocker.close();
     }
   }, 30_000);
+
+  it("npm run dev でも UIM_SERVER_PORT=abc はスタックなしの 1 行日本語診断で exit 1", async () => {
+    const testTmp = mkdtempSync(join(tmpdir(), "uim-dev-startup-"));
+    try {
+      const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+      const r = await new Promise<Result>((resolveRun) => {
+        const child = spawn(npmCmd, ["run", "dev"], {
+          cwd: repoRoot,
+          env: childEnv({
+            TMPDIR: testTmp,
+            TEMP: testTmp,
+            TMP: testTmp,
+            UIM_SERVER_PORT: "abc",
+          }),
+        });
+        let out = "";
+        child.stdout.on("data", (d) => (out += d.toString()));
+        child.stderr.on("data", (d) => (out += d.toString()));
+        child.on("exit", (code) => resolveRun({ code, ready: false, out }));
+      });
+      expectOneLineError(r, /UIM_SERVER_PORT.*1〜65535/);
+      expect(r.out).not.toMatch(/at parsePort|failed to load config|\[client\]|\[server\]/);
+    } finally {
+      rmSync(testTmp, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe("ループバック以外への bind", () => {
