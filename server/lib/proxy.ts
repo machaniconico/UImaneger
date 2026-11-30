@@ -652,23 +652,35 @@ export function startProxy(
     let upstreamRes: http.IncomingMessage | undefined;
     const headerTimeoutMs =
       options.upstreamHeaderTimeoutMs ?? UPSTREAM_HEADER_TIMEOUT_MS;
-    const headerTimer = setTimeout(() => {
-      if (upstreamRes || res.headersSent) return;
-      console.error(
-        `[UImaneger] proxy upstream timeout (target :${targetPort}, ${headerTimeoutMs}ms)`
-      );
-      res.writeHead(504, { "content-type": "text/plain; charset=utf-8" });
-      res.end("UImaneger proxy: upstream did not respond in time");
-      proxyReq.destroy();
-    }, headerTimeoutMs);
-    headerTimer.unref();
+    let headerTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearHeaderTimer = () => {
+      if (headerTimer) {
+        clearTimeout(headerTimer);
+        headerTimer = undefined;
+      }
+    };
+    // リクエスト本文を上流へ送り終えた時点から応答ヘッダ待ちの期限を測る
+    // （低速アップロード中に 504 で切らない）。
+    proxyReq.once("finish", () => {
+      if (upstreamRes || res.headersSent || res.destroyed) return;
+      headerTimer = setTimeout(() => {
+        if (upstreamRes || res.headersSent) return;
+        console.error(
+          `[UImaneger] proxy upstream timeout (target :${targetPort}, ${headerTimeoutMs}ms)`
+        );
+        res.writeHead(504, { "content-type": "text/plain; charset=utf-8" });
+        res.end("UImaneger proxy: upstream did not respond in time");
+        proxyReq.destroy();
+      }, headerTimeoutMs);
+      headerTimer.unref();
+    });
     proxyReq.on("response", (proxyRes) => {
       upstreamRes = proxyRes;
-      clearTimeout(headerTimer);
+      clearHeaderTimer();
     });
     // クライアントが去ったら上流も閉じる(SSE・応答待ちの接続を残さない)。
     res.on("close", () => {
-      clearTimeout(headerTimer);
+      clearHeaderTimer();
       if (!res.writableFinished) {
         proxyReq.destroy();
         upstreamRes?.destroy();
@@ -676,11 +688,14 @@ export function startProxy(
     });
 
     proxyReq.on("error", (err) => {
-      clearTimeout(headerTimer);
+      clearHeaderTimer();
       if (res.destroyed || res.writableEnded) return;
       writeProxyError(res, targetPort, err);
     });
-    req.on("error", (err) => proxyReq.destroy(err));
+    req.on("error", (err) => {
+      clearHeaderTimer();
+      proxyReq.destroy(err);
+    });
     req.pipe(proxyReq);
   });
   server.on("connection", (socket) => {
@@ -711,9 +726,77 @@ export function startProxy(
       path: req.url,
       headers,
     });
-    socket.on("error", () => proxyReq.destroy());
+    const upgradeTimeoutMs =
+      options.upstreamHeaderTimeoutMs ?? UPSTREAM_HEADER_TIMEOUT_MS;
+    let upgradeSettled = false;
+    let upgradeTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearUpgradeTimer = () => {
+      if (upgradeTimer) {
+        clearTimeout(upgradeTimer);
+        upgradeTimer = undefined;
+      }
+    };
+    const earlyClientChunks: Buffer[] = [];
+    let earlyClientBytes = 0;
+    const onEarlyData = (chunk: Buffer) => {
+      earlyClientBytes += chunk.byteLength;
+      if (earlyClientBytes > 64 * 1024) {
+        onClientCloseBeforeUpgrade();
+        return;
+      }
+      earlyClientChunks.push(chunk);
+    };
+    const cleanupPreUpgradeListeners = () => {
+      socket.off("data", onEarlyData);
+      socket.off("end", onClientCloseBeforeUpgrade);
+      socket.off("close", onClientCloseBeforeUpgrade);
+    };
+    const onClientCloseBeforeUpgrade = () => {
+      clearUpgradeTimer();
+      cleanupPreUpgradeListeners();
+      if (!upgradeSettled) {
+        upgradeSettled = true;
+        proxyReq.destroy();
+        socket.destroy();
+      }
+    };
+    // http.Server の upgrade ソケットは既定で paused かつ allowHalfOpen のため、
+    // 101 応答前のクライアント切断(FIN)を即検知できるよう flowing にして待機する。
+    socket.on("data", onEarlyData);
+    socket.once("end", onClientCloseBeforeUpgrade);
+    socket.once("close", onClientCloseBeforeUpgrade);
+    socket.on("error", () => {
+      clearUpgradeTimer();
+      cleanupPreUpgradeListeners();
+      if (!upgradeSettled) {
+        upgradeSettled = true;
+      }
+      proxyReq.destroy();
+    });
+    proxyReq.once("finish", () => {
+      if (upgradeSettled || socket.destroyed) return;
+      upgradeTimer = setTimeout(() => {
+        if (upgradeSettled) return;
+        upgradeSettled = true;
+        cleanupPreUpgradeListeners();
+        console.error(
+          `[UImaneger] proxy websocket upgrade timeout (target :${targetPort}, ${upgradeTimeoutMs}ms)`
+        );
+        proxyReq.destroy();
+        if (!socket.destroyed) {
+          socket.end(
+            "HTTP/1.1 504 Gateway Timeout\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            () => socket.destroy()
+          );
+        }
+      }, upgradeTimeoutMs);
+      upgradeTimer.unref();
+    });
 
     proxyReq.on("upgrade", (proxyRes, proxySocket, proxyHead) => {
+      upgradeSettled = true;
+      clearUpgradeTimer();
+      cleanupPreUpgradeListeners();
       trackSocket(proxySocket);
       // The browser can close the preview while Vite is sending an HMR update.
       proxySocket.on("error", () => socket.destroy());
@@ -736,10 +819,16 @@ export function startProxy(
       );
       if (proxyHead.length) socket.write(proxyHead);
       if (head.length) proxySocket.write(head);
+      for (const chunk of earlyClientChunks) proxySocket.write(chunk);
+      earlyClientChunks.length = 0;
       proxySocket.pipe(socket);
       socket.pipe(proxySocket);
     });
     proxyReq.on("response", (proxyRes) => {
+      upgradeSettled = true;
+      clearUpgradeTimer();
+      cleanupPreUpgradeListeners();
+      socket.once("close", () => proxyRes.destroy());
       socket.write(
         [
           `HTTP/${proxyRes.httpVersion} ${proxyRes.statusCode} ${proxyRes.statusMessage}`,
@@ -755,6 +844,11 @@ export function startProxy(
       proxyRes.pipe(socket);
     });
     proxyReq.on("error", (err) => {
+      const wasSettled = upgradeSettled;
+      upgradeSettled = true;
+      clearUpgradeTimer();
+      cleanupPreUpgradeListeners();
+      if (wasSettled) return;
       console.error(
         `[UImaneger] proxy websocket error (target :${targetPort}):`,
         err.message

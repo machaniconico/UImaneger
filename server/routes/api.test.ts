@@ -693,11 +693,12 @@ describe("edit proposal API", () => {
       expect(edit.res.status).toBe(200);
       expect(claudeMock.streamComplete).toHaveBeenCalledWith(
         expect.any(String),
-        {
+        expect.objectContaining({
           maxTokens: 64000,
           model: "claude-custom-local",
           adaptive: false,
-        },
+          signal: expect.any(AbortSignal),
+        }),
         undefined
       );
     } finally {
@@ -732,7 +733,12 @@ describe("edit proposal API", () => {
     expect(res.status).toBe(200);
     expect(claudeMock.streamComplete).toHaveBeenCalledWith(
       expect.any(String),
-      { maxTokens: 64000, model, adaptive },
+      expect.objectContaining({
+        maxTokens: 64000,
+        model,
+        adaptive,
+        signal: expect.any(AbortSignal),
+      }),
       undefined
     );
   });
@@ -819,6 +825,110 @@ describe("edit proposal API", () => {
       expect(undone.res.status).toBe(200);
       expect(readFileSync(filePath, "utf8")).toBe(variant(3));
     });
+
+    it("rejects a single proposal exceeding storeMaxBytes with 413 and leaves no oversized entry", async () => {
+      __limits.storeMaxBytes = 1024;
+      const bigContent = variant(1) + "\n// " + "x".repeat(1500);
+      claudeMock.streamComplete.mockResolvedValueOnce(bigContent);
+      const { res, body } = await postJson<{ ok: boolean; error: string }>(
+        "/api/edit",
+        {
+          descriptor: descriptorFor(filePath),
+          instruction: "Big edit",
+        }
+      );
+      expect(res.status).toBe(413);
+      expect(body.error).toMatch(/上限/);
+      expect(__stores.proposalStore.size).toBe(0);
+
+      // /edit/candidate でも同様に 413 で拒否される
+      claudeMock.streamComplete.mockResolvedValueOnce(bigContent);
+      const cand = await postJson<{ ok: boolean; error: string }>(
+        "/api/edit/candidate",
+        {
+          file: filePath,
+          line: 3,
+          instruction: "Big edit",
+        }
+      );
+      expect(cand.res.status).toBe(413);
+      expect(cand.body.error).toMatch(/上限/);
+      expect(__stores.proposalStore.size).toBe(0);
+    });
+
+    it("counts UTF-8 byte length and proposal instruction against storeMaxBytes", async () => {
+      // 日本語 300 文字 = 900 UTF-8 バイト（.length だと 300）。
+      // original + originalBytes + proposed + instruction の合計が UTF-8 バイトで上限を超える条件を作る。
+      const jpProposed = variant(1) + "\n// " + "あ".repeat(250); // +750 bytes
+      const jpInstruction = "い".repeat(200); // 600 bytes (length 200)
+      const originalBytesLen = Buffer.byteLength(originalContent, "utf8");
+      const totalCharsApprox =
+        originalBytesLen +
+        originalContent.length +
+        jpProposed.length +
+        jpInstruction.length;
+      const totalUtf8Bytes =
+        originalBytesLen +
+        Buffer.byteLength(originalContent, "utf8") +
+        Buffer.byteLength(jpProposed, "utf8") +
+        Buffer.byteLength(jpInstruction, "utf8");
+      // .length ベース（または instruction 抜き）なら収まるが UTF-8 + instruction 込みでは超える上限
+      const withoutInstructionUtf8 =
+        totalUtf8Bytes - Buffer.byteLength(jpInstruction, "utf8");
+      __limits.storeMaxBytes = Math.max(totalCharsApprox, withoutInstructionUtf8) + 10;
+      expect(__limits.storeMaxBytes).toBeLessThan(totalUtf8Bytes);
+
+      claudeMock.streamComplete.mockResolvedValueOnce(jpProposed);
+      const { res, body } = await postJson<{ error: string }>("/api/edit", {
+        descriptor: descriptorFor(filePath),
+        instruction: jpInstruction,
+      });
+      expect(res.status).toBe(413);
+      expect(body.error).toMatch(/上限/);
+      expect(__stores.proposalStore.size).toBe(0);
+    });
+
+    it("evicts display historyLog before undoStack when exceeding storeMaxBytes", async () => {
+      // 1 件適用して undoStack(1) + historyLog(1) を作る
+      const p1 = await requestProposal(variant(1));
+      const apply1 = await postJson("/api/edit/apply", {
+        proposalId: p1.proposalId,
+      });
+      expect(apply1.res.status).toBe(200);
+      expect(__stores.undoStack.length).toBe(1);
+
+      // 古い表示履歴を追加しておく（復元手段ではない）
+      const oldHistoryBytes = 400;
+      __stores.historyLog.unshift({
+        id: "old-display-history",
+        kind: "apply",
+        relFile: "src/App.tsx",
+        summary: "x".repeat(oldHistoryBytes),
+        instruction: "old",
+        appliedAt: new Date(Date.now() - 10_000).toISOString(),
+      });
+      const historyCountBefore = __stores.historyLog.length;
+
+      // 現在の undo 1 件 + 2 件目の undo は収まるが、古い表示履歴を含めると少し超える上限にする
+      const u1 = __stores.undoStack[0];
+      const undoSize =
+        Buffer.byteLength(u1.previousContent, "utf8") +
+        Buffer.byteLength(u1.appliedContent, "utf8");
+      const p2 = await requestProposal(variant(2));
+      // undo 2 件分 + 最新の表示履歴 2 件分程度は入るが、oldHistoryBytes (400B) 分だけ超える上限
+      __limits.storeMaxBytes = undoSize * 2 + 250;
+
+      const apply2 = await postJson("/api/edit/apply", {
+        proposalId: p2.proposalId,
+      });
+      expect(apply2.res.status).toBe(200);
+      // 表示履歴が先に捨てられ、undo 2 件は両方残る
+      expect(__stores.undoStack.length).toBe(2);
+      expect(
+        __stores.historyLog.some((h) => h.id === "old-display-history")
+      ).toBe(false);
+      expect(__stores.historyLog.length).toBeLessThanOrEqual(historyCountBefore);
+    });
   });
 
   it("propagates a client disconnect on /edit/stream to the generation as an abort", async () => {
@@ -848,6 +958,137 @@ describe("edit proposal API", () => {
     controller.abort();
     await Promise.resolve(pending).catch(() => {});
     await vi.waitFor(() => expect(received!.aborted).toBe(true));
+  });
+
+  it("aborts /edit on client disconnect and frees concurrency slots immediately", async () => {
+    const started: AbortSignal[] = [];
+    const bothStarted = deferred();
+    claudeMock.streamComplete.mockImplementation(
+      (_prompt: string, opts: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          if (opts.signal) started.push(opts.signal);
+          opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          if (started.length === 2) bothStarted.resolve();
+        })
+    );
+    const body = JSON.stringify({
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    });
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = app.request("/api/edit", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+      signal: c1.signal,
+    });
+    const p2 = app.request("/api/edit", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+      signal: c2.signal,
+    });
+    await bothStarted.promise;
+    c1.abort();
+    c2.abort();
+    await Promise.all([
+      Promise.resolve(p1).catch(() => {}),
+      Promise.resolve(p2).catch(() => {}),
+    ]);
+    await vi.waitFor(() => expect(started.every((s) => s.aborted)).toBe(true));
+
+    // スロットが即座に解放され、3 件目が 429 にならない
+    claudeMock.streamComplete.mockResolvedValueOnce(editedContent);
+    const third = await postJson("/api/edit", {
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    });
+    expect(third.res.status).toBe(200);
+  });
+
+  it("aborts /edit/candidate on client disconnect and frees the concurrency slot", async () => {
+    const generationStarted = deferred();
+    let received: AbortSignal | undefined;
+    claudeMock.streamComplete.mockImplementation(
+      (_prompt: string, opts: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          received = opts.signal;
+          opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          generationStarted.resolve();
+        })
+    );
+    const controller = new AbortController();
+    const pending = app.request("/api/edit/candidate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        file: filePath,
+        line: 3,
+        instruction: "Change the button label.",
+      }),
+      signal: controller.signal,
+    });
+    await generationStarted.promise;
+    expect(received).toBeDefined();
+    controller.abort();
+    await Promise.resolve(pending).catch(() => {});
+    await vi.waitFor(() => expect(received!.aborted).toBe(true));
+  });
+
+  it("aborts /edit/stream during LLM candidate selection (resolveSource)", async () => {
+    // 同一ファイル内の 2 候補（スコア差 < 30 かつファイル跨ぎタイではない）で pickWithLLM を発火させる
+    const srcDir = dirname(filePath);
+    const candA = join(srcDir, "CandA.tsx");
+    writeFileSync(
+      candA,
+      [
+        `export function CandA() {`,
+        `  return (`,
+        `    <div>`,
+        `      <button className="ambig-cta">One</button>`,
+        `      <button className="ambig-cta">Two</button>`,
+        `    </div>`,
+        `  );`,
+        `}`,
+      ].join("\n")
+    );
+    const llmStarted = deferred();
+    let llmSignal: AbortSignal | undefined;
+    claudeMock.complete.mockImplementation(
+      (_prompt: string, opts: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          llmSignal = opts?.signal;
+          opts?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          llmStarted.resolve();
+        })
+    );
+    claudeMock.streamComplete.mockImplementation(() => {
+      throw new Error("streamComplete should not be called after abort during resolve");
+    });
+
+    const controller = new AbortController();
+    const pending = app.request("/api/edit/stream", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        descriptor: {
+          tag: "button",
+          classes: ["ambig-cta"],
+          attrs: {},
+          domPath: "button.ambig-cta",
+        },
+        instruction: "Change the button label.",
+      }),
+      signal: controller.signal,
+    });
+    await llmStarted.promise;
+    expect(llmSignal).toBeDefined();
+    expect(llmSignal!.aborted).toBe(false);
+    controller.abort();
+    await Promise.resolve(pending).catch(() => {});
+    await vi.waitFor(() => expect(llmSignal!.aborted).toBe(true));
+    expect(claudeMock.streamComplete).not.toHaveBeenCalled();
   });
 
   it("rejects generations beyond the concurrency limit with 429 and frees the slot afterwards", async () => {

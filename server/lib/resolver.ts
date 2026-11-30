@@ -951,8 +951,10 @@ async function collectCandidatesWithNodeGrep(
  */
 export async function resolveSource(
   root: string,
-  d: DomDescriptor
+  d: DomDescriptor,
+  opts: { signal?: AbortSignal } = {}
 ): Promise<ResolveResult> {
+  opts.signal?.throwIfAborted();
   // --- 層A: フレームワークが出した正確な source (回帰なし: 即 high) ---
   const sourceLine = d.source?.lineNumber;
   let downgradedSource:
@@ -1057,7 +1059,13 @@ export async function resolveSource(
     candidates.length === 1 || (candidates.length >= 2 &&
       best.score - (candidates[1]?.score ?? 0) >= 30);
   if (!ambiguousTopTie && !hasClearLead && hasKey()) {
-    const picked = await pickWithLLM(root, d, candidates, previewList);
+    const picked = await pickWithLLM(
+      root,
+      d,
+      candidates,
+      previewList,
+      opts.signal
+    );
     if (picked) {
       if (DEBUG) {
         console.log(
@@ -1090,7 +1098,8 @@ async function pickWithLLM(
   root: string,
   d: DomDescriptor,
   candidates: CandidateAgg[],
-  previewList: { file: string; line: number; preview: string }[]
+  previewList: { file: string; line: number; preview: string }[],
+  signal?: AbortSignal
 ): Promise<ResolveResult | null> {
   const list = candidates
     .slice(0, 15)
@@ -1119,6 +1128,7 @@ ${list}
         model: "claude-haiku-4-5",
         maxTokens: 16,
         allowTruncated: true,
+        signal,
       })
     );
     const idx = parseInt(ans.match(/-?\d+/)?.[0] || "", 10);
@@ -1131,7 +1141,8 @@ ${list}
         candidates: previewList,
       };
     }
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) throw err;
     // LLM 失敗時はフォールバックへ
   }
   return null;

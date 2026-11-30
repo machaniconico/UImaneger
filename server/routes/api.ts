@@ -15,7 +15,14 @@ import {
   chmod,
   stat,
 } from "node:fs/promises";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  type Dirent,
+} from "node:fs";
 import { resolve, join, relative, isAbsolute, basename, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { env } from "../lib/env.ts";
@@ -60,6 +67,41 @@ import {
 const pExecFile = promisify(execFile);
 // 実行中の clone の dest(同じ dest への並行 clone を 409 で拒否する)。
 const cloneLocks = new Set<string>();
+const activeCloneTempDirs = new Set<string>();
+const CLONE_TEMP_DIR_PATTERN =
+  /^\.clone-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** シャットダウン時に進行中 clone の一時ディレクトリを同期削除する。 */
+export function cleanupActiveCloneDirsSync(): void {
+  for (const dir of [...activeCloneTempDirs]) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // シャットダウン中の best-effort
+    }
+    activeCloneTempDirs.delete(dir);
+  }
+}
+
+/** 起動時に workspacesDir 内に残った `.clone-<uuid>` ディレクトリを掃除する。 */
+export function sweepStaleCloneDirs(wsDir = env.workspacesDir): void {
+  if (!existsSync(wsDir)) return;
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(wsDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!CLONE_TEMP_DIR_PATTERN.test(entry.name)) continue;
+    if (!entry.isDirectory()) continue;
+    try {
+      rmSync(join(wsDir, entry.name), { recursive: true, force: true });
+    } catch {
+      // best-effort
+    }
+  }
+}
 export const api = new Hono();
 
 // --- diff提案フロー の メモリストア (プロセス内) ---
@@ -682,16 +724,21 @@ function pruneProposals(): void {
   }
 }
 
+const utf8Bytes = (s: string | undefined): number =>
+  s ? Buffer.byteLength(s, "utf8") : 0;
 const proposalBytes = (e: ProposalEntry): number =>
-  e.originalBytes.byteLength + e.original.length + e.proposed.length;
+  e.originalBytes.byteLength +
+  utf8Bytes(e.original) +
+  utf8Bytes(e.proposed) +
+  utf8Bytes(e.instruction);
 const undoEntryBytes = (e: UndoEntry): number =>
-  e.previousContent.length + e.appliedContent.length;
+  utf8Bytes(e.previousContent) + utf8Bytes(e.appliedContent);
 const historyEntryBytes = (e: HistoryEntry): number =>
-  (e.summary?.length ?? 0) + (e.instruction?.length ?? 0) + e.relFile.length;
+  utf8Bytes(e.summary) + utf8Bytes(e.instruction) + utf8Bytes(e.relFile);
 
 /**
  * ストア全体の合計バイトが上限を超えたら古いものから捨てる。
- * 順序: 提案(一時的・処理中と keepProposalId は除外) → redo → undo → history。
+ * 順序: 提案(一時的・処理中と keepProposalId は除外) → 表示用 historyLog → redoStack → undoStack。
  * proposalsOnly では提案だけを対象にする(提案の追加で undo を失わせない)。
  * undo の破棄は件数上限と同じく古い順の shift。
  */
@@ -722,13 +769,14 @@ function enforceStoreByteLimit(
   }
   // 新しい提案の追加では、undo/redo/history(ユーザーの復元手段)を押し出さない。
   if (proposalsOnly) return;
+  // 表示用 historyLog は復元手段ではないため、redo/undo より先に退避する。
+  while (bytes > limit && historyLog.length > 0) {
+    bytes -= historyEntryBytes(historyLog.shift()!);
+  }
   for (const stack of [redoStack, undoStack]) {
     while (bytes > limit && stack.length > 0) {
       bytes -= undoEntryBytes(stack.shift()!);
     }
-  }
-  while (bytes > limit && historyLog.length > 0) {
-    bytes -= historyEntryBytes(historyLog.shift()!);
   }
 }
 
@@ -960,6 +1008,7 @@ api.post("/project/clone", async (c) => {
       // 同じ親ディレクトリの一時ディレクトリへ clone し、成功時だけ rename で確定する。
       // 失敗・タイムアウトで不完全な dest が「クローン済み」と判定されるのを防ぐ。
       const tmpDest = join(wsDir, `.clone-${randomUUID()}`);
+      activeCloneTempDirs.add(tmpDest);
       try {
         await execManaged(
           "git",
@@ -987,6 +1036,8 @@ api.post("/project/clone", async (c) => {
       } catch (e) {
         await rm(tmpDest, { recursive: true, force: true }).catch(() => {});
         throw e;
+      } finally {
+        activeCloneTempDirs.delete(tmpDest);
       }
     } else {
       if (!existsSync(join(dest, ".git"))) {
@@ -1105,7 +1156,7 @@ interface EditFlowHooks {
 }
 
 type EditFlowResponse = {
-  status: 200 | 400 | 403 | 409;
+  status: 200 | 400 | 403 | 409 | 413;
   body: Record<string, unknown>;
 };
 
@@ -1139,7 +1190,9 @@ async function runEditFlow(
   const descriptor = remapBeforeSource(root, normalizeDescriptor(rawDescriptor));
 
   hooks.onResolving?.();
-  const resolved = await resolveSource(root, descriptor);
+  const resolved = await resolveSource(root, descriptor, {
+    signal: hooks.signal,
+  });
   if (!resolved.file) {
     return {
       status: 200,
@@ -1194,6 +1247,11 @@ async function runEditFlow(
     };
   }
 
+  if (!result.ok && result.status === 413) {
+    const { status: _status, ...rest } = result;
+    return { status: 413, body: rest };
+  }
+
   // 複数候補時は candidates を同梱 (low は生成前に選択必須として返却済み)
   const includeCandidates =
     Array.isArray(resolved.candidates) && resolved.candidates.length > 1;
@@ -1212,7 +1270,7 @@ api.post("/edit", async (c) => {
     if (request instanceof Response) return request;
     release = acquireGenerationSlot();
     if (!release) return c.json({ error: GENERATION_BUSY_MESSAGE }, 429);
-    const result = await runEditFlow(request);
+    const result = await runEditFlow(request, { signal: c.req.raw.signal });
     return c.json(result.body, result.status);
   } catch (e) {
     return serverError(c, e);
@@ -1295,6 +1353,7 @@ async function buildProposalForFile(
     }
   | {
       ok: false;
+      status?: 413;
       file: string;
       relFile: string;
       line?: number;
@@ -1408,7 +1467,7 @@ async function buildProposalForFile(
     };
   }
   pruneProposals();
-  proposalStore.set(proposalId, {
+  const entry: ProposalEntry = {
     file,
     originalBytes,
     original,
@@ -1419,7 +1478,20 @@ async function buildProposalForFile(
     instruction,
     createdAt: Date.now(),
     hadBom: decoded.hadBom,
-  });
+  };
+  if (proposalBytes(entry) > __limits.storeMaxBytes) {
+    return {
+      ok: false,
+      status: 413,
+      file,
+      relFile,
+      line,
+      confidence,
+      error:
+        "生成された提案のサイズがストア上限を超えているため保存できませんでした。対象ファイルを小さくするか変更範囲を絞ってください。",
+    };
+  }
+  proposalStore.set(proposalId, entry);
   pruneProposals();
   enforceStoreByteLimit(proposalId, true);
 
@@ -1498,8 +1570,12 @@ api.post("/edit/candidate", async (c) => {
       desc,
       instruction,
       "medium",
-      { projectEpoch: epoch, model }
+      { projectEpoch: epoch, model, signal: c.req.raw.signal }
     );
+    if (!result.ok && result.status === 413) {
+      const { status: _status, ...rest } = result;
+      return c.json(rest, 413);
+    }
     return c.json(result);
   } catch (e) {
     return serverError(c, e);

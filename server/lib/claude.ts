@@ -59,12 +59,17 @@ export async function complete(
   opts: CompleteOpts = {}
 ): Promise<string> {
   const c = getClient();
-  const res = await c.messages.create({
-    model: opts.model || env.editModel,
-    max_tokens: opts.maxTokens ?? 8000,
-    system: opts.system,
-    messages: [{ role: "user", content: prompt }],
-  });
+  const { signal } = opts;
+  signal?.throwIfAborted();
+  const res = await c.messages.create(
+    {
+      model: opts.model || env.editModel,
+      max_tokens: opts.maxTokens ?? 8000,
+      system: opts.system,
+      messages: [{ role: "user", content: prompt }],
+    },
+    ...(signal ? [{ signal }] : [])
+  );
   return extractText(res.content, res.stop_reason, opts.allowTruncated);
 }
 

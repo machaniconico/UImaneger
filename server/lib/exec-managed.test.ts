@@ -57,4 +57,35 @@ describe.skipIf(process.platform === "win32")("execManaged", () => {
       execManaged("sh", ["-c", "echo boom >&2; exit 3"], { timeout: 5000 })
     ).rejects.toMatchObject({ stderr: expect.stringContaining("boom") });
   });
+
+  it("マルチバイト出力が maxBuffer(バイト) を超えたら即終了し蓄積を止める", async () => {
+    // 「あ」1000文字 = 3000 バイト > maxBuffer: 1024（文字数判定だと通ってしまう）
+    await expect(
+      execManaged(
+        process.execPath,
+        ["-e", "process.stdout.write('あ'.repeat(1000))"],
+        { timeout: 5000, maxBuffer: 1024 }
+      )
+    ).rejects.toThrow(/上限/);
+
+    // 超過後も出力し続けるプロセスを即座に終了し、stdout を上限以上蓄積しない
+    let caught: (Error & { stdout?: string }) | undefined;
+    try {
+      await execManaged(
+        process.execPath,
+        [
+          "-e",
+          "const chunk = 'あ'.repeat(500); setInterval(() => process.stdout.write(chunk), 5);",
+        ],
+        { timeout: 5000, maxBuffer: 1024 }
+      );
+    } catch (e) {
+      caught = e as Error & { stdout?: string };
+    }
+    expect(caught).toBeDefined();
+    expect(caught!.message).toMatch(/上限/);
+    expect(Buffer.byteLength(caught!.stdout ?? "", "utf8")).toBeLessThanOrEqual(
+      1024
+    );
+  }, 15_000);
 });

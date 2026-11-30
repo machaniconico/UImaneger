@@ -3,10 +3,23 @@
 // 偽の git を PATH の先頭に置いて検証する(POSIX のみ)。
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { api } from "./api.ts";
+import {
+  api,
+  cleanupActiveCloneDirsSync,
+  sweepStaleCloneDirs,
+} from "./api.ts";
+import { killAllChildrenSync } from "../lib/runner.ts";
 import { env } from "../lib/env.ts";
 
 const app = new Hono();
@@ -85,4 +98,38 @@ exit 128
     process.env.FAKE_GIT_SLEEP = "0";
     expect((await post()).status).not.toBe(409);
   }, 15_000);
+
+  it("cleanupActiveCloneDirsSync で進行中 clone の .clone-<uuid> を同期削除する", async () => {
+    process.env.FAKE_GIT_SLEEP = "5";
+    const pending = post();
+    // 一時ディレクトリが作られるまで待つ
+    let tmpEntries: string[] = [];
+    for (let i = 0; i < 40; i++) {
+      tmpEntries = readdirSync(ws).filter((n) => n.startsWith(".clone-"));
+      if (tmpEntries.length > 0) break;
+      await sleep(50);
+    }
+    expect(tmpEntries).toHaveLength(1);
+    killAllChildrenSync();
+    cleanupActiveCloneDirsSync();
+    // 非同期 rm を待たずに即座に消えていること
+    expect(readdirSync(ws)).toEqual([]);
+    await Promise.resolve(pending).catch(() => {});
+  }, 15_000);
+
+  it("sweepStaleCloneDirs は .clone-<uuid> のみ削除し無関係なディレクトリは残す", () => {
+    const staleUuid = ".clone-12345678-1234-4123-8123-1234567890ab";
+    const unrelatedDir = "repo-0123456789";
+    const nonUuidCloneDir = ".clone-keep-me";
+    const staleFile = ".clone-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    mkdirSync(join(ws, staleUuid, ".git"), { recursive: true });
+    mkdirSync(join(ws, unrelatedDir), { recursive: true });
+    mkdirSync(join(ws, nonUuidCloneDir), { recursive: true });
+    writeFileSync(join(ws, staleFile), "not a dir");
+
+    sweepStaleCloneDirs(ws);
+
+    const remaining = readdirSync(ws).sort();
+    expect(remaining).toEqual([nonUuidCloneDir, staleFile, unrelatedDir].sort());
+  });
 });

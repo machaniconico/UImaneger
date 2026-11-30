@@ -641,20 +641,29 @@ export function execManaged(
       stdio: ["ignore", "pipe", "pipe"],
     });
     registerChild(proc);
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let totalBytes = 0;
     let failure: Error | null = null;
+    const decodeOutput = () => ({
+      stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+      stderr: Buffer.concat(stderrChunks).toString("utf8"),
+    });
     const fail = (message: string) => {
       if (failure) return;
       failure = new Error(message);
       void killGroup(proc, { graceMs: 1_000 });
     };
-    const append = (kind: "stdout" | "stderr", chunk: Buffer) => {
-      if (kind === "stdout") stdout += chunk.toString("utf8");
-      else stderr += chunk.toString("utf8");
-      if (stdout.length + stderr.length > maxBuffer) {
+    const append = (kind: "stdout" | "stderr", chunk: Buffer | string) => {
+      if (failure) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+      if (totalBytes + buf.byteLength > maxBuffer) {
         fail(`${command}: 出力が上限(${maxBuffer} bytes)を超えました`);
+        return;
       }
+      totalBytes += buf.byteLength;
+      if (kind === "stdout") stdoutChunks.push(buf);
+      else stderrChunks.push(buf);
     };
     proc.stdout?.on("data", (c: Buffer) => append("stdout", c));
     proc.stderr?.on("data", (c: Buffer) => append("stderr", c));
@@ -664,7 +673,7 @@ export function execManaged(
     );
     proc.once("error", (err) => {
       clearTimeout(timer);
-      reject(Object.assign(err, { stdout, stderr }));
+      reject(Object.assign(err, decodeOutput()));
     });
     proc.once("close", (code, signal) => {
       clearTimeout(timer);
@@ -676,6 +685,7 @@ export function execManaged(
           // 既に空
         }
       }
+      const { stdout, stderr } = decodeOutput();
       if (failure) return reject(Object.assign(failure, { stdout, stderr }));
       if (code === 0) return resolve({ stdout, stderr });
       reject(
@@ -757,13 +767,26 @@ export function reduceDetectedPort(
   return p;
 }
 
-/** 子プロセス出力 1 行の上限。改行のない出力で remainder が無制限に伸びるのを防ぐ。 */
-export const OUTPUT_LINE_MAX_CHARS = 16 * 1024;
+/** 子プロセス出力 1 行の上限（UTF-8 バイト数）。改行のない出力で remainder が無制限に伸びるのを防ぐ。 */
+export const OUTPUT_LINE_MAX_BYTES = 16 * 1024;
+/** 互換エイリアス（実体は UTF-8 バイト上限）。 */
+export const OUTPUT_LINE_MAX_CHARS = OUTPUT_LINE_MAX_BYTES;
 const OUTPUT_LINE_TRUNCATED = "…(省略)";
 
+/** UTF-8 の文字境界を壊さずに maxBytes 以内へ切り詰める。 */
+function sliceUtf8Bytes(line: string, maxBytes: number): string {
+  if (Buffer.byteLength(line, "utf8") <= maxBytes) return line;
+  const buf = Buffer.from(line, "utf8");
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end--;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
 function capLine(line: string): string {
-  return line.length > OUTPUT_LINE_MAX_CHARS
-    ? line.slice(0, OUTPUT_LINE_MAX_CHARS) + OUTPUT_LINE_TRUNCATED
+  return Buffer.byteLength(line, "utf8") > OUTPUT_LINE_MAX_BYTES
+    ? sliceUtf8Bytes(line, OUTPUT_LINE_MAX_BYTES) + OUTPUT_LINE_TRUNCATED
     : line;
 }
 
@@ -771,14 +794,22 @@ export function splitOutputChunk(
   remainder: string,
   chunk: Buffer | string
 ): { lines: string[]; remainder: string } {
-  const pieces = chunk.toString().split(/\r?\n/);
+  const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk;
+  const pieces = text.split(/\r?\n/);
   // 既に上限で切り詰め済みの行は、次の改行までの続きを捨てる。
   const alreadyCapped =
-    remainder.length > OUTPUT_LINE_MAX_CHARS &&
-    remainder.endsWith(OUTPUT_LINE_TRUNCATED);
-  const parts = alreadyCapped
-    ? [remainder, ...pieces.slice(1)]
-    : (remainder + chunk.toString()).split(/\r?\n/);
+    remainder.endsWith(OUTPUT_LINE_TRUNCATED) &&
+    Buffer.byteLength(remainder, "utf8") > OUTPUT_LINE_MAX_BYTES;
+  if (alreadyCapped) {
+    if (pieces.length === 1) {
+      return { lines: [], remainder };
+    }
+    return {
+      lines: [remainder, ...pieces.slice(1, -1).map(capLine)],
+      remainder: capLine(pieces.at(-1) ?? ""),
+    };
+  }
+  const parts = (remainder + text).split(/\r?\n/);
   return {
     lines: parts.slice(0, -1).map(capLine),
     remainder: capLine(parts.at(-1) ?? ""),

@@ -3,12 +3,14 @@ import { env } from "./lib/env.ts";
 import { stopProject } from "./lib/state.ts";
 import { killAllChildrenSync } from "./lib/runner.ts";
 import { cleanupAllBefore, sweepStaleBeforeDirs } from "./lib/worktree.ts";
+import { cleanupActiveCloneDirsSync, sweepStaleCloneDirs } from "./routes/api.ts";
 import { createApp, resolveSecurityPorts } from "./app.ts";
 import { allowedApiOrigins } from "./middleware/security.ts";
 
 const app = createApp();
 
 sweepStaleBeforeDirs();
+sweepStaleCloneDirs();
 
 const rawHost = process.env.UIM_HOST?.trim();
 const bindHost = rawHost ? rawHost : "127.0.0.1";
@@ -72,6 +74,14 @@ async function gracefulExit(code: number): Promise<void> {
         err
       );
     }
+    try {
+      cleanupActiveCloneDirsSync();
+    } catch (err) {
+      safeErrorLog(
+        "[UImaneger] clone cleanup during hard shutdown failed:",
+        err
+      );
+    }
     process.exit(code);
   }, 6_000);
   hardKill.unref();
@@ -98,6 +108,11 @@ async function gracefulExit(code: number): Promise<void> {
       cleanupAllBefore();
     } catch (err) {
       safeErrorLog("[UImaneger] before cleanup during shutdown failed:", err);
+    }
+    try {
+      cleanupActiveCloneDirsSync();
+    } catch (err) {
+      safeErrorLog("[UImaneger] clone cleanup during shutdown failed:", err);
     }
     process.exit(code);
   }

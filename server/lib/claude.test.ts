@@ -323,3 +323,26 @@ describe("streamComplete abort", () => {
     expect(anthropicMock.stream).not.toHaveBeenCalled();
   });
 });
+
+describe("complete abort", () => {
+  it("passes the signal to messages.create", async () => {
+    anthropicMock.create.mockResolvedValueOnce({
+      content: [{ type: "text", text: "0" }],
+      stop_reason: "end_turn",
+    });
+    const controller = new AbortController();
+    const res = await complete("p", { signal: controller.signal });
+    expect(res).toBe("0");
+    expect(anthropicMock.create).toHaveBeenCalledWith(
+      expect.objectContaining({ messages: expect.any(Array) }),
+      { signal: controller.signal }
+    );
+  });
+
+  it("does not call messages.create when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(complete("p", { signal: controller.signal })).rejects.toThrow();
+    expect(anthropicMock.create).not.toHaveBeenCalled();
+  });
+});
