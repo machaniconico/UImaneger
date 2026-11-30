@@ -23,7 +23,10 @@ vi.mock("./lib/worktree.ts", () => ({
 }));
 vi.mock("./routes/api.ts", async () => {
   const { Hono } = await import("hono");
-  return { api: new Hono() } as unknown as typeof import("./routes/api.ts");
+  return {
+    api: new Hono(),
+    setResolvedBindHost: () => {},
+  } as unknown as typeof import("./routes/api.ts");
 });
 vi.mock("./middleware/security.ts", () => ({
   createSecurityMiddleware:

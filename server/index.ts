@@ -31,7 +31,7 @@ if (resolved.warning && config.warnings.length === 0) {
   console.warn(resolved.warning);
 }
 
-const app = createApp();
+const app = createApp({ bindHost: resolved.address });
 
 sweepStaleBeforeDirs();
 reapOrphanedChildren();

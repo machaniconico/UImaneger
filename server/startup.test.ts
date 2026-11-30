@@ -48,9 +48,18 @@ function run(
   onReady?: () => Promise<void>
 ): Promise<Result> {
   return new Promise((resolveRun, rejectRun) => {
+    // テストサーバが実ユーザの本番孤児レジストリ (/tmp/uim-<uid>) を掃除しないよう一時 TMPDIR へ隔離する。
+    const testTmp = mkdtempSync(join(tmpdir(), "uim-startup-tmp-"));
+    const cleanupTmp = () => {
+      try {
+        rmSync(testTmp, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    };
     const child = spawn(process.execPath, ["--import", "tsx", join(repoRoot, "server/index.ts")], {
       cwd,
-      env: childEnv(extra),
+      env: childEnv({ TMPDIR: testTmp, TEMP: testTmp, TMP: testTmp, ...extra }),
     });
     let out = "";
     let done = false;
@@ -59,6 +68,7 @@ function run(
       if (done) return;
       done = true;
       clearTimeout(timer);
+      cleanupTmp();
       resolveRun({ code, ready, out });
     };
     const onData = (d: Buffer) => {
@@ -74,6 +84,7 @@ function run(
             done = true;
             clearTimeout(timer);
             child.kill("SIGKILL");
+            cleanupTmp();
             rejectRun(err);
           });
       }

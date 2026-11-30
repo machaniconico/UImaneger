@@ -405,6 +405,13 @@ export function isTrustedRunCommandHost(
 
 export { isLoopbackBindHost };
 
+let resolvedBindHost: string | undefined;
+
+/** 起動時に DNS 解決した実際の bind アドレスを設定する(未設定時は UIM_HOST にフォールバック)。 */
+export function setResolvedBindHost(host: string | undefined): void {
+  resolvedBindHost = host;
+}
+
 function normalizeRunCommand(
   value: unknown
 ):
@@ -449,7 +456,7 @@ function normalizeInstruction(
 }
 
 function runCommandAccessAllowed(host: string | undefined): boolean {
-  return isLoopbackBindHost() && isTrustedRunCommandHost(host);
+  return isLoopbackBindHost(resolvedBindHost ?? process.env.UIM_HOST) && isTrustedRunCommandHost(host);
 }
 
 function cloneDirectoryName(repo: string): string {

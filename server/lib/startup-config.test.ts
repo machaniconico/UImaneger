@@ -57,6 +57,21 @@ describe("validateStartupConfig", () => {
     expect(r.warnings).toEqual([]);
     expect(r.host).toBe("::1");
   });
+  it("ip6-localhost 等のホスト名は DNS 解決前に早期拒否せず resolveBindHost に委ねる", async () => {
+    const r = v({ UIM_HOST: "ip6-localhost" });
+    expect(r.errors).toEqual([]);
+    expect(r.warnings).toEqual([]);
+
+    const ok = await resolveBindHost("ip6-localhost", false, async () => [
+      { address: "::1", family: 6 },
+    ]);
+    expect(ok).toEqual({ ok: true, address: "::1", isLoopback: true });
+
+    const denied = await resolveBindHost("ip6-localhost", false, async () => [
+      { address: "192.168.1.20", family: 4 },
+    ]);
+    expect(denied.ok).toBe(false);
+  });
   it("UIM_ALLOW_REMOTE=' 1 ' のように前後空白がある値は許可しない (項目6)", () => {
     const r = v({ UIM_HOST: "192.168.1.5", UIM_ALLOW_REMOTE: " 1 " });
     expect(r.errors).toHaveLength(1);

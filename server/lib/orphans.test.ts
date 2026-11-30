@@ -94,12 +94,17 @@ describe.skipIf(process.platform === "win32")("孤児 dev server の掃除", () 
     expect(records()).toHaveLength(0);
   });
 
-  it("コマンドラインが一致しない PID は kill しない", () => {
-    const f = fakeDeps({ 500: { ...ID, cmdline: "/usr/bin/other" } });
-    recordChild(500, { ...f.deps, selfPid: 400, readIdentity: () => ID });
+  it("exec で cmdline/exe が変わっても startTime と pgid が一致すれば回収する", () => {
+    const f = fakeDeps({ 500: { startTime: ID.startTime, cmdline: "/usr/bin/node app.js", exe: "/usr/bin/node", pgid: 500 } });
+    recordChild(500, {
+      ...f.deps,
+      selfPid: 400,
+      readIdentity: (p) =>
+        p === 500 ? { ...ID, exe: "/bin/sh", pgid: 500 } : p === 400 ? SERVER_ID : null,
+    });
     reapOrphanedChildren(f.deps);
-    expect(f.killed).toEqual([]);
-    expect(f.warnings).toHaveLength(1);
+    expect(f.killed).toEqual([500]);
+    expect(f.warnings).toEqual([]);
   });
 
   it("記録時に識別情報が取れなかった PID は kill せず警告する", () => {
@@ -395,6 +400,60 @@ describe.skipIf(process.platform === "win32")("実プロセスでの確認", () 
           child.stdout!.on("data", (d) => {
             stdout += d.toString();
             if (stdout.includes("RENAMED")) res();
+          });
+        });
+      }
+
+      // 親を SIGKILL で終了させる
+      process.kill(-parentPid, "SIGKILL");
+      await new Promise((r) => parent.on("exit", r));
+
+      const r = reapOrphanedChildren({ dir, selfPid: process.pid, warn: () => {} });
+      expect(r.killed).toEqual([childPid]);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(readProcessIdentity(childPid)).toBeNull();
+    } finally {
+      for (const target of [parentPid, childPid]) {
+        try {
+          process.kill(-target, "SIGKILL");
+        } catch {
+          // 既に終了
+        }
+      }
+    }
+  });
+
+  it("ランチャーが exec で別バイナリへ置換しても孤児として回収できる", async () => {
+    const parent = spawnSleeper();
+    // sh で READY を出した後、exec で node に置換する(pid/pgid/startTime 不変、exe/cmdline ともに変化)
+    const child = spawn(
+      "sh",
+      [
+        "-c",
+        `echo READY; sleep 0.1; exec ${JSON.stringify(process.execPath)} -e 'console.log("EXECED"); setInterval(() => {}, 1000);'`,
+      ],
+      { detached: true, stdio: ["ignore", "pipe", "ignore"] }
+    );
+    child.unref();
+    const parentPid = parent.pid!;
+    const childPid = child.pid!;
+    try {
+      let stdout = "";
+      await new Promise<void>((res) => {
+        child.stdout!.on("data", (d) => {
+          stdout += d.toString();
+          if (stdout.includes("READY")) res();
+        });
+      });
+      // sh 実行中(exec 前)に記録
+      recordChild(childPid, { dir, selfPid: parentPid });
+
+      // exec による node への置換完了を待つ
+      if (!stdout.includes("EXECED")) {
+        await new Promise<void>((res) => {
+          child.stdout!.on("data", (d) => {
+            stdout += d.toString();
+            if (stdout.includes("EXECED")) res();
           });
         });
       }

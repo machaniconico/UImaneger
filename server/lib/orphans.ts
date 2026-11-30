@@ -169,13 +169,12 @@ function recordPath(dir: string, serverPid: number, pid: number): string {
 }
 
 function identityMatches(live: ProcessIdentity, expected: ProcessIdentity, pid: number): boolean {
+  // Unix では execve / process.title 書き換えで exe・cmdline とも変わり得る一方、
+  // startTime (カーネル起動からの tick / lstart) と pgid は同一プロセスである限り不変、
+  // PID 再利用時は別値になるため、startTime 厳密一致 + pgid === pid で同一性を判定する。
   if (live.startTime !== expected.startTime) return false;
   if (live.pgid !== undefined && live.pgid !== pid) return false;
-  // Linux の /proc/<pid>/exe (macOS の comm) が双方で取れていれば process.title による cmdline 変化を許容する。
-  if (expected.exe && live.exe) {
-    return live.exe === expected.exe;
-  }
-  return live.cmdline === expected.cmdline;
+  return true;
 }
 
 /** detached で起動した子(プロセスグループ先頭)を記録する。 */

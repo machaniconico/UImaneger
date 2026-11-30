@@ -4,7 +4,6 @@ import { formatDiagnosticValue, parsePort } from "./dotenv.ts";
 import { isProduction } from "./env.ts";
 import {
   isLoopbackAddress,
-  isLoopbackBindHost,
   normalizeBindHost,
 } from "./bind-host.ts";
 
@@ -81,7 +80,8 @@ export function validateStartupConfig(
 
   const allowRemote = source.UIM_ALLOW_REMOTE === "1";
 
-  if (hostValid && !isLoopbackBindHost(host)) {
+  // 数値 IP リテラルはここで早期判定する。ホスト名(ip6-localhost 等)は resolveBindHost() の DNS 解決後に判定する。
+  if (hostValid && isIP(host) !== 0 && !isLoopbackAddress(host)) {
     if (allowRemote) {
       warnings.push(
         `[UImaneger] 警告: UIM_HOST=${safeHost} はループバック以外です。認証なしの API がネットワークに公開されます。信頼できるネットワーク以外では使わないでください。`
