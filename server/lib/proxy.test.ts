@@ -453,6 +453,106 @@ describeIfLoopback("proxy transport fidelity", () => {
     }
   });
 
+  it("rewrites each comma-separated CSP policy on HTML responses", async () => {
+    const parentOrigin = "http://localhost:5173";
+    const expectedFrameAncestors = `frame-ancestors 'self' ${parentOrigin}`;
+    const upstream = http.createServer((req, res) => {
+      // nosemgrep: ajinabraham.njsscan.headers.header_injection.generic_header_injection -- req.url はテスト内の固定 CSP 選択にのみ使用
+      const csp =
+        req.url === "/wildcard"
+          ? "frame-ancestors *, default-src 'self'"
+          : "default-src 'self', frame-ancestors 'none'";
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": csp,
+      });
+      res.end("<html><body>multi-policy</body></html>");
+    });
+    const upstreamPort = await listenOnFreePort(upstream, "127.0.0.1");
+    const proxyPort = await findFreePort(upstreamPort + 1);
+
+    let handle: ProxyHandle | null = null;
+    try {
+      handle = await startProxy(upstreamPort, proxyPort, "127.0.0.1", {
+        parentOrigins: [parentOrigin],
+      });
+
+      const noneRes = await requestViaProxy(proxyPort, "/none");
+      const noneCsp = String(noneRes.headers["content-security-policy"] ?? "");
+      const nonePolicies = noneCsp.split(",").map((part) => part.trim());
+      expect(nonePolicies).toHaveLength(2);
+      expect(noneCsp).not.toContain("frame-ancestors 'none'");
+      expect(nonePolicies.every((p) => p.includes(expectedFrameAncestors))).toBe(true);
+      expect(nonePolicies[0]).toContain("default-src 'self'");
+      expect(nonePolicies[0]).toContain("script-src 'self'");
+
+      const wildcardRes = await requestViaProxy(proxyPort, "/wildcard");
+      const wildcardCsp = String(wildcardRes.headers["content-security-policy"] ?? "");
+      const wildcardPolicies = wildcardCsp.split(",").map((part) => part.trim());
+      expect(wildcardPolicies).toHaveLength(2);
+      expect(wildcardCsp).not.toContain("*");
+      expect(wildcardPolicies.every((p) => p.includes(expectedFrameAncestors))).toBe(true);
+      expect(wildcardPolicies[1]).toContain("default-src 'self'");
+      expect(wildcardPolicies[1]).toContain("script-src 'self'");
+    } finally {
+      if (handle) await handle.close().catch(() => {});
+      await closeServer(upstream).catch(() => {});
+    }
+  });
+
+  it("inherits default-src sources into script-src when allowing the inspector on HTML responses", async () => {
+    const upstream = http.createServer((req, res) => {
+      // nosemgrep: ajinabraham.njsscan.headers.header_injection.generic_header_injection -- req.url はテスト内の固定 CSP 選択にのみ使用
+      let csp = "default-src 'self' 'unsafe-inline' https://cdn.example.com";
+      if (req.url === "/none") {
+        csp = "default-src 'none'";
+      } else if (req.url === "/script-elem") {
+        csp = "default-src 'none'; script-src-elem https://cdn.example.com";
+      }
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": csp,
+      });
+      res.end("<html><body>csp-inherit</body></html>");
+    });
+    const upstreamPort = await listenOnFreePort(upstream, "127.0.0.1");
+    const proxyPort = await findFreePort(upstreamPort + 1);
+
+    let handle: ProxyHandle | null = null;
+    try {
+      handle = await startProxy(upstreamPort, proxyPort);
+
+      const inheritRes = await requestViaProxy(proxyPort, "/inherit");
+      const inheritDirectives = String(inheritRes.headers["content-security-policy"] ?? "")
+        .split(";")
+        .map((d) => d.trim());
+      const inheritScriptSrc = inheritDirectives.find((d) => d.startsWith("script-src "));
+      expect(inheritScriptSrc).toBeDefined();
+      expect(inheritScriptSrc).toContain("'self'");
+      expect(inheritScriptSrc).toContain("'unsafe-inline'");
+      expect(inheritScriptSrc).toContain("https://cdn.example.com");
+
+      const noneRes = await requestViaProxy(proxyPort, "/none");
+      const noneDirectives = String(noneRes.headers["content-security-policy"] ?? "")
+        .split(";")
+        .map((d) => d.trim());
+      const noneScriptSrc = noneDirectives.find((d) => d.startsWith("script-src "));
+      expect(noneScriptSrc).toBe("script-src 'self'");
+
+      const elemRes = await requestViaProxy(proxyPort, "/script-elem");
+      const elemDirectives = String(elemRes.headers["content-security-policy"] ?? "")
+        .split(";")
+        .map((d) => d.trim());
+      const scriptElem = elemDirectives.find((d) => d.startsWith("script-src-elem "));
+      expect(scriptElem).toContain("https://cdn.example.com");
+      expect(scriptElem).toContain("'self'");
+      expect(elemDirectives.some((d) => d.startsWith("script-src "))).toBe(false);
+    } finally {
+      if (handle) await handle.close().catch(() => {});
+      await closeServer(upstream).catch(() => {});
+    }
+  });
+
   it("only rewrites frame-ancestors for JavaScript responses", async () => {
     const defaultSource = "default-src https://cdn.example";
     const scriptSources = "script-src 'none'; script-src-elem https://cdn.example";
