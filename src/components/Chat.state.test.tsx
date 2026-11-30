@@ -206,28 +206,68 @@ describe("Chat instruction draft", () => {
       relFile: "src/App.tsx",
       undoDepth: 1,
     });
+    const scrolled: Element[] = [];
+    const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function () {
+      scrolled.push(this);
+    };
 
-    render(<Chat selected={descriptor} hasKey={true} root="/a" />);
-    const textarea = screen.getByRole("textbox", { name: "編集指示" });
-    await user.type(textarea, "大きく変更");
+    try {
+      const { container } = render(<Chat selected={descriptor} hasKey={true} root="/a" />);
+      const textarea = screen.getByRole("textbox", { name: "編集指示" });
+      await user.type(textarea, "大きく変更");
+      await user.click(screen.getByRole("button", { name: /差分を生成/ }));
+      await screen.findByRole("button", {
+        name: "全 500 行を承認して適用（うち 100 行は未表示）",
+      });
+
+      // 1回目の Ctrl+Enter: 折りたたみ中なので適用せず展開し、<pre> へフォーカス＆新規表示行へスクロール
+      fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true, repeat: false });
+      expect(api.applyEdit).not.toHaveBeenCalled();
+      expect(screen.queryByRole("button", { name: /残り/ })).toBeNull();
+      expect(screen.getByRole("button", { name: "承認して適用" })).not.toBeNull();
+      const pre = container.querySelector("pre");
+      expect(pre).not.toBeNull();
+      expect(document.activeElement).toBe(pre);
+      expect(scrolled.some((el) => el.textContent === "+line 400")).toBe(true);
+
+      // 長押しによる自動リピート(repeat: true)では適用しない
+      fireEvent.keyDown(document, { key: "Enter", ctrlKey: true, repeat: true });
+      expect(api.applyEdit).not.toHaveBeenCalled();
+
+      // 展開後の新しい Ctrl+Enter 押下: 適用が実行される
+      fireEvent.keyDown(document, { key: "Enter", ctrlKey: true, repeat: false });
+      await waitFor(() => expect(api.applyEdit).toHaveBeenCalledWith("p1"));
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
+
+  it("does not restore instruction or sessionStorage when send fails after clearDraftNonce increments", async () => {
+    const user = userEvent.setup();
+    let rejectSend!: (e: Error) => void;
+    vi.mocked(api.editStream).mockReturnValue(
+      new Promise((_, reject) => {
+        rejectSend = reject;
+      })
+    );
+    const { rerender } = render(
+      <Chat selected={descriptor} hasKey={true} root="/a" clearDraftNonce={0} />
+    );
+    const textarea = screen.getByRole("textbox", { name: "編集指示" }) as HTMLTextAreaElement;
+    await user.type(textarea, "生成中の指示");
     await user.click(screen.getByRole("button", { name: /差分を生成/ }));
-    await screen.findByRole("button", {
-      name: "全 500 行を承認して適用（うち 100 行は未表示）",
+
+    // 生成中に Stop が実行され clearDraftNonce が進む
+    rerender(<Chat selected={descriptor} hasKey={true} root="/a" clearDraftNonce={1} />);
+
+    // その後、保留中だった生成リクエストが失敗しても下書きは復元しない
+    await act(async () => {
+      rejectSend(new Error("生成失敗"));
     });
-
-    // 1回目の Ctrl+Enter: 折りたたみ中なので適用せず展開して確認を促す
-    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true, repeat: false });
-    expect(api.applyEdit).not.toHaveBeenCalled();
-    expect(screen.queryByRole("button", { name: /残り/ })).toBeNull();
-    expect(screen.getByRole("button", { name: "承認して適用" })).not.toBeNull();
-
-    // 長押しによる自動リピート(repeat: true)では適用しない
-    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true, repeat: true });
-    expect(api.applyEdit).not.toHaveBeenCalled();
-
-    // 展開後の新しい Ctrl+Enter 押下: 適用が実行される
-    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true, repeat: false });
-    await waitFor(() => expect(api.applyEdit).toHaveBeenCalledWith("p1"));
+    expect(await screen.findByText("✗ 生成失敗")).not.toBeNull();
+    expect(textarea.value).toBe("");
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBeNull();
   });
 
   it("clears only unsent instruction and sessionStorage draft when clearDraftNonce increments, keeping proposal and log", async () => {

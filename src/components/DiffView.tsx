@@ -38,8 +38,10 @@ export function DiffView({
   const [copied, setCopied] = useState(false);
   const copiedTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const preRef = useRef<HTMLPreElement>(null);
+  const firstRevealedLineRef = useRef<HTMLDivElement>(null);
   const [localExpanded, setLocalExpanded] = useState(false);
   const isExpanded = expanded ?? localExpanded;
+  const prevExpandedRef = useRef(isExpanded);
   const hiddenNoticeId = useId();
   const allLines = diff.split("\n");
   const totalLines = allLines.length;
@@ -49,8 +51,15 @@ export function DiffView({
   function handleExpand() {
     setLocalExpanded(true);
     onExpand?.();
-    preRef.current?.focus();
   }
+
+  useEffect(() => {
+    if (isExpanded && !prevExpandedRef.current) {
+      preRef.current?.focus();
+      firstRevealedLineRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+    prevExpandedRef.current = isExpanded;
+  }, [isExpanded]);
 
   useEffect(() => {
     return () => {
@@ -114,7 +123,11 @@ export function DiffView({
           else if (ln.startsWith("+++") || ln.startsWith("---"))
             cls = "text-neutral-500";
           return (
-            <div key={i} className={`${cls} rounded-sm px-1 transition-colors duration-150 hover:bg-neutral-800/80`}>
+            <div
+              key={i}
+              ref={i === DIFF_LINE_LIMIT ? firstRevealedLineRef : undefined}
+              className={`${cls} rounded-sm px-1 transition-colors duration-150 hover:bg-neutral-800/80`}
+            >
               {ln || " "}
             </div>
           );

@@ -61,6 +61,8 @@ export function Chat({
   const [instruction, setInstruction] = useState(() =>
     draftKey ? readDraft(draftKey) : ""
   );
+  const clearDraftNonceRef = useRef(clearDraftNonce);
+  clearDraftNonceRef.current = clearDraftNonce;
   const lastClearDraftNonceRef = useRef(clearDraftNonce);
   // unmount(= プロジェクト切替)後に届いた応答で状態・イベントを動かさない
   const aliveRef = useRef(true);
@@ -235,6 +237,7 @@ export function Chat({
   async function send() {
     const text = instruction.trim();
     if (!text || !selected || busy || projectBusy) return;
+    const startClearNonce = clearDraftNonceRef.current;
     const previousProposal = proposal;
     const previousEditDescriptor = editDescriptor;
     setInstruction("");
@@ -278,7 +281,10 @@ export function Chat({
         },
         { signal: ac.signal }
       );
-      handleProposal(result, text);
+      handleProposal(
+        result,
+        clearDraftNonceRef.current === startClearNonce ? text : undefined
+      );
       // 前の提案を戻すのは同じ要素への追い込み失敗だけ。別要素への指示や候補選択待ち
       // (low) では前の提案を破棄し、候補確定がこの指示の descriptor を使うようにする
       if (!result.ok && previousProposalId && !result.candidates?.length) {
@@ -286,7 +292,9 @@ export function Chat({
         setEditDescriptor(previousEditDescriptor);
       }
     } catch (e) {
-      setInstruction(text);
+      if (clearDraftNonceRef.current === startClearNonce) {
+        setInstruction(text);
+      }
       if (previousProposalId) {
         setProposal(previousProposal);
         setEditDescriptor(previousEditDescriptor);
