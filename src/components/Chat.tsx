@@ -30,6 +30,8 @@ interface Props {
   projectBusy?: boolean;
   /** 指示文の下書きをプロジェクトごとに退避するためのキー */
   root?: string;
+  /** 明示的な停止時に未送信の指示文下書きだけをクリアするためのカウンタ */
+  clearDraftNonce?: number;
 }
 
 function descriptorLabel(d: DomDescriptor) {
@@ -53,11 +55,13 @@ export function Chat({
   onDeselect,
   projectBusy = false,
   root = "",
+  clearDraftNonce = 0,
 }: Props) {
   const draftKey = root ? instructionDraftKey(root) : "";
   const [instruction, setInstruction] = useState(() =>
     draftKey ? readDraft(draftKey) : ""
   );
+  const lastClearDraftNonceRef = useRef(clearDraftNonce);
   // unmount(= プロジェクト切替)後に届いた応答で状態・イベントを動かさない
   const aliveRef = useRef(true);
   useEffect(() => {
@@ -66,6 +70,12 @@ export function Chat({
       aliveRef.current = false;
     };
   }, []);
+  useEffect(() => {
+    if (clearDraftNonce !== lastClearDraftNonceRef.current) {
+      lastClearDraftNonceRef.current = clearDraftNonce;
+      setInstruction("");
+    }
+  }, [clearDraftNonce]);
   useEffect(() => {
     if (root) pruneInstructionDrafts(root);
   }, [root]);

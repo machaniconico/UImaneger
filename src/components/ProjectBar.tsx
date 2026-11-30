@@ -8,6 +8,8 @@ interface Props {
   busy: boolean;
   setBusy: (b: boolean) => void;
   onInfo: (i: ProjectInfo | null) => void;
+  /** ユーザが明示的に停止ボタンを押して停止成功したときの通知 */
+  onStopped?: () => void;
   onError: (m: string) => void;
   /** clone 後の依存インストール失敗など、続行できる警告(赤いエラーにしない) */
   onWarning: (m: string) => void;
@@ -21,6 +23,7 @@ export function ProjectBar({
   busy,
   setBusy,
   onInfo,
+  onStopped,
   onError,
   onWarning,
   selectMode,
@@ -80,6 +83,7 @@ export function ProjectBar({
     onError("");
     try {
       const res = await api.stop();
+      onStopped?.();
       onInfo(res.info);
     } catch (e) {
       onError(getErrorMessage(e));

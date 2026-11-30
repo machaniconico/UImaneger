@@ -71,13 +71,13 @@ export function App() {
 
   function handleInfo(next: ProjectInfo | null) {
     statusGenRef.current++;
-    if (!next || !next.running) {
-      pruneInstructionDrafts(undefined);
-      setStopGen((g) => g + 1);
-    } else {
-      pruneInstructionDrafts(next.root);
-    }
+    pruneInstructionDrafts(next?.root);
     setInfo(next);
+  }
+
+  function handleStopped() {
+    pruneInstructionDrafts(undefined);
+    setStopGen((g) => g + 1);
   }
 
   function handleProjectError(message: string) {
@@ -170,9 +170,18 @@ export function App() {
 
     async function loadStatus() {
       let lastError: unknown = null;
-      let lastReqGen = statusGenRef.current;
+      const startGen = statusGenRef.current;
+      const startSuccessSeq = statusAppliedSuccessSeqRef.current;
+      let lastReqGen = startGen;
       let lastReqSeq = 0;
       for (let attempt = 0; attempt <= STATUS_RETRY_DELAYS_MS.length; attempt++) {
+        if (
+          !alive ||
+          statusGenRef.current !== startGen ||
+          statusAppliedSuccessSeqRef.current > startSuccessSeq
+        ) {
+          return;
+        }
         const reqGen = statusGenRef.current;
         const reqSeq = ++statusReqSeqRef.current;
         lastReqGen = reqGen;
@@ -189,7 +198,13 @@ export function App() {
           const delay = STATUS_RETRY_DELAYS_MS[attempt];
           if (delay == null) break;
           await wait(delay);
-          if (!alive) return;
+          if (
+            !alive ||
+            statusGenRef.current !== startGen ||
+            statusAppliedSuccessSeqRef.current > startSuccessSeq
+          ) {
+            return;
+          }
         }
       }
       if (
@@ -254,6 +269,7 @@ export function App() {
           busy={busy}
           setBusy={handleSetBusy}
           onInfo={handleInfo}
+          onStopped={handleStopped}
           onError={handleProjectError}
           onWarning={setWarning}
           selectMode={selectMode}
@@ -291,8 +307,9 @@ export function App() {
         )}
         <div className="min-h-[420px] flex-1">
           <Chat
-            key={`${info?.root ?? "none"}:${stopGen}`}
+            key={info?.root ?? "none"}
             root={info?.root}
+            clearDraftNonce={stopGen}
             projectBusy={busy}
             selected={selected}
             hasKey={hasKey}

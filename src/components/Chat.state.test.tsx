@@ -229,4 +229,27 @@ describe("Chat instruction draft", () => {
     fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true, repeat: false });
     await waitFor(() => expect(api.applyEdit).toHaveBeenCalledWith("p1"));
   });
+
+  it("clears only unsent instruction and sessionStorage draft when clearDraftNonce increments, keeping proposal and log", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.editStream).mockResolvedValue(proposal);
+    const { rerender } = render(
+      <Chat selected={descriptor} hasKey={true} root="/a" clearDraftNonce={0} />
+    );
+    const textarea = screen.getByRole("textbox", { name: "編集指示" }) as HTMLTextAreaElement;
+    await user.type(textarea, "赤くして");
+    await user.click(screen.getByRole("button", { name: /差分を生成/ }));
+    await screen.findByRole("button", { name: "承認して適用" });
+
+    // 提案表示中に次の未送信下書きを入力
+    await user.type(textarea, "次の下書き");
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBe("次の下書き");
+
+    rerender(<Chat selected={descriptor} hasKey={true} root="/a" clearDraftNonce={1} />);
+    expect(textarea.value).toBe("");
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBeNull();
+    // 提案と会話ログは消えない
+    expect(screen.getByRole("button", { name: "承認して適用" })).not.toBeNull();
+    expect(screen.getByText("赤くして")).not.toBeNull();
+  });
 });

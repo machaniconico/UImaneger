@@ -37,6 +37,7 @@ export function DiffView({
 }: Props) {
   const [copied, setCopied] = useState(false);
   const copiedTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const preRef = useRef<HTMLPreElement>(null);
   const [localExpanded, setLocalExpanded] = useState(false);
   const isExpanded = expanded ?? localExpanded;
   const hiddenNoticeId = useId();
@@ -48,6 +49,7 @@ export function DiffView({
   function handleExpand() {
     setLocalExpanded(true);
     onExpand?.();
+    preRef.current?.focus();
   }
 
   useEffect(() => {
@@ -96,7 +98,12 @@ export function DiffView({
         </div>
       </div>
 
-      <pre className="max-h-72 overflow-auto rounded-md border border-neutral-800 bg-neutral-950 p-1.5 text-[11px] leading-relaxed">
+      <pre
+        ref={preRef}
+        tabIndex={0}
+        aria-label="差分プレビュー"
+        className="max-h-72 overflow-auto rounded-md border border-neutral-800 bg-neutral-950 p-1.5 text-[11px] leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500"
+      >
         {lines.map((ln, i) => {
           let cls = "text-neutral-400";
           if (ln.startsWith("+") && !ln.startsWith("+++"))

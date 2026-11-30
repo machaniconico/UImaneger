@@ -45,4 +45,12 @@ describe("DiffView large diffs", () => {
     const expandedApply = screen.getByRole("button", { name: "承認して適用" });
     expect(expandedApply.getAttribute("aria-describedby")).toBeNull();
   });
+
+  it("moves keyboard focus to the diff <pre> when expanding a collapsed diff", async () => {
+    const { container } = render(<DiffView diff={big} onApply={() => {}} onReject={() => {}} />);
+    await userEvent.setup().click(screen.getByRole("button", { name: "残り 600 行を表示" }));
+    const pre = container.querySelector("pre");
+    expect(pre).not.toBeNull();
+    expect(document.activeElement).toBe(pre);
+  });
 });

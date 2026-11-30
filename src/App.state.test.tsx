@@ -17,15 +17,30 @@ let chatMounts = 0;
 let beforeMounts = 0;
 let afterMounts = 0;
 vi.mock("./components/ProjectBar.tsx", () => ({
-  ProjectBar: ({ info, setBusy, onInfo, onError }: any) => (
+  ProjectBar: ({ info, setBusy, onInfo, onStopped, onError }: any) => (
     <section>
       <div>bar-root:{info?.root ?? "none"}</div>
       <button onClick={() => setBusy(true)}>set-busy</button>
       <button onClick={() => setBusy(false)}>unset-busy</button>
       <button onClick={() => onInfo({ ...infoB })}>open-b</button>
       <button onClick={() => onInfo({ ...info, running: true })}>reopen-a</button>
-      <button onClick={() => onInfo({ ...info, running: false })}>stop-keep-root</button>
-      <button onClick={() => onInfo(null)}>stop-project</button>
+      <button
+        onClick={() => {
+          onStopped?.();
+          onInfo({ ...info, running: false });
+        }}
+      >
+        stop-keep-root
+      </button>
+      <button onClick={() => onInfo({ ...info, running: false })}>reconcile-stopped</button>
+      <button
+        onClick={() => {
+          onStopped?.();
+          onInfo(null);
+        }}
+      >
+        stop-project
+      </button>
       <button onClick={() => onError("起動失敗")}>emit-open-error</button>
     </section>
   ),
@@ -53,13 +68,20 @@ vi.mock("./components/AfterPreview.tsx", () => ({
   },
 }));
 vi.mock("./components/Chat.tsx", () => ({
-  Chat: ({ projectBusy, root }: any) => {
+  Chat: ({ projectBusy, root, clearDraftNonce = 0 }: any) => {
     const id = useRef(0);
     const key = root ? instructionDraftKey(root) : "";
     const [draft, setDraft] = useState(() => (key ? readDraft(key) : ""));
+    const lastNonce = useRef(clearDraftNonce);
     useEffect(() => {
       id.current = ++chatMounts;
     }, []);
+    useEffect(() => {
+      if (clearDraftNonce !== lastNonce.current) {
+        lastNonce.current = clearDraftNonce;
+        setDraft("");
+      }
+    }, [clearDraftNonce]);
     useEffect(() => {
       if (key) writeDraft(key, draft);
     }, [key, draft]);
@@ -322,12 +344,15 @@ describe("App status polling is the single source of project info", () => {
       target: { value: "未送信の下書き" },
     });
     expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBe("未送信の下書き");
+    const mountsBeforeStop = chatMounts;
 
     await act(async () => {
       screen.getByText("stop-keep-root").click();
     });
     expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBeNull();
     expect((screen.getByLabelText("mock-chat-draft") as HTMLInputElement).value).toBe("");
+    // Stop で Chat を再マウントしない(提案・ログを維持)
+    expect(chatMounts).toBe(mountsBeforeStop);
 
     await act(async () => {
       screen.getByText("reopen-a").click();
@@ -432,5 +457,55 @@ describe("App status polling is the single source of project info", () => {
     });
     expect(screen.getByRole("alert")).not.toBeNull();
     expect(screen.getByRole("button", { name: "再試行" })).not.toBeNull();
+  });
+
+  it("preserves instruction draft when reconcileInfo reports running:false for the same root without explicit stop", async () => {
+    vi.mocked(api.status).mockResolvedValue(resp(info));
+    render(<App />);
+    await act(async () => {});
+
+    fireEvent.change(screen.getByLabelText("mock-chat-draft"), {
+      target: { value: "再オープン失敗時の下書き" },
+    });
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBe("再オープン失敗時の下書き");
+
+    await act(async () => {
+      screen.getByText("reconcile-stopped").click();
+    });
+    expect(sessionStorage.getItem("uim:draft:instruction:/a")).toBe("再オープン失敗時の下書き");
+    expect((screen.getByLabelText("mock-chat-draft") as HTMLInputElement).value).toBe("再オープン失敗時の下書き");
+  });
+
+  it("stops startup retries after a background poll succeeds during retry wait", async () => {
+    // 0ms(失敗) -> 500ms(失敗) -> 1500ms(失敗) -> 3000ms 定期ポーリング(成功) -> 3500ms 待機明け
+    vi.mocked(api.status)
+      .mockRejectedValueOnce(new Error("fail-0"))
+      .mockRejectedValueOnce(new Error("fail-1"))
+      .mockRejectedValueOnce(new Error("fail-2"))
+      .mockResolvedValueOnce(resp(info))
+      .mockRejectedValue(new Error("should-not-be-called-by-retry"));
+
+    render(<App />);
+    // 1500ms 時点で 3 回目の初回取得が失敗し 2000ms の待機に入る
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1600);
+    });
+    expect(api.status).toHaveBeenCalledTimes(3);
+
+    // 3000ms 時点で定期ポーリングが成功し復旧
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1400);
+    });
+    expect(api.status).toHaveBeenCalledTimes(4);
+    expect(screen.getByText("git-root:/a")).not.toBeNull();
+    expect(screen.getByText(/offline:false/)).not.toBeNull();
+
+    // 3500ms 時点でリトライ待機が明けても、既に成功済みなので余計なリトライを発行しない
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(api.status).toHaveBeenCalledTimes(4);
+    expect(screen.getByText(/offline:false/)).not.toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
