@@ -94,14 +94,135 @@ describe("diffLines", () => {
 
   it("falls back to a full replacement when one side has too many lines", () => {
     const original = [
+      "old head",
       "shared anchor",
       ...Array.from({ length: 20_000 }, (_, i) => `old ${i}`),
     ].join("\n");
-    const out = diffLines(original, "shared anchor");
+    const proposed = ["new head", "shared anchor", "new tail"].join("\n");
+    const out = diffLines(original, proposed);
 
-    expect(out).toHaveLength(20_002);
-    expect(out[0]).toEqual({ type: "remove", text: "shared anchor" });
-    expect(out[20_001]).toEqual({ type: "add", text: "shared anchor" });
+    expect(out).toHaveLength(20_005);
+    expect(out[0]).toEqual({ type: "remove", text: "old head" });
+    expect(out[1]).toEqual({ type: "remove", text: "shared anchor" });
+    expect(out[20_002]).toEqual({ type: "add", text: "new head" });
+    expect(out[20_003]).toEqual({ type: "add", text: "shared anchor" });
+    expect(out[20_004]).toEqual({ type: "add", text: "new tail" });
+  });
+
+  it("returns all-context lines for identical 2,000-line content without falling back", () => {
+    const text = Array.from({ length: 2000 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+    const out = diffLines(text, text);
+
+    expect(out).toHaveLength(2000);
+    expect(out.every((l) => l.type === "context")).toBe(true);
+  });
+
+  it("computes minimal diff when only the first line changes in a 2,000-line file", () => {
+    const origLines = Array.from({ length: 2000 }, (_, i) => `line ${i + 1}`);
+    const propLines = [...origLines];
+    propLines[0] = "line 1 modified";
+
+    const out = diffLines(origLines.join("\n") + "\n", propLines.join("\n") + "\n");
+
+    expect(out).toHaveLength(2001);
+    expect(out[0]).toEqual({ type: "remove", text: "line 1" });
+    expect(out[1]).toEqual({ type: "add", text: "line 1 modified" });
+    expect(out[2]).toEqual({ type: "context", text: "line 2" });
+    expect(out[2000]).toEqual({ type: "context", text: "line 2000" });
+  });
+
+  it("computes minimal diff when only the last line changes in a 2,000-line file", () => {
+    const origLines = Array.from({ length: 2000 }, (_, i) => `line ${i + 1}`);
+    const propLines = [...origLines];
+    propLines[1999] = "line 2000 modified";
+
+    const out = diffLines(origLines.join("\n") + "\n", propLines.join("\n") + "\n");
+
+    expect(out).toHaveLength(2001);
+    expect(out[0]).toEqual({ type: "context", text: "line 1" });
+    expect(out[1998]).toEqual({ type: "context", text: "line 1999" });
+    expect(out[1999]).toEqual({ type: "remove", text: "line 2000" });
+    expect(out[2000]).toEqual({ type: "add", text: "line 2000 modified" });
+  });
+
+  it("computes minimal diff for a single middle-line change in a 2,000-line file", () => {
+    const origLines = Array.from({ length: 2000 }, (_, i) => `line ${i + 1}`);
+    const propLines = [...origLines];
+    propLines[999] = "line 1000 modified";
+
+    const out = diffLines(origLines.join("\n") + "\n", propLines.join("\n") + "\n");
+
+    expect(out).toHaveLength(2001);
+    expect(out.filter((l) => l.type === "remove")).toEqual([
+      { type: "remove", text: "line 1000" },
+    ]);
+    expect(out.filter((l) => l.type === "add")).toEqual([
+      { type: "add", text: "line 1000 modified" },
+    ]);
+    expect(out[998]).toEqual({ type: "context", text: "line 999" });
+    expect(out[999]).toEqual({ type: "remove", text: "line 1000" });
+    expect(out[1000]).toEqual({ type: "add", text: "line 1000 modified" });
+    expect(out[1001]).toEqual({ type: "context", text: "line 1001" });
+  });
+
+  it("handles blank line insertion and deletion in a 2,000-line file and overlapping repeated blank lines", () => {
+    const origLines = Array.from({ length: 2000 }, (_, i) => `line ${i + 1}`);
+    const insertedLines = [...origLines.slice(0, 1000), "", ...origLines.slice(1000)];
+
+    const inserted = diffLines(origLines.join("\n") + "\n", insertedLines.join("\n") + "\n");
+    expect(inserted).toHaveLength(2001);
+    expect(inserted.filter((l) => l.type !== "context")).toEqual([{ type: "add", text: "" }]);
+    expect(inserted[1000]).toEqual({ type: "add", text: "" });
+
+    const deleted = diffLines(insertedLines.join("\n") + "\n", origLines.join("\n") + "\n");
+    expect(deleted).toHaveLength(2001);
+    expect(deleted.filter((l) => l.type !== "context")).toEqual([{ type: "remove", text: "" }]);
+    expect(deleted[1000]).toEqual({ type: "remove", text: "" });
+
+    // Prefix/suffix must not overlap on repeated identical lines
+    expect(diffLines("\n\n", "\n")).toEqual([
+      { type: "context", text: "" },
+      { type: "remove", text: "" },
+    ]);
+    expect(diffLines("\n", "\n\n")).toEqual([
+      { type: "context", text: "" },
+      { type: "add", text: "" },
+    ]);
+  });
+
+  it("preserves common prefix and suffix when the middle range exceeds MAX_LCS_CELLS", () => {
+    const origLines = Array.from({ length: 2000 }, (_, i) => `line ${i + 1}`);
+    const propLines = [...origLines];
+    // 100-line shared prefix, 100-line shared suffix, 1,800-line middle (1800*1800 = 3,240,000 > 2,000,000)
+    propLines[100] = "line 101 modified";
+    propLines[1899] = "line 1900 modified";
+
+    const out = diffLines(origLines.join("\n") + "\n", propLines.join("\n") + "\n");
+
+    expect(out).toHaveLength(100 + 1800 + 1800 + 100);
+    expect(out.slice(0, 100).every((l) => l.type === "context")).toBe(true);
+    expect(out[99]).toEqual({ type: "context", text: "line 100" });
+    expect(out[100]).toEqual({ type: "remove", text: "line 101" });
+    expect(out[1899]).toEqual({ type: "remove", text: "line 1900" });
+    expect(out[1900]).toEqual({ type: "add", text: "line 101 modified" });
+    expect(out[3699]).toEqual({ type: "add", text: "line 1900 modified" });
+    expect(out[3700]).toEqual({ type: "context", text: "line 1901" });
+    expect(out.slice(3700).every((l) => l.type === "context")).toBe(true);
+  });
+
+  it("falls back to full replacement when both first and last lines change in a 2,000-line file", () => {
+    const origLines = Array.from({ length: 2000 }, (_, i) => `line ${i + 1}`);
+    const propLines = [...origLines];
+    propLines[0] = "line 1 modified";
+    propLines[1999] = "line 2000 modified";
+
+    const out = diffLines(origLines.join("\n") + "\n", propLines.join("\n") + "\n");
+
+    expect(out).toHaveLength(4000);
+    expect(out[0]).toEqual({ type: "remove", text: "line 1" });
+    expect(out[1999]).toEqual({ type: "remove", text: "line 2000" });
+    expect(out[2000]).toEqual({ type: "add", text: "line 1 modified" });
+    expect(out[3999]).toEqual({ type: "add", text: "line 2000 modified" });
   });
 });
 
@@ -219,6 +340,86 @@ describe("createUnifiedDiff", () => {
     const hunkLine = out.split("\n").find((l) => l.startsWith("@@")) ?? "";
     // Old file had 1 line starting at line 1, new file has 1 line starting at line 1
     expect(hunkLine).toBe("@@ -1 +1 @@");
+  });
+
+  it("returns empty string for identical 2,000-line files", () => {
+    const text = Array.from({ length: 2000 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+    expect(createUnifiedDiff(text, text, "big.txt")).toBe("");
+  });
+
+  it("emits a single minimal hunk with accurate line numbers for a 1-line edit in a 2,000-line file", () => {
+    const origLines = Array.from({ length: 2000 }, (_, i) => `line ${i + 1}`);
+    const propLines = [...origLines];
+    propLines[999] = "line 1000 modified";
+
+    const out = createUnifiedDiff(
+      origLines.join("\n") + "\n",
+      propLines.join("\n") + "\n",
+      "big.txt"
+    );
+
+    expect(out).toBe(
+      [
+        "--- a/big.txt",
+        "+++ b/big.txt",
+        "@@ -997,7 +997,7 @@",
+        " line 997",
+        " line 998",
+        " line 999",
+        "-line 1000",
+        "+line 1000 modified",
+        " line 1001",
+        " line 1002",
+        " line 1003",
+        "",
+      ].join("\n")
+    );
+  });
+
+  it("emits accurate hunk ranges for first-line and last-line edits in a 2,000-line file", () => {
+    const origLines = Array.from({ length: 2000 }, (_, i) => `line ${i + 1}`);
+
+    const firstChanged = [...origLines];
+    firstChanged[0] = "line 1 modified";
+    const firstDiff = createUnifiedDiff(
+      origLines.join("\n") + "\n",
+      firstChanged.join("\n") + "\n",
+      "big.txt"
+    );
+    expect(firstDiff).toBe(
+      [
+        "--- a/big.txt",
+        "+++ b/big.txt",
+        "@@ -1,4 +1,4 @@",
+        "-line 1",
+        "+line 1 modified",
+        " line 2",
+        " line 3",
+        " line 4",
+        "",
+      ].join("\n")
+    );
+
+    const lastChanged = [...origLines];
+    lastChanged[1999] = "line 2000 modified";
+    const lastDiff = createUnifiedDiff(
+      origLines.join("\n") + "\n",
+      lastChanged.join("\n") + "\n",
+      "big.txt"
+    );
+    expect(lastDiff).toBe(
+      [
+        "--- a/big.txt",
+        "+++ b/big.txt",
+        "@@ -1997,4 +1997,4 @@",
+        " line 1997",
+        " line 1998",
+        " line 1999",
+        "-line 2000",
+        "+line 2000 modified",
+        "",
+      ].join("\n")
+    );
   });
 });
 
