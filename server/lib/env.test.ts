@@ -111,4 +111,32 @@ describe(".env の読み取り結果とログ (項目8)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("読み取りエラーログに生の絶対ホームパスを漏らさない (項目8)", () => {
+    const withCode = formatDotEnvStatusLog(
+      {
+        status: "error",
+        values: {},
+        code: "EACCES",
+        message: "EACCES: permission denied, open '/home/secret-user/repo/.env'",
+      },
+      "~/repo/.env"
+    );
+    expect(withCode.level).toBe("warn");
+    expect(withCode.message).toContain("EACCES");
+    expect(withCode.message).toContain("~/repo/.env");
+    expect(withCode.message).not.toContain("/home/secret-user");
+
+    const withoutCode = formatDotEnvStatusLog(
+      {
+        status: "error",
+        values: {},
+        message: "failed to read '/home/secret-user/repo/.env'",
+      },
+      "~/repo/.env",
+      "/home/secret-user/repo/.env"
+    );
+    expect(withoutCode.level).toBe("warn");
+    expect(withoutCode.message).not.toContain("/home/secret-user");
+  });
 });

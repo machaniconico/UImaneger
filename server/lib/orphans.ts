@@ -13,6 +13,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -24,6 +25,7 @@ export interface ProcessIdentity {
   startTime: string;
   cmdline: string;
   pgid?: number;
+  exe?: string;
 }
 
 export type ProcessProbe =
@@ -42,6 +44,7 @@ interface OrphanRecord {
 export interface OrphanDeps {
   dir?: string;
   selfPid?: number;
+  platform?: NodeJS.Platform;
   readIdentity?: (pid: number) => ProcessIdentity | null;
   probeProcess?: (pid: number) => ProcessProbe;
   kill?: (pid: number, pgid: number) => void;
@@ -49,7 +52,7 @@ export interface OrphanDeps {
 }
 
 const PREFIX = "uim-child-";
-const supported = () => process.platform !== "win32";
+const supported = (platform: NodeJS.Platform = process.platform) => platform !== "win32";
 
 function defaultOrphanDir(): string {
   const uid = typeof process.getuid === "function" ? process.getuid() : "user";
@@ -96,7 +99,13 @@ export function probeProcess(pid: number): ProcessProbe {
         return { status: "unknown" };
       }
       const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
-      return { status: "alive", identity: { startTime, cmdline, pgid: pgidNum } };
+      let exe: string | undefined;
+      try {
+        exe = readlinkSync(`/proc/${pid}/exe`);
+      } catch {
+        // 読めない場合は cmdline 照合にフォールバック
+      }
+      return { status: "alive", identity: { startTime, cmdline, pgid: pgidNum, exe } };
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ESRCH") return { status: "dead" };
@@ -116,9 +125,13 @@ export function probeProcess(pid: number): ProcessProbe {
   };
   const startTime = ps("lstart");
   const cmdline = ps("command");
+  const comm = ps("comm");
   const pgidNum = Number(ps("pgid"));
-  if (startTime && cmdline && Number.isInteger(pgidNum) && pgidNum > 0) {
-    return { status: "alive", identity: { startTime, cmdline, pgid: pgidNum } };
+  if (startTime && (cmdline || comm) && Number.isInteger(pgidNum) && pgidNum > 0) {
+    return {
+      status: "alive",
+      identity: { startTime, cmdline, pgid: pgidNum, exe: comm || undefined },
+    };
   }
   try {
     process.kill(pid, 0);
@@ -156,14 +169,18 @@ function recordPath(dir: string, serverPid: number, pid: number): string {
 }
 
 function identityMatches(live: ProcessIdentity, expected: ProcessIdentity, pid: number): boolean {
-  if (live.startTime !== expected.startTime || live.cmdline !== expected.cmdline) return false;
+  if (live.startTime !== expected.startTime) return false;
   if (live.pgid !== undefined && live.pgid !== pid) return false;
-  return true;
+  // Linux の /proc/<pid>/exe (macOS の comm) が双方で取れていれば process.title による cmdline 変化を許容する。
+  if (expected.exe && live.exe) {
+    return live.exe === expected.exe;
+  }
+  return live.cmdline === expected.cmdline;
 }
 
 /** detached で起動した子(プロセスグループ先頭)を記録する。 */
 export function recordChild(pid: number, deps: OrphanDeps = {}): void {
-  if (!supported() || !Number.isInteger(pid) || pid <= 0) return;
+  if (!supported(deps.platform) || !Number.isInteger(pid) || pid <= 0) return;
   const dir = deps.dir ?? defaultOrphanDir();
   if (!ensureSecureDir(dir, true)) return;
   const serverPid = deps.selfPid ?? process.pid;
@@ -205,6 +222,7 @@ export function recordChild(pid: number, deps: OrphanDeps = {}): void {
 }
 
 export function removeChildRecord(pid: number, deps: OrphanDeps = {}): void {
+  if (!supported(deps.platform)) return;
   const dir = deps.dir ?? defaultOrphanDir();
   if (!ensureSecureDir(dir, false)) return;
   try {
@@ -217,7 +235,7 @@ export function removeChildRecord(pid: number, deps: OrphanDeps = {}): void {
 /** 前回起動の孤児を、親の終了と識別情報の一致が確認できたものに限って kill する。 */
 export function reapOrphanedChildren(deps: OrphanDeps = {}): { killed: number[] } {
   const killed: number[] = [];
-  if (!supported()) return { killed };
+  if (!supported(deps.platform)) return { killed };
   const dir = deps.dir ?? defaultOrphanDir();
   if (!ensureSecureDir(dir, false)) return { killed };
   const selfPid = deps.selfPid ?? process.pid;

@@ -1,6 +1,7 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { formatDiagnosticValue, parsePort } from "./dotenv.ts";
+import { isProduction } from "./env.ts";
 import {
   isLoopbackAddress,
   isLoopbackBindHost,
@@ -34,7 +35,8 @@ export function formatHostForUrl(host: string): string {
 
 /** 起動時の設定を一括検証する。副作用なし。 */
 export function validateStartupConfig(
-  source: NodeJS.ProcessEnv = process.env
+  source: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv
 ): StartupConfigReport {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -52,7 +54,12 @@ export function validateStartupConfig(
     }
   }
   const sp = ports.UIM_SERVER_PORT;
-  if (sp !== null && sp === ports.UIM_CLIENT_PORT) {
+  // 本番モード(--production / NODE_ENV=production)は単一リスナで UIM_CLIENT_PORT を使わないため衝突検査は開発時のみ。
+  if (
+    !isProduction({}, argv, source.NODE_ENV) &&
+    sp !== null &&
+    sp === ports.UIM_CLIENT_PORT
+  ) {
     errors.push(
       `[UImaneger] UIM_SERVER_PORT と UIM_CLIENT_PORT が同じ値(${sp})です。別のポートを指定してください。`
     );

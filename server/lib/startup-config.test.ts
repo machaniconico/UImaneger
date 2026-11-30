@@ -5,8 +5,10 @@ import {
   formatHostForUrl,
   resolveBindHost,
 } from "./startup-config.ts";
+import { isLoopbackAddress, isLoopbackBindHost } from "./bind-host.ts";
 
-const v = (e: Record<string, string>) => validateStartupConfig(e as NodeJS.ProcessEnv);
+const v = (e: Record<string, string>, argv: readonly string[] = []) =>
+  validateStartupConfig(e as NodeJS.ProcessEnv, argv);
 
 describe("validateStartupConfig", () => {
   it("既定値はエラーなし", () => {
@@ -23,6 +25,11 @@ describe("validateStartupConfig", () => {
   });
   it("既定ポートとの衝突も検出する", () => {
     expect(v({ UIM_SERVER_PORT: "5173" }).errors).toHaveLength(1);
+  });
+  it("本番モード(--production / NODE_ENV=production)では UIM_SERVER_PORT と UIM_CLIENT_PORT の衝突をチェックしない (項目5)", () => {
+    expect(v({ UIM_SERVER_PORT: "5173", NODE_ENV: "production" }).errors).toEqual([]);
+    expect(v({ UIM_SERVER_PORT: "5173" }, ["node", "server/index.ts", "--production"]).errors).toEqual([]);
+    expect(v({ UIM_SERVER_PORT: "6000", UIM_CLIENT_PORT: "6000", NODE_ENV: "production" }).errors).toEqual([]);
   });
   it("ループバック以外は ALLOW_REMOTE なしでエラー、ありなら警告", () => {
     expect(v({ UIM_HOST: "192.168.1.5" }).errors[0]).toMatch(/UIM_ALLOW_REMOTE=1/);
@@ -71,6 +78,29 @@ describe("formatHostForUrl (項目6)", () => {
     expect(formatHostForUrl("::1")).toBe("[::1]");
     expect(formatHostForUrl("127.0.0.1")).toBe("127.0.0.1");
     expect(formatHostForUrl("0.0.0.0")).toBe("0.0.0.0");
+  });
+});
+
+describe("IPv6 等価ループバック表記の判定 (項目6)", () => {
+  it("::0001 / 0::1 / ::ffff:7f00:1 / ::ffff:127.0.0.1 をループバックと判定する", () => {
+    for (const addr of [
+      "::1",
+      "::0001",
+      "0::1",
+      "0:0:0:0:0:0:0:0001",
+      "::ffff:7f00:1",
+      "::ffff:7f00:0001",
+      "::ffff:7f01:0203",
+      "::ffff:127.0.0.1",
+      "::ffff:127.1.2.3",
+      "0:0:0:0:0:ffff:127.0.0.1",
+    ]) {
+      expect(isLoopbackAddress(addr), addr).toBe(true);
+      expect(isLoopbackBindHost(addr), addr).toBe(true);
+    }
+    for (const addr of ["::", "::2", "::ffff:192.168.1.1", "::ffff:7e00:1", "::ffff:8000:1"]) {
+      expect(isLoopbackAddress(addr), addr).toBe(false);
+    }
   });
 });
 

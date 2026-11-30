@@ -46,7 +46,7 @@ const server = serve(
     // ホーム配下は ~ に置き換えて出す(ユーザー名をログに残さない)
     const home = homedir();
     const shown = dotenvPath.startsWith(home) ? `~${dotenvPath.slice(home.length)}` : dotenvPath;
-    const dotenvLog = formatDotEnvStatusLog(dotenvResult, shown);
+    const dotenvLog = formatDotEnvStatusLog(dotenvResult, shown, dotenvPath);
     if (dotenvLog.level === "warn") console.warn(dotenvLog.message);
     else console.log(dotenvLog.message);
     const origins = allowedApiOrigins(resolveSecurityPorts());

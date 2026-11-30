@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -31,10 +32,11 @@ export let dotenvLoaded = false;
 /** .env の実際の読み取り結果(loaded / missing / error)。 */
 export let dotenvResult: DotEnvReadResult = { status: "missing", values: {} };
 
-/** .env の読み取り結果を 1 行の起動ログ/警告に整形する。 */
+/** .env の読み取り結果を 1 行の起動ログ/警告に整形する。生の絶対ホームパスは出さない。 */
 export function formatDotEnvStatusLog(
   result: DotEnvReadResult,
-  shownPath: string
+  shownPath: string,
+  rawPath: string = dotenvPath
 ): { level: "log" | "warn"; message: string } {
   const safePath = formatDiagnosticValue(shownPath);
   if (result.status === "loaded") {
@@ -46,7 +48,17 @@ export function formatDotEnvStatusLog(
       message: `[UImaneger] .env は見つかりません(探した場所: ${safePath})`,
     };
   }
-  const detail = formatDiagnosticValue(result.code ? `${result.code}: ${result.message}` : result.message);
+  // エラーコードがある場合はコードのみ出し、Node の生メッセージに含まれる絶対パスを漏らさない。
+  let detail: string;
+  if (result.code) {
+    detail = formatDiagnosticValue(result.code);
+  } else {
+    const home = homedir();
+    let sanitized = result.message;
+    if (rawPath) sanitized = sanitized.replaceAll(rawPath, shownPath);
+    if (home) sanitized = sanitized.replaceAll(home, "~");
+    detail = formatDiagnosticValue(sanitized);
+  }
   return {
     level: "warn",
     message: `[UImaneger] 警告: .env を読み込めませんでした(${detail}): ${safePath}`,

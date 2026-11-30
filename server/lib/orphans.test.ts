@@ -48,7 +48,29 @@ function fakeDeps(live: Record<number, ProcessIdentity | null>) {
 }
 const records = () => readdirSync(dir).filter((f) => f.startsWith("uim-child-"));
 
-describe("孤児 dev server の掃除", () => {
+describe("Windows での no-op 挙動 (項目1)", () => {
+  it("win32 では記録も掃除も行わない", () => {
+    const killed: number[] = [];
+    recordChild(500, {
+      dir,
+      selfPid: 400,
+      platform: "win32",
+      readIdentity: () => ID,
+    });
+    expect(records()).toEqual([]);
+    const r = reapOrphanedChildren({
+      dir,
+      selfPid: 1,
+      platform: "win32",
+      readIdentity: () => ID,
+      kill: (pid) => void killed.push(pid),
+    });
+    expect(r.killed).toEqual([]);
+    expect(killed).toEqual([]);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("孤児 dev server の掃除", () => {
   it("記録どおりのプロセスなら kill して記録を消す", () => {
     const f = fakeDeps({ 500: ID });
     recordChild(500, {
@@ -333,6 +355,60 @@ describe.skipIf(process.platform === "win32")("実プロセスでの確認", () 
       expect(records()).toHaveLength(2);
     } finally {
       for (const target of pids) {
+        try {
+          process.kill(-target, "SIGKILL");
+        } catch {
+          // 既に終了
+        }
+      }
+    }
+  });
+
+  it("起動後に process.title を書き換える子プロセスでも孤児として回収できる (項目4)", async () => {
+    const parent = spawnSleeper();
+    // 起動後に process.title を書き換えて待機する子プロセス(npm 相当)
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        'console.log("READY"); setTimeout(() => { process.title = "rewritten-npm-title"; console.log("RENAMED"); }, 50); setInterval(() => {}, 1000);',
+      ],
+      { detached: true, stdio: ["ignore", "pipe", "ignore"] }
+    );
+    child.unref();
+    const parentPid = parent.pid!;
+    const childPid = child.pid!;
+    try {
+      let stdout = "";
+      await new Promise<void>((res) => {
+        child.stdout!.on("data", (d) => {
+          stdout += d.toString();
+          if (stdout.includes("READY")) res();
+        });
+      });
+      // title 書き換え前に記録
+      recordChild(childPid, { dir, selfPid: parentPid });
+
+      // title 書き換え完了を待つ
+      if (!stdout.includes("RENAMED")) {
+        await new Promise<void>((res) => {
+          child.stdout!.on("data", (d) => {
+            stdout += d.toString();
+            if (stdout.includes("RENAMED")) res();
+          });
+        });
+      }
+
+      // 親を SIGKILL で終了させる
+      process.kill(-parentPid, "SIGKILL");
+      await new Promise((r) => parent.on("exit", r));
+
+      const r = reapOrphanedChildren({ dir, selfPid: process.pid, warn: () => {} });
+      expect(r.killed).toEqual([childPid]);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(readProcessIdentity(childPid)).toBeNull();
+    } finally {
+      for (const target of [parentPid, childPid]) {
         try {
           process.kill(-target, "SIGKILL");
         } catch {

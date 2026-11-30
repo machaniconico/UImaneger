@@ -11,18 +11,36 @@ const repoRoot = resolve(fileURLToPath(import.meta.url), "../..");
 
 interface Result {
   code: number | null;
+  ready: boolean;
   out: string;
 }
+
+// リポジトリ直下の .env に開発者が UIM_ALLOW_REMOTE=1 や UIM_WORKSPACES_DIR 等を書いていても
+// env.ts の `if (process.env[key] === undefined)` で注入されないよう、関連キーを空文字で隔離する。
+const ISOLATED_ENV_DEFAULTS: Record<string, string> = {
+  UIM_HOST: "",
+  UIM_SERVER_PORT: "",
+  UIM_CLIENT_PORT: "",
+  UIM_ALLOW_REMOTE: "",
+  UIM_WORKSPACES_DIR: "",
+  UIM_EDIT_MODEL: "",
+  ANTHROPIC_API_KEY: "",
+  NODE_ENV: "",
+};
 
 function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(base)) {
     if (key.startsWith("UIM_") || key === "ANTHROPIC_API_KEY") delete base[key];
   }
-  return { ...base, ...extra };
+  return { ...base, ...ISOLATED_ENV_DEFAULTS, ...extra };
 }
 
-/** 終了を待つか、waitFor が出力に現れた時点で(必要なら onReady 実行後に) kill して結果を返す。 */
+/**
+ * 終了を待つか、waitFor が出力に現れた時点で(必要なら onReady 実行後に) teardown する。
+ * Windows では SIGTERM が強制終了になり exit code が非 0 になり得るため、
+ * 起動成功判定 (ready) と teardown の終了コード (code) を分離して返す。
+ */
 function run(
   extra: Record<string, string>,
   waitFor?: RegExp,
@@ -36,20 +54,19 @@ function run(
     });
     let out = "";
     let done = false;
-    let readyTriggered = false;
+    let ready = false;
     const finish = (code: number | null) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolveRun({ code, out });
+      resolveRun({ code, ready, out });
     };
     const onData = (d: Buffer) => {
       out += d.toString();
-      if (waitFor && !readyTriggered && waitFor.test(out)) {
-        readyTriggered = true;
+      if (waitFor && !ready && waitFor.test(out)) {
+        ready = true;
         Promise.resolve(onReady?.())
           .then(() => {
-            child.once("exit", () => finish(0));
             child.kill("SIGTERM");
           })
           .catch((err) => {
@@ -148,6 +165,7 @@ describe("ループバック以外への bind", () => {
         status = res.status;
       }
     );
+    expect(r.ready).toBe(true);
     expect(r.out).toMatch(/警告.*認証/);
     expect(status).toBe(200);
   }, 30_000);
@@ -158,7 +176,7 @@ describe("ループバック以外への bind", () => {
       { UIM_HOST: "[::1]", UIM_SERVER_PORT: String(port) },
       /listening/
     );
-    expect(r.code).toBe(0);
+    expect(r.ready).toBe(true);
     expect(r.out).toContain(`http://[::1]:${port}`);
   }, 30_000);
 });
@@ -169,6 +187,7 @@ describe("ANTHROPIC_API_KEY プレースホルダ", () => {
       { ANTHROPIC_API_KEY: "sk-ant-xxxxxxxx", UIM_SERVER_PORT: String(await freePort()) },
       /listening[\s\S]*ANTHROPIC_API_KEY 未設定|ANTHROPIC_API_KEY 未設定[\s\S]*listening/
     );
+    expect(r.ready).toBe(true);
     expect(r.out).toMatch(/ANTHROPIC_API_KEY 未設定/);
   }, 30_000);
 });
@@ -177,6 +196,7 @@ describe(".env の解決", () => {
   it("リポジトリ外の cwd から起動しても .env のパスはリポジトリ直下", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "uim-cwd-"));
     try {
+      const envModuleUrl = pathToFileURL(join(repoRoot, "server/lib/env.ts")).href;
       const r = await new Promise<string>((res) => {
         const c = spawn(
           process.execPath,
@@ -184,7 +204,7 @@ describe(".env の解決", () => {
             "--import",
             pathToFileURL(join(repoRoot, "node_modules/tsx/dist/loader.mjs")).href,
             "-e",
-            `import(${JSON.stringify(join(repoRoot, "server/lib/env.ts"))}).then(m=>console.log(JSON.stringify({p:m.dotenvPath,w:m.env.workspacesDir})))`,
+            `import(${JSON.stringify(envModuleUrl)}).then(m=>console.log(JSON.stringify({p:m.dotenvPath,w:m.env.workspacesDir})))`,
           ],
           { cwd, env: childEnv({}) }
         );
