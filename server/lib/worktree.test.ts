@@ -256,8 +256,9 @@ describe("prepareBefore / cleanup", () => {
 
   it("removes a partially-created snapshot dir when cpSync fails", async () => {
     const root = mkdtempSync(join(tmpdir(), "uim-cpfail-root-"));
+    const ownSnapPrefix = `uim-snap-${process.pid}-`;
     const before = new Set(
-      readdirSync(tmpdir()).filter((entry) => /^uim-snap-/.test(entry))
+      readdirSync(tmpdir()).filter((entry) => entry.startsWith(ownSnapPrefix))
     );
     try {
       writeFileSync(join(root, "file.txt"), "hello");
@@ -283,7 +284,7 @@ describe("prepareBefore / cleanup", () => {
       });
 
       const leaked = readdirSync(tmpdir()).filter(
-        (entry) => /^uim-snap-/.test(entry) && !before.has(entry)
+        (entry) => entry.startsWith(ownSnapPrefix) && !before.has(entry)
       );
       expect(leaked).toEqual([]);
     } finally {
@@ -615,8 +616,9 @@ describe("prepareBefore / cleanup", () => {
 
   it("degrades to none and cleans up temp dir when snapshot exceeds maxFiles limit", async () => {
     const root = mkdtempSync(join(tmpdir(), "uim-snap-maxfiles-"));
+    const ownSnapPrefix = `uim-snap-${process.pid}-`;
     const before = new Set(
-      readdirSync(tmpdir()).filter((entry) => /^uim-snap-/.test(entry))
+      readdirSync(tmpdir()).filter((entry) => entry.startsWith(ownSnapPrefix))
     );
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -635,7 +637,7 @@ describe("prepareBefore / cleanup", () => {
       expect(warnSpy).toHaveBeenCalled();
 
       const leaked = readdirSync(tmpdir()).filter(
-        (entry) => /^uim-snap-/.test(entry) && !before.has(entry)
+        (entry) => entry.startsWith(ownSnapPrefix) && !before.has(entry)
       );
       expect(leaked).toEqual([]);
     } finally {
@@ -646,8 +648,9 @@ describe("prepareBefore / cleanup", () => {
 
   it("degrades to none and cleans up temp dir when snapshot exceeds maxBytes limit", async () => {
     const root = mkdtempSync(join(tmpdir(), "uim-snap-maxbytes-"));
+    const ownSnapPrefix = `uim-snap-${process.pid}-`;
     const before = new Set(
-      readdirSync(tmpdir()).filter((entry) => /^uim-snap-/.test(entry))
+      readdirSync(tmpdir()).filter((entry) => entry.startsWith(ownSnapPrefix))
     );
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -666,7 +669,7 @@ describe("prepareBefore / cleanup", () => {
       expect(warnSpy).toHaveBeenCalled();
 
       const leaked = readdirSync(tmpdir()).filter(
-        (entry) => /^uim-snap-/.test(entry) && !before.has(entry)
+        (entry) => entry.startsWith(ownSnapPrefix) && !before.has(entry)
       );
       expect(leaked).toEqual([]);
     } finally {
@@ -677,8 +680,9 @@ describe("prepareBefore / cleanup", () => {
 
   it("degrades to none and cleans up temp dir when snapshot exceeds maxFiles with empty directories", async () => {
     const root = mkdtempSync(join(tmpdir(), "uim-snap-emptydirs-"));
+    const ownSnapPrefix = `uim-snap-${process.pid}-`;
     const before = new Set(
-      readdirSync(tmpdir()).filter((entry) => /^uim-snap-/.test(entry))
+      readdirSync(tmpdir()).filter((entry) => entry.startsWith(ownSnapPrefix))
     );
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -697,7 +701,7 @@ describe("prepareBefore / cleanup", () => {
       expect(warnSpy).toHaveBeenCalled();
 
       const leaked = readdirSync(tmpdir()).filter(
-        (entry) => /^uim-snap-/.test(entry) && !before.has(entry)
+        (entry) => entry.startsWith(ownSnapPrefix) && !before.has(entry)
       );
       expect(leaked).toEqual([]);
     } finally {
