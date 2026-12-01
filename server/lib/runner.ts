@@ -65,6 +65,10 @@ export interface ProjectFacts {
   hasPhoenix?: boolean;
   hasTrunk?: boolean;
   hasRustWeb?: boolean;
+  hasDenoConfig?: boolean;
+  hasFresh?: boolean;
+  denoTask?: "dev" | "start";
+  denoTaskCommand?: string;
 }
 
 const STATIC_SERVER_PATH = fileURLToPath(
@@ -223,6 +227,27 @@ export function detectRunnerFromFacts(
       knownPort: true,
     };
   }
+  const denoPlan = (framework: "Fresh" | "Deno"): RunnerPlan => {
+    const task = facts.denoTask!;
+    const tokens = (facts.denoTaskCommand ?? "").trim().split(/\s+/);
+    const hasPortFlag = tokens.some(
+      (t) => t === "--port" || t.startsWith("--port=") || t === "-p" || t.startsWith("-p=")
+    );
+    const isDenoServeWithoutPort =
+      tokens[0] === "deno" && tokens[1] === "serve" && !hasPortFlag;
+    return {
+      framework,
+      command: "deno",
+      args: isDenoServeWithoutPort
+        ? ["task", task, "--port", String(port)]
+        : ["task", task],
+      knownPort: isDenoServeWithoutPort,
+      env: { PORT: String(port) },
+    };
+  };
+  if (facts.hasFresh && facts.denoTask) {
+    return denoPlan("Fresh");
+  }
 
   if (facts.hasPackageJson) {
     const deps: Record<string, string> = {
@@ -302,6 +327,50 @@ export function detectRunnerFromFacts(
         knownPort: true,
       };
     }
+    if (deps["@solidjs/start"]) {
+      return {
+        framework: "SolidStart",
+        ...binaryPlan("vinxi", ["dev", "--port", String(port)]),
+        knownPort: true,
+      };
+    }
+    if (deps["@builder.io/qwik-city"]) {
+      if (devScript) return scriptPlan("Qwik");
+      return {
+        framework: "Qwik",
+        ...binaryPlan("vite", ["--mode", "ssr", "--port", String(port), "--strictPort"]),
+        knownPort: true,
+      };
+    }
+    if (deps["@builder.io/qwik"] && deps.vite) {
+      return {
+        framework: "Qwik",
+        ...binaryPlan("vite", ["--port", String(port), "--strictPort"]),
+        knownPort: true,
+      };
+    }
+    if (deps["@docusaurus/core"]) {
+      return {
+        framework: "Docusaurus",
+        ...binaryPlan("docusaurus", ["start", "--port", String(port), "--no-open"]),
+        knownPort: true,
+      };
+    }
+    if (deps["@11ty/eleventy"]) {
+      if (devScript) return scriptPlan("Eleventy");
+      return {
+        framework: "Eleventy",
+        ...binaryPlan("eleventy", ["--serve", `--port=${port}`]),
+        knownPort: true,
+      };
+    }
+    if (deps.gatsby) {
+      return {
+        framework: "Gatsby",
+        ...binaryPlan("gatsby", ["develop", "-p", String(port), "-H", "127.0.0.1"]),
+        knownPort: true,
+      };
+    }
     if (deps.vite || /(?<![\w-])vite(?![\w-])/.test(devScript)) {
       return {
         framework: "Vite",
@@ -339,6 +408,11 @@ export function detectRunnerFromFacts(
     }
   }
 
+  // package.json に起動可能な Node FW/script が無い場合も Deno task へフォールバックする。
+  if (facts.hasDenoConfig && facts.denoTask) {
+    return denoPlan("Deno");
+  }
+
   // 静的サイト (index.html → 同梱 read-only server)
   if (facts.hasIndexHtml) {
     return {
@@ -362,6 +436,121 @@ function readPkg(root: string): any | null {
   } catch {
     return null;
   }
+}
+
+/** 文字列リテラル内の // や /* を壊さずに JSONC のコメントと末尾カンマを除去する。 */
+function stripJsonc(input: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    const next = input[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < input.length && input[i] !== "\n") i++;
+      if (i < input.length) out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) {
+        if (input[i] === "\n") out += "\n";
+        i++;
+      }
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+function parseDenoTaskSpec(value: unknown): { defined: boolean; command?: string } {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? { defined: true, command: trimmed } : { defined: false };
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    const command =
+      typeof obj.command === "string" && obj.command.trim().length > 0
+        ? obj.command.trim()
+        : undefined;
+    const hasDeps =
+      Array.isArray(obj.dependencies) &&
+      obj.dependencies.some((d) => typeof d === "string" && d.trim().length > 0);
+    if (command || hasDeps) return { defined: true, command };
+  }
+  return { defined: false };
+}
+
+function readDenoConfig(root: string): {
+  hasDenoConfig: boolean;
+  hasFresh: boolean;
+  denoTask?: "dev" | "start";
+  denoTaskCommand?: string;
+} {
+  let raw = "";
+  for (const name of ["deno.json", "deno.jsonc"]) {
+    const content = readProjectText(root, name);
+    if (content) {
+      raw = content;
+      break;
+    }
+  }
+  if (!raw) return { hasDenoConfig: false, hasFresh: false };
+
+  let parsed: any = null;
+  try {
+    parsed = JSON.parse(stripJsonc(raw));
+  } catch {
+    return { hasDenoConfig: true, hasFresh: false };
+  }
+  const tasks =
+    parsed && typeof parsed.tasks === "object" && parsed.tasks !== null
+      ? (parsed.tasks as Record<string, unknown>)
+      : {};
+  const devSpec = parseDenoTaskSpec(tasks.dev);
+  const startSpec = parseDenoTaskSpec(tasks.start);
+  const denoTask: "dev" | "start" | undefined = devSpec.defined
+    ? "dev"
+    : startSpec.defined
+      ? "start"
+      : undefined;
+  const denoTaskCommand = devSpec.defined ? devSpec.command : startSpec.command;
+
+  const imports =
+    parsed && typeof parsed.imports === "object" && parsed.imports !== null
+      ? (parsed.imports as Record<string, unknown>)
+      : {};
+  const hasFreshImport = Object.entries(imports).some(
+    ([k, v]) =>
+      k === "$fresh/" ||
+      k === "fresh" ||
+      (typeof v === "string" && /(?:deno\.land\/x\/fresh\b|jsr:@fresh\/)/i.test(v))
+  );
+  const hasFresh =
+    hasFreshImport ||
+    hasAnyConfig(root, ["fresh.config.ts", "fresh.config.js", "fresh.config.mjs"]);
+
+  return { hasDenoConfig: true, hasFresh, denoTask, denoTaskCommand };
 }
 
 function hasAnyConfig(root: string, names: string[]): boolean {
@@ -747,6 +936,7 @@ export function readFacts(root: string): ProjectFacts {
   ].join("\n");
   const mix = readProjectText(root, "mix.exs");
   const cargoToml = readProjectText(root, "Cargo.toml");
+  const deno = readDenoConfig(root);
   const managePy = readProjectText(root, "manage.py");
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
@@ -831,6 +1021,10 @@ export function readFacts(root: string): ProjectFacts {
       Boolean(cargoToml) &&
       hasUnambiguousRustBin(root, cargoToml) &&
       hasRustWebDependency(cargoToml),
+    hasDenoConfig: deno.hasDenoConfig,
+    hasFresh: deno.hasFresh,
+    denoTask: deno.denoTask,
+    denoTaskCommand: deno.denoTaskCommand,
   };
 }
 

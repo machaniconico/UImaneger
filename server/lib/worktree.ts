@@ -78,6 +78,11 @@ const SKIP_DIRS = new Set([
   "vendor",
   ".nuxt",
   ".svelte-kit",
+  ".docusaurus",
+  ".vinxi",
+  ".output",
+  "_site",
+  ".deno",
   "__pycache__",
 ]);
 

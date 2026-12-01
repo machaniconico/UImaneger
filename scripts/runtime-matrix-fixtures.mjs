@@ -14,10 +14,10 @@ async function writeFiles(root, files) {
 const react = { react: "19.2.3", "react-dom": "19.2.3" };
 const react18 = { react: "18.3.1", "react-dom": "18.3.1" };
 
-function nodeApp(name, framework, dependencies, files, { scripts, checkPath } = {}) {
+function nodeApp(name, framework, dependencies, files, { scripts, checkPath, runtime = "node" } = {}) {
   const installDependencies = Object.keys(dependencies).length > 0;
   return {
-    name, framework, runtime: "node", checkPath,
+    name, framework, runtime, checkPath,
     tools: scripts || installDependencies ? ["node", "npm"] : ["node"],
     async prepare({ root, marker, run, platform = process.platform }) {
       await writeFiles(root, {
@@ -177,6 +177,38 @@ createRoot(document.getElementById('root')).render(<p>${marker}</p>);
 `,
     ".browserslistrc": "defaults\n",
   }), { checkPath: "/static/js/bundle.js" }),
+  nodeApp("Eleventy", "Eleventy", { "@11ty/eleventy": "3.1.2" }, (marker) => ({
+    "index.html": `<!doctype html><p>${marker}</p>`,
+  }), { runtime: "node-extra" }),
+  nodeApp("Docusaurus", "Docusaurus", {
+    ...react18, "@docusaurus/core": "3.10.2", "@docusaurus/preset-classic": "3.10.2",
+  }, (marker) => ({
+    "docusaurus.config.js": `module.exports = {
+  title: '${marker}',
+  url: 'http://127.0.0.1',
+  baseUrl: '/',
+  presets: [['classic', { docs: false, blog: false }]],
+};
+`,
+    "src/pages/index.js": `import React from 'react';
+export default function Home() { return <p>${marker}</p>; }
+`,
+  }), { runtime: "node-extra" }),
+  {
+    name: "Deno", framework: "Deno", runtime: "deno", tools: ["deno"],
+    prepare: ({ root, marker }) => writeFiles(root, {
+      "deno.json": JSON.stringify({
+        tasks: { dev: "deno run --allow-net --allow-env main.ts" },
+      }),
+      "main.ts": `const port = Number(Deno.env.get("PORT") ?? "8000");
+Deno.serve({ hostname: "127.0.0.1", port }, () =>
+  new Response("<!doctype html><p>${marker}</p>", {
+    headers: { "content-type": "text/html; charset=utf-8" },
+  })
+);
+`,
+    }),
+  },
   {
     name: "Django", framework: "Django", runtime: "python", tools: ["python"],
     async prepare({ root, marker, run, versions }) {
