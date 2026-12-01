@@ -18,10 +18,11 @@
 | 区分 | 対象 | 現在の検証状態 |
 |---|---|---|
 | 実プロセス検証済み | Vite + React の同梱サンプル、静的 HTML、汎用 Node `dev` script | Windows の CI 相当テストで起動と HTTP 応答を確認 |
-| 実プロセス検証済み(CI) | Next.js、Nuxt、React Router、Remix、SvelteKit、Astro、Angular、Vue CLI、Create React App、Vite + React、静的 HTML、汎用 Node `dev` script | Ubuntu / Windows / macOS の runtime matrix で毎 push 実行(初回 PASS: 2026-11-27、commit `469ae1c`) |
+| 実プロセス検証済み(CI) | Next.js、Nuxt、React Router、Remix、SvelteKit、Astro、Eleventy、Docusaurus、Angular、Vue CLI、Create React App、Vite + React、静的 HTML、汎用 Node `dev` script、Deno | Ubuntu / Windows / macOS の runtime matrix で毎 push 実行（Eleventy / Docusaurus / Deno は Ubuntu で実行） |
 | 実プロセス検証済み(CI) | Django、Laravel、PHP (`index.php`)、Go、Spring Boot (Maven/Gradle)、ASP.NET Core | Ubuntu / Windows の runtime matrix で毎 push 実行(Ubuntu 初回 PASS: 2026-11-27、commit `469ae1c`。Windows 初回全 PASS: 2026-11-28、commit `07eae82`)。macOS は Django、Go、Spring Boot も実行 |
-| 実プロセス検証済み(CI) | Rails、Phoenix | Ubuntu の runtime matrix(Ruby 3.4 / Elixir 1.18)で毎 push 実行(初回 PASS: 2026-11-28、commit `9d0975f`)。Windows では未実行 |
-| 手動コマンド | FastAPI/Flask の任意 entrypoint、Rust Web、Java の非 Spring 構成、独自サーバ、複数アプリの monorepo | 「起動設定」でコマンドを指定。`PORT` 環境変数が渡される |
+| 実プロセス検証済み(CI) | Rails、Sinatra、Jekyll、Phoenix | Ubuntu の runtime matrix(Ruby 3.4 / Elixir 1.18)で毎 push 実行。Windows では未実行 |
+| 自動検出(単体検証済み) | SolidStart、Qwik、Gatsby、Fresh、Trunk、Quarkus (Maven/Gradle)、Rack | `runner.test.ts` / `runner-selftest.mjs` で検出・起動プランを検証 |
+| 手動コマンド | 任意エントリの Python/Rust/Java 構成、独自サーバ、複数アプリの monorepo | 「起動設定」でコマンドを指定。`PORT` 環境変数が渡される |
 
 自動判定は誤起動を避けるため、強いマーカーがある構成に限定しています。Go はルートの `package main` と `func main`、PHP は `index.php`、Django は標準的な `manage.py` を確認します。monorepo でルートに起動 script がない場合は、対象アプリのディレクトリをローカルパスとして開いてください。
 
@@ -115,7 +116,7 @@ RUNTIME_MATRIX_REQUIRE=node,python npm run runtime-matrix -- --only=node,python
 npm run --silent runtime-matrix -- --json > runtime-matrix.json
 ```
 
-`--only` と `RUNTIME_MATRIX_REQUIRE` には `node,python,php,go,java,dotnet,ruby,elixir` を指定できます。必要な runtime や CLI が無い構成は理由付きの `SKIP` になり、`RUNTIME_MATRIX_REQUIRE` で指定した構成の `SKIP` は失敗になります。Spring Boot は JDK と Maven / Gradle、ASP.NET Core は .NET 10 SDK を使用します。JSON には Node のトップレベル依存と Django の仮想環境で解決されたパッケージのバージョンを記録します。GitHub Actions の `runtime-matrix` job は OS ごとの JSON を artifact として保存します。
+`--only` と `RUNTIME_MATRIX_REQUIRE` には `node,node-extra,deno,python,php,go,rust,java,dotnet,ruby,elixir,hugo` を指定できます。必要な runtime や CLI が無い構成は理由付きの `SKIP` になり、`RUNTIME_MATRIX_REQUIRE` で指定した構成の `SKIP` は失敗になります。Spring Boot は JDK と Maven / Gradle、ASP.NET Core は .NET 10 SDK を使用します。JSON には Node のトップレベル依存と Django の仮想環境で解決されたパッケージのバージョンを記録します。GitHub Actions の `runtime-matrix` job は OS ごとの JSON を artifact として保存します。
 
 詳細な現在仕様は [SPEC.md](./SPEC.md) を参照してください。
 販売前の未解決ゲートは [COMMERCIAL_READINESS.md](./compliance/COMMERCIAL_READINESS.md)、外部サービスの確認記録は [THIRD_PARTY_SERVICES.md](./compliance/THIRD_PARTY_SERVICES.md) を参照してください。

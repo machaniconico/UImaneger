@@ -383,6 +383,61 @@ describe("readFacts — backend project markers", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("detects Symfony, Quarkus (Maven/Gradle), and Sinatra/Rack projects", () => {
+    const symfonyRoot = mkdtempSync(join(tmpdir(), "uim-symfony-"));
+    const quarkusRoot = mkdtempSync(join(tmpdir(), "uim-quarkus-"));
+    const sinatraRoot = mkdtempSync(join(tmpdir(), "uim-sinatra-"));
+    try {
+      // Symfony requires public/index.php + symfony.lock or symfony/framework-bundle
+      mkdirSync(join(symfonyRoot, "public"), { recursive: true });
+      writeFileSync(join(symfonyRoot, "public", "index.php"), "<?php echo 'hi';");
+      writeFileSync(
+        join(symfonyRoot, "composer.json"),
+        JSON.stringify({ require: { "symfony/framework-bundle": "^7.0" } })
+      );
+      const symfonyPlan = detectRunner(symfonyRoot, 8000);
+      expect(symfonyPlan.framework).toBe("Symfony");
+      expect(symfonyPlan.command).toBe("php");
+      expect(symfonyPlan.args).toEqual(["-S", "127.0.0.1:8000", "-t", "public"]);
+
+      // Quarkus Maven & Gradle
+      writeFileSync(
+        join(quarkusRoot, "pom.xml"),
+        "<project><dependencies><dependency><groupId>io.quarkus</groupId></dependency></dependencies></project>"
+      );
+      const quarkusMaven = detectRunner(quarkusRoot, 8080);
+      expect(quarkusMaven.framework).toBe("Quarkus (Maven)");
+      expect(quarkusMaven.args).toContain("quarkus:dev");
+      expect(quarkusMaven.args).toContain("-Dquarkus.http.port=8080");
+      expect(quarkusMaven.args).toContain("-Dquarkus.console.enabled=false");
+
+      rmSync(join(quarkusRoot, "pom.xml"));
+      writeFileSync(
+        join(quarkusRoot, "build.gradle.kts"),
+        'plugins { id("io.quarkus") version "3.17.0" }\n'
+      );
+      const quarkusGradle = detectRunner(quarkusRoot, 8081);
+      expect(quarkusGradle.framework).toBe("Quarkus (Gradle)");
+      expect(quarkusGradle.args).toContain("quarkusDev");
+      expect(quarkusGradle.args).toContain("-Dquarkus.http.port=8081");
+
+      // Sinatra / Rack (config.ru + Gemfile, non-Rails)
+      writeFileSync(join(sinatraRoot, "config.ru"), "run Sinatra::Application\n");
+      writeFileSync(join(sinatraRoot, "Gemfile"), 'source "https://rubygems.org"\ngem "sinatra"\n');
+      const sinatraPlan = detectRunner(sinatraRoot, 4567);
+      expect(sinatraPlan.framework).toBe("Sinatra");
+      expect(sinatraPlan.command).toBe("bundle");
+      expect(sinatraPlan.args).toEqual(["exec", "rackup", "-o", "127.0.0.1", "-p", "4567"]);
+
+      writeFileSync(join(sinatraRoot, "Gemfile"), 'source "https://rubygems.org"\ngem "rackup"\n');
+      expect(detectRunner(sinatraRoot, 4568).framework).toBe("Rack");
+    } finally {
+      rmSync(symfonyRoot, { recursive: true, force: true });
+      rmSync(quarkusRoot, { recursive: true, force: true });
+      rmSync(sinatraRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("detectRunnerFromFacts — generic node fallback", () => {

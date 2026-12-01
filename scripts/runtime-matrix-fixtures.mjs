@@ -211,6 +211,14 @@ urlpatterns = [path("", lambda request: HttpResponse("${marker}"))]
     prepare: ({ root, marker }) => writeFiles(root, { "index.php": `<?php echo '${marker}';` }),
   },
   {
+    name: "Symfony", framework: "Symfony", runtime: "php", tools: ["php"],
+    prepare: ({ root, marker }) => writeFiles(root, {
+      "composer.json": JSON.stringify({ require: { "symfony/framework-bundle": "^7.0" } }),
+      "symfony.lock": "{}\n",
+      "public/index.php": `<?php echo '<!doctype html><p>${marker}</p>';`,
+    }),
+  },
+  {
     name: "Laravel", framework: "Laravel", runtime: "php", tools: ["php", "composer"],
     async prepare({ root, marker, run, env }) {
       env.COMPOSER_HOME = join(dirname(root), "composer");
@@ -308,6 +316,23 @@ end
 end
 `,
         "config.ru": 'require_relative "config/environment"\nrun Rails.application\n',
+      });
+    },
+  },
+  {
+    name: "Sinatra", framework: "Sinatra", runtime: "ruby", tools: ["ruby", "gem", "bundle"],
+    async prepare({ root, marker, run, env }) {
+      env.GEM_HOME = join(root, ".gems");
+      env.GEM_PATH = env.GEM_HOME;
+      await run("gem", ["install", "--no-document", "sinatra:4.1.1", "rackup:2.2.1", "puma:6.6.1"]);
+      await writeFiles(root, {
+        Gemfile: 'source "https://rubygems.org"\ngem "sinatra", "4.1.1"\ngem "rackup", "2.2.1"\ngem "puma", "6.6.1"\n',
+        "app.rb": `require "sinatra/base"
+class MatrixApp < Sinatra::Base
+  get("/") { "<!doctype html><p>${marker}</p>" }
+end
+`,
+        "config.ru": 'require_relative "app"\nrun MatrixApp\n',
       });
     },
   },
