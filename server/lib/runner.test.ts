@@ -10,6 +10,7 @@ import {
   extractPortForRunnerOutput,
   reduceDetectedPort,
   splitOutputChunk,
+  OUTPUT_LINE_MAX_CHARS,
   killGroup,
   readFacts,
   type ProjectFacts,
@@ -491,6 +492,14 @@ describe("extractPort — 境界値", () => {
       extractPort("Local: http://localhost:3000 also listening on :4000")
     ).toBe(3000);
   });
+
+  it("ignores a port number cut off at a truncation ellipsis boundary", () => {
+    expect(extractPort("Listening on 51…(省略)")).toBeNull();
+    expect(extractPort("Local: http://localhost:51…(省略)")).toBeNull();
+    expect(extractPort("Listening on 51…")).toBeNull();
+    // 切り詰め境界より前に完結したポート番号は通常どおり検出する
+    expect(extractPort("Listening on 5173 " + "x".repeat(20) + "…(省略)")).toBe(5173);
+  });
 });
 
 describe("splitOutputChunk", () => {
@@ -503,6 +512,56 @@ describe("splitOutputChunk", () => {
       "ready",
     ]);
     expect(second.remainder).toBe("");
+  });
+
+  it("caps a newline-less line and drops the rest until the next newline", () => {
+    let remainder = "";
+    // 改行なしで 1MB 流しても remainder は上限 + 省略記号を超えない
+    for (let i = 0; i < 64; i++) {
+      const split = splitOutputChunk(remainder, "x".repeat(16 * 1024));
+      expect(split.lines).toEqual([]);
+      remainder = split.remainder;
+      expect(remainder.length).toBeLessThanOrEqual(OUTPUT_LINE_MAX_CHARS + "…(省略)".length);
+    }
+    expect(remainder.endsWith("…(省略)")).toBe(true);
+    const done = splitOutputChunk(remainder, "yyy\nnext\n");
+    expect(done.lines).toHaveLength(2);
+    expect(done.lines[0]).toBe("x".repeat(OUTPUT_LINE_MAX_CHARS) + "…(省略)");
+    expect(done.lines[1]).toBe("next");
+    expect(done.remainder).toBe("");
+  });
+
+  it("truncates an over-long complete line too", () => {
+    const { lines } = splitOutputChunk("", "a".repeat(OUTPUT_LINE_MAX_CHARS + 100) + "\nok\n");
+    expect(lines).toEqual(["a".repeat(OUTPUT_LINE_MAX_CHARS) + "…(省略)", "ok"]);
+  });
+
+  it("caps multibyte UTF-8 lines by byte length at a valid character boundary", () => {
+    // 「あ」6000 文字 = 18000 バイト > 16 KiB (16384 バイト)
+    const { lines } = splitOutputChunk("", "あ".repeat(6000) + "\nok\n");
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toBe("ok");
+    expect(lines[0].endsWith("…(省略)")).toBe(true);
+    const body = lines[0].slice(0, -"…(省略)".length);
+    expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(16 * 1024);
+    expect(body).not.toContain("\uFFFD");
+    // 16384 / 3 = 5461 文字 = 16383 バイト
+    expect(body).toBe("あ".repeat(Math.floor((16 * 1024) / 3)));
+
+    // 4 バイト文字（絵文字）が境界にかかっても壊れず、追記で省略記号が二重にならない
+    let rem = "";
+    const emojiLine = "a" + "😀".repeat(5000); // 1 + 20000 bytes
+    const s1 = splitOutputChunk(rem, emojiLine);
+    rem = s1.remainder;
+    expect(rem.endsWith("…(省略)")).toBe(true);
+    const s2 = splitOutputChunk(rem, "😀".repeat(100) + "\nend\n");
+    expect(s2.lines).toHaveLength(2);
+    expect(s2.lines[0]).toBe(rem);
+    expect(s2.lines[0].endsWith("…(省略)")).toBe(true);
+    expect(s2.lines[0].endsWith("……(省略)")).toBe(false);
+    const emojiBody = s2.lines[0].slice(0, -"…(省略)".length);
+    expect(Buffer.byteLength(emojiBody, "utf8")).toBeLessThanOrEqual(16 * 1024);
+    expect(emojiBody).not.toContain("\uFFFD");
   });
 });
 

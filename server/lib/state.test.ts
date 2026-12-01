@@ -136,13 +136,13 @@ beforeEach(() => {
     portCounter.p += 1;
     return start;
   });
-  prepareBeforeMock.mockReturnValue({
+  prepareBeforeMock.mockResolvedValue({
     dir: root,
     mode: "none",
     root,
     worktreeAdded: false,
   });
-  cleanupBeforeMock.mockImplementation(() => {});
+  cleanupBeforeMock.mockResolvedValue(undefined);
 });
 
 afterEach(async () => {
@@ -248,7 +248,7 @@ describe("S6 — before プレビュー起動失敗の可視化", () => {
 
   beforeEach(() => {
     beforeDir = mkdtempSync(join(tmpdir(), "uim-before-"));
-    prepareBeforeMock.mockReturnValue({
+    prepareBeforeMock.mockResolvedValue({
       dir: beforeDir,
       mode: "worktree",
       root,
@@ -346,7 +346,7 @@ describe("R12 — セッション状態機械", () => {
     let afterProc!: FakeProc;
     let beforeProc!: FakeProc;
     try {
-      prepareBeforeMock.mockReturnValue({
+      prepareBeforeMock.mockResolvedValue({
         dir: beforeDir,
         mode: "worktree",
         root,
@@ -399,7 +399,7 @@ describe("F1 — runCommand override", () => {
   beforeEach(() => {
     noDetectRoot = mkdtempSync(join(tmpdir(), "uim-state-nodetect-"));
     beforeDir = mkdtempSync(join(tmpdir(), "uim-before-override-"));
-    prepareBeforeMock.mockReturnValue({
+    prepareBeforeMock.mockResolvedValue({
       dir: beforeDir,
       mode: "snapshot",
       root: noDetectRoot,

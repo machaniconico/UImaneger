@@ -2,7 +2,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { logger } from "hono/logger";
 import { existsSync } from "node:fs";
-import { api } from "./routes/api.ts";
+import { api, type ApiAppEnv } from "./routes/api.ts";
 import { createSecurityMiddleware, previewParentOrigins } from "./middleware/security.ts";
 import { setPreviewParentOrigins } from "./lib/state.ts";
 import { env, isProduction } from "./lib/env.ts";
@@ -16,6 +16,8 @@ export interface CreateAppOptions {
   serverPort?: number;
   /** dev 時の Vite ポート。既定 env.clientPort。production では無視(null 扱い)。 */
   clientPort?: number;
+  /** DNS 解決後の実際の bind アドレス(カスタムコマンドのループバック判定に使用)。 */
+  bindHost?: string;
 }
 
 function shouldServeSpaFallback(path: string, method: string, accept: string): boolean {
@@ -43,8 +45,8 @@ export function resolveSecurityPorts(options: CreateAppOptions = {}): {
   };
 }
 
-export function createApp(options: CreateAppOptions = {}): Hono {
-  const app = new Hono();
+export function createApp(options: CreateAppOptions = {}): Hono<ApiAppEnv> {
+  const app = new Hono<ApiAppEnv>();
 
   const production = isProduction(options);
 
@@ -54,6 +56,11 @@ export function createApp(options: CreateAppOptions = {}): Hono {
   app.use("/api/*", createSecurityMiddleware(securityPorts));
   // プレビュープロキシの frame-ancestors と inspector も、この UI の origin に合わせる。
   setPreviewParentOrigins(previewParentOrigins(securityPorts));
+  const bindHost = options.bindHost;
+  app.use("/api/*", async (c, next) => {
+    c.set("resolvedBindHost", bindHost);
+    await next();
+  });
   app.route("/api", api);
 
   const distRoot = options.distRoot ?? "./dist";

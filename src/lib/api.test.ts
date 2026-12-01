@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError, getErrorMessage } from "./api";
+import { SERVER_UNREACHABLE_MESSAGE } from "./network";
 import type { DomDescriptor } from "./types";
 
 describe("api client errors", () => {
@@ -97,6 +98,55 @@ describe("api client errors", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ message: "Apply edit" }),
     });
+  });
+
+  it("includes expectedRoot in JSON body for mutation and edit endpoints when provided", async () => {
+    const okJson = () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const fetchMock = vi.fn().mockImplementation(async () => okJson());
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.gitCommit("Apply edit", "/proj");
+    await api.applyEdit("p1", "/proj");
+    await api.rejectEdit("p1", "/proj");
+    await api.undoEdit("/proj");
+    await api.redoEdit("/proj");
+    await api.edit(descriptor, "赤く", "/proj");
+    await api.editCandidate(
+      { file: "src/App.tsx", line: 4, preview: "x" },
+      descriptor,
+      "赤く",
+      "claude-haiku-4-5",
+      undefined,
+      "/proj"
+    );
+
+    const bodies = fetchMock.mock.calls.map(([url, init]) => [
+      url,
+      JSON.parse(String(init?.body)),
+    ]);
+    expect(bodies).toEqual([
+      ["/api/git/commit", { message: "Apply edit", expectedRoot: "/proj" }],
+      ["/api/edit/apply", { proposalId: "p1", expectedRoot: "/proj" }],
+      ["/api/edit/reject", { proposalId: "p1", expectedRoot: "/proj" }],
+      ["/api/edit/undo", { expectedRoot: "/proj" }],
+      ["/api/edit/redo", { expectedRoot: "/proj" }],
+      ["/api/edit", { descriptor, instruction: "赤く", expectedRoot: "/proj" }],
+      [
+        "/api/edit/candidate",
+        {
+          file: "src/App.tsx",
+          line: 4,
+          descriptor,
+          instruction: "赤く",
+          model: "claude-haiku-4-5",
+          expectedRoot: "/proj",
+        },
+      ],
+    ]);
   });
 });
 
@@ -210,6 +260,62 @@ describe("api.editStream", () => {
         { onStage: vi.fn(), onProgress: vi.fn() }
       )
     ).rejects.toThrow("最終結果を受信できませんでした");
+  });
+
+  it("ストリーム読取中のネットワーク断(TypeError)は接続できない旨の日本語エラーにする", async () => {
+    const encoder = new TextEncoder();
+    let reads = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (reads++ === 0) {
+          controller.enqueue(
+            encoder.encode('data: {"type":"stage","stage":"resolving"}\n\n')
+          );
+          return;
+        }
+        controller.error(new TypeError("network error"));
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(stream, { status: 200 }))
+    );
+
+    await expect(
+      api.editStream(
+        { descriptor, instruction: "赤くして" },
+        { onStage: vi.fn(), onProgress: vi.fn() }
+      )
+    ).rejects.toThrow(SERVER_UNREACHABLE_MESSAGE);
+  });
+
+  it("onStage コールバック内の TypeError はネットワークエラーへ誤変換せずそのまま送出する", async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"type":"stage","stage":"resolving"}\n\n')
+        );
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(stream, { status: 200 }))
+    );
+    const callbackError = new TypeError("Failed to fetch");
+
+    await expect(
+      api.editStream(
+        { descriptor, instruction: "赤くして" },
+        {
+          onStage: () => {
+            throw callbackError;
+          },
+          onProgress: vi.fn(),
+        }
+      )
+    ).rejects.toBe(callbackError);
   });
 });
 

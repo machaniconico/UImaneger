@@ -22,6 +22,7 @@ import { pathToFileURL } from "node:url";
 import {
   api,
   __stores,
+  __limits,
   clientErrorMessage,
   redactLocalPaths,
   isSafeGitRepoUrl,
@@ -31,6 +32,7 @@ import {
   atomicWrite,
   WriteTargetRejectedError,
   withFileLock,
+  decodeGitStatusLine,
 } from "./api.ts";
 import * as state from "../lib/state.ts";
 import { openProject, stopProject } from "../lib/state.ts";
@@ -61,17 +63,18 @@ const fsPromisesMock = vi.hoisted(() => ({
   unlink: vi.fn(),
 }));
 
-vi.mock("../lib/claude.ts", () => ({
-  complete: claudeMock.complete,
-  streamComplete: claudeMock.streamComplete,
-  hasKey: () => true,
-  stripCodeFence: (text: string) => {
-    const m = text.match(/```[a-zA-Z0-9_-]*[ \t]*\r?\n([\s\S]*?)^```/m);
-    if (!m) return text.trim();
-    return m[1].replace(/\r?\n$/, "");
-  },
-  TruncatedError: claudeMock.TruncatedError,
-}));
+vi.mock("../lib/claude.ts", async () => {
+  const actual = await vi.importActual<typeof import("../lib/claude.ts")>(
+    "../lib/claude.ts"
+  );
+  return {
+    complete: claudeMock.complete,
+    streamComplete: claudeMock.streamComplete,
+    hasKey: () => true,
+    stripCodeFence: actual.stripCodeFence,
+    TruncatedError: claudeMock.TruncatedError,
+  };
+});
 
 vi.mock("node:fs/promises", async () => {
   const actual = await vi.importActual<any>("node:fs/promises");
@@ -406,6 +409,64 @@ describe("project security helpers", () => {
     }
   });
 
+  it("rejects a custom command when UIM_HOST=localhost resolved to a non-loopback bindHost", async () => {
+    const previous = process.env.UIM_HOST;
+    process.env.UIM_HOST = "localhost";
+    const { createApp } = await import("../app.ts");
+    const remoteApp = createApp({ bindHost: "192.168.1.10", useLogger: false });
+    try {
+      const res = await remoteApp.request("/api/project/open", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Host: "localhost:5174",
+          Origin: "http://localhost:5174",
+        },
+        body: JSON.stringify({ path: root, runCommand: "npm run dev" }),
+      });
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { error: string };
+      expect(body.error).toContain("ローカル");
+    } finally {
+      createApp({ bindHost: undefined, useLogger: false });
+      if (previous === undefined) delete process.env.UIM_HOST;
+      else process.env.UIM_HOST = previous;
+    }
+  });
+
+  it("scopes bindHost policy per createApp instance without global overwrite", async () => {
+    const previous = process.env.UIM_HOST;
+    process.env.UIM_HOST = "localhost";
+    const { createApp } = await import("../app.ts");
+    const remoteApp = createApp({ bindHost: "192.168.1.10", useLogger: false });
+    const localApp = createApp({ bindHost: "127.0.0.1", useLogger: false });
+    try {
+      const headers = {
+        "Content-Type": "application/json",
+        Host: "localhost:5174",
+        Origin: "http://localhost:5174",
+      };
+      // localApp を後から作っても remoteApp は引き続き 403 で拒否される
+      const remoteRes = await remoteApp.request("/api/project/open", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: root, runCommand: "npm run dev" }),
+      });
+      expect(remoteRes.status).toBe(403);
+
+      // localApp はカスタムコマンド許可ゲートを通過する(403 にならない)
+      const localRes = await localApp.request("/api/project/open", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: "/nonexistent-uim-dir", runCommand: "npm run dev" }),
+      });
+      expect(localRes.status).toBe(400);
+    } finally {
+      if (previous === undefined) delete process.env.UIM_HOST;
+      else process.env.UIM_HOST = previous;
+    }
+  });
+
   it.each([
     ["number", 42],
     ["object", { command: "npm run dev" }],
@@ -692,11 +753,12 @@ describe("edit proposal API", () => {
       expect(edit.res.status).toBe(200);
       expect(claudeMock.streamComplete).toHaveBeenCalledWith(
         expect.any(String),
-        {
+        expect.objectContaining({
           maxTokens: 64000,
           model: "claude-custom-local",
           adaptive: false,
-        },
+          signal: expect.any(AbortSignal),
+        }),
         undefined
       );
     } finally {
@@ -731,7 +793,12 @@ describe("edit proposal API", () => {
     expect(res.status).toBe(200);
     expect(claudeMock.streamComplete).toHaveBeenCalledWith(
       expect.any(String),
-      { maxTokens: 64000, model, adaptive },
+      expect.objectContaining({
+        maxTokens: 64000,
+        model,
+        adaptive,
+        signal: expect.any(AbortSignal),
+      }),
       undefined
     );
   });
@@ -777,6 +844,458 @@ describe("edit proposal API", () => {
       relFile: "src/App.tsx",
     });
     expect(typeof events[3].proposalId).toBe("string");
+  });
+
+  describe("in-memory store byte cap", () => {
+    const originalLimit = __limits.storeMaxBytes;
+    afterEach(() => {
+      __limits.storeMaxBytes = originalLimit;
+    });
+    const variant = (n: number) =>
+      originalContent.replace('const label = "Save now";', `const label = "Variant ${n}";`);
+
+    it("drops the oldest proposals once total bytes exceed the cap, keeping the newest", async () => {
+      const first = await requestProposal(variant(1));
+      const entrySize =
+        __stores.proposalStore.get(first.proposalId)!.originalBytes.length * 3;
+      __limits.storeMaxBytes = Math.floor(entrySize * 2.5);
+      const ids = [first.proposalId];
+      for (let i = 2; i <= 5; i++) ids.push((await requestProposal(variant(i))).proposalId);
+      expect(__stores.proposalStore.size).toBeLessThanOrEqual(2);
+      expect(__stores.proposalStore.has(ids[0])).toBe(false);
+      expect(__stores.proposalStore.has(ids[4])).toBe(true);
+    });
+
+    it("drops the oldest undo entries first, exactly like the count cap", async () => {
+      const applied: string[] = [];
+      let undoCap = originalLimit;
+      for (let i = 1; i <= 4; i++) {
+        // 提案作成時は共有上限を超えないよう余裕を持たせ、apply 時の undo 上限退避を検証する
+        __limits.storeMaxBytes = originalLimit;
+        const p = await requestProposal(variant(i));
+        if (i === 1) {
+          const e = __stores.proposalStore.get(p.proposalId)!;
+          // undo 1 件 ≒ previous + applied。2.8 件分まで許す(履歴の分を含め undo は 2 件が残る)。
+          undoCap = Math.floor((e.original.length + e.proposed.length) * 2.8);
+        }
+        __limits.storeMaxBytes = undoCap;
+        const { res } = await postJson("/api/edit/apply", { proposalId: p.proposalId });
+        expect(res.status).toBe(200);
+        applied.push(p.proposalId);
+      }
+      expect(__stores.undoStack.length).toBe(2);
+      expect(__stores.undoStack.map((u) => u.proposalId)).toEqual(applied.slice(-2));
+      const undone = await postJson("/api/edit/undo", {});
+      expect(undone.res.status).toBe(200);
+      expect(readFileSync(filePath, "utf8")).toBe(variant(3));
+    });
+
+    it("rejects a single proposal exceeding storeMaxBytes with 413 and leaves no oversized entry", async () => {
+      __limits.storeMaxBytes = 1024;
+      const bigContent = variant(1) + "\n// " + "x".repeat(1500);
+      claudeMock.streamComplete.mockResolvedValueOnce(bigContent);
+      const { res, body } = await postJson<{ ok: boolean; error: string }>(
+        "/api/edit",
+        {
+          descriptor: descriptorFor(filePath),
+          instruction: "Big edit",
+        }
+      );
+      expect(res.status).toBe(413);
+      expect(body.error).toMatch(/上限/);
+      expect(__stores.proposalStore.size).toBe(0);
+
+      // /edit/candidate でも同様に 413 で拒否される
+      claudeMock.streamComplete.mockResolvedValueOnce(bigContent);
+      const cand = await postJson<{ ok: boolean; error: string }>(
+        "/api/edit/candidate",
+        {
+          file: filePath,
+          line: 3,
+          instruction: "Big edit",
+        }
+      );
+      expect(cand.res.status).toBe(413);
+      expect(cand.body.error).toMatch(/上限/);
+      expect(__stores.proposalStore.size).toBe(0);
+    });
+
+    it("counts UTF-8 byte length and proposal instruction against storeMaxBytes", async () => {
+      // 日本語 300 文字 = 900 UTF-8 バイト（.length だと 300）。
+      // original + originalBytes + proposed + instruction の合計が UTF-8 バイトで上限を超える条件を作る。
+      const jpProposed = variant(1) + "\n// " + "あ".repeat(250); // +750 bytes
+      const jpInstruction = "い".repeat(200); // 600 bytes (length 200)
+      const originalBytesLen = Buffer.byteLength(originalContent, "utf8");
+      const totalCharsApprox =
+        originalBytesLen +
+        originalContent.length +
+        jpProposed.length +
+        jpInstruction.length;
+      const totalUtf8Bytes =
+        originalBytesLen +
+        Buffer.byteLength(originalContent, "utf8") +
+        Buffer.byteLength(jpProposed, "utf8") +
+        Buffer.byteLength(jpInstruction, "utf8");
+      // .length ベース（または instruction 抜き）なら収まるが UTF-8 + instruction 込みでは超える上限
+      const withoutInstructionUtf8 =
+        totalUtf8Bytes - Buffer.byteLength(jpInstruction, "utf8");
+      __limits.storeMaxBytes = Math.max(totalCharsApprox, withoutInstructionUtf8) + 10;
+      expect(__limits.storeMaxBytes).toBeLessThan(totalUtf8Bytes);
+
+      claudeMock.streamComplete.mockResolvedValueOnce(jpProposed);
+      const { res, body } = await postJson<{ error: string }>("/api/edit", {
+        descriptor: descriptorFor(filePath),
+        instruction: jpInstruction,
+      });
+      expect(res.status).toBe(413);
+      expect(body.error).toMatch(/上限/);
+      expect(__stores.proposalStore.size).toBe(0);
+    });
+
+    it("evicts display historyLog before undoStack when exceeding storeMaxBytes", async () => {
+      // 1 件適用して undoStack(1) + historyLog(1) を作る
+      const p1 = await requestProposal(variant(1));
+      const apply1 = await postJson("/api/edit/apply", {
+        proposalId: p1.proposalId,
+      });
+      expect(apply1.res.status).toBe(200);
+      expect(__stores.undoStack.length).toBe(1);
+
+      // 古い表示履歴を追加しておく（復元手段ではない）
+      const oldHistoryBytes = 400;
+      __stores.historyLog.unshift({
+        id: "old-display-history",
+        kind: "apply",
+        relFile: "src/App.tsx",
+        summary: "x".repeat(oldHistoryBytes),
+        instruction: "old",
+        appliedAt: new Date(Date.now() - 10_000).toISOString(),
+      });
+      const historyCountBefore = __stores.historyLog.length;
+
+      // 現在の undo 1 件 + 2 件目の undo は収まるが、古い表示履歴を含めると少し超える上限にする
+      const u1 = __stores.undoStack[0];
+      const undoSize =
+        Buffer.byteLength(u1.previousContent, "utf8") +
+        Buffer.byteLength(u1.appliedContent, "utf8");
+      const p2 = await requestProposal(variant(2));
+      // 履歴予算(storeMaxBytes * 0.75)に undo 2 件 + 最新履歴は収まるが、oldHistoryBytes (400B) 分だけ超える上限
+      __limits.storeMaxBytes = Math.ceil((undoSize * 2 + 250) / 0.75);
+
+      const apply2 = await postJson("/api/edit/apply", {
+        proposalId: p2.proposalId,
+      });
+      expect(apply2.res.status).toBe(200);
+      // 表示履歴が先に捨てられ、undo 2 件は両方残る
+      expect(__stores.undoStack.length).toBe(2);
+      expect(
+        __stores.historyLog.some((h) => h.id === "old-display-history")
+      ).toBe(false);
+      expect(__stores.historyLog.length).toBeLessThanOrEqual(historyCountBefore);
+    });
+
+    it("rejects a proposal with 413 when it exceeds the remaining shared store budget without dropping undo", async () => {
+      // 1 件適用して undoStack にエントリを積む
+      const p1 = await requestProposal(variant(1));
+      const apply1 = await postJson("/api/edit/apply", {
+        proposalId: p1.proposalId,
+      });
+      expect(apply1.res.status).toBe(200);
+      expect(__stores.undoStack.length).toBe(1);
+
+      const u1 = __stores.undoStack[0];
+      const undoBytes =
+        Buffer.byteLength(u1.previousContent, "utf8") +
+        Buffer.byteLength(u1.appliedContent, "utf8");
+      const historyBytes = __stores.historyLog.reduce(
+        (acc, h) =>
+          acc +
+          Buffer.byteLength(h.summary ?? "", "utf8") +
+          Buffer.byteLength(h.instruction ?? "", "utf8") +
+          Buffer.byteLength(h.relFile, "utf8"),
+        0
+      );
+      const existingBytes = undoBytes + historyBytes;
+
+      // 新提案は単体では storeMaxBytes 以下だが、existingBytes + newProposal > storeMaxBytes になる上限
+      const nextProposed = variant(2);
+      const nextProposalBytes =
+        Buffer.byteLength(variant(1), "utf8") * 2 +
+        Buffer.byteLength(nextProposed, "utf8") +
+        Buffer.byteLength("Small edit", "utf8");
+      __limits.storeMaxBytes = Math.max(
+        nextProposalBytes + 50,
+        existingBytes + Math.floor(nextProposalBytes / 2)
+      );
+      expect(nextProposalBytes).toBeLessThanOrEqual(__limits.storeMaxBytes);
+      expect(existingBytes + nextProposalBytes).toBeGreaterThan(
+        __limits.storeMaxBytes
+      );
+
+      claudeMock.streamComplete.mockResolvedValueOnce(nextProposed);
+      const { res, body } = await postJson<{ ok: boolean; error: string }>(
+        "/api/edit",
+        {
+          descriptor: descriptorFor(filePath),
+          instruction: "Small edit",
+        }
+      );
+      expect(res.status).toBe(413);
+      expect(body.error).toMatch(/上限/);
+      expect(__stores.proposalStore.size).toBe(0);
+      // 既存の undo は削られずに残る
+      expect(__stores.undoStack.length).toBe(1);
+    });
+
+    it("does not deadlock with 413 during repeated propose->apply cycles under a fixed storeMaxBytes", async () => {
+      // 1 回目の提案サイズを測り、固定の storeMaxBytes（提案 4 件分）を設定
+      const first = await requestProposal(variant(1));
+      const firstEntry = __stores.proposalStore.get(first.proposalId)!;
+      const singleProposalBytes =
+        firstEntry.originalBytes.byteLength +
+        Buffer.byteLength(firstEntry.original, "utf8") +
+        Buffer.byteLength(firstEntry.proposed, "utf8") +
+        Buffer.byteLength(firstEntry.instruction, "utf8");
+      __limits.storeMaxBytes = singleProposalBytes * 4;
+
+      const firstApply = await postJson("/api/edit/apply", {
+        proposalId: first.proposalId,
+      });
+      expect(firstApply.res.status).toBe(200);
+
+      // 固定上限のまま propose -> apply を 10 回連続実行しても 413 デッドロックしない
+      for (let i = 2; i <= 11; i++) {
+        const p = await requestProposal(variant(i));
+        const applied = await postJson("/api/edit/apply", {
+          proposalId: p.proposalId,
+        });
+        expect(applied.res.status).toBe(200);
+      }
+      expect(__stores.undoStack.length).toBeGreaterThanOrEqual(1);
+      expect(readFileSync(filePath, "utf8")).toBe(variant(11));
+    });
+
+    it("clears redoStack before pushUndo on apply so stale redo does not evict historyLog", async () => {
+      // 1 件適用して undo し、redoStack(1) + historyLog(2) を作る
+      const p1 = await requestProposal(variant(1));
+      expect((await postJson("/api/edit/apply", { proposalId: p1.proposalId })).res.status).toBe(200);
+      expect((await postJson("/api/edit/undo", {})).res.status).toBe(200);
+      expect(__stores.redoStack.length).toBe(1);
+      expect(__stores.historyLog.length).toBe(2);
+
+      // 新規提案を作成してから上限を「undo 1 件 + history 3 件は収まるが、stale redo 1 件を足すと超える」値にする
+      const p2 = await requestProposal(variant(2));
+      const redoEntry = __stores.redoStack[0];
+      const oneUndoBytes =
+        Buffer.byteLength(redoEntry.previousContent, "utf8") +
+        Buffer.byteLength(redoEntry.appliedContent, "utf8");
+      const historyBytes = __stores.historyLog.reduce(
+        (acc, h) =>
+          acc +
+          Buffer.byteLength(h.summary ?? "", "utf8") +
+          Buffer.byteLength(h.instruction ?? "", "utf8") +
+          Buffer.byteLength(h.relFile, "utf8"),
+        0
+      );
+      // historyBudget(= storeMaxBytes * 0.75) が undo(1) + history(3) より大きく、undo(1) + redo(1) より小さい値
+      const targetHistoryBudget = oneUndoBytes + historyBytes + 120;
+      expect(targetHistoryBudget).toBeLessThan(oneUndoBytes * 2);
+      __limits.storeMaxBytes = Math.ceil(targetHistoryBudget / 0.75);
+
+      const apply2 = await postJson("/api/edit/apply", { proposalId: p2.proposalId });
+      expect(apply2.res.status).toBe(200);
+      expect(__stores.redoStack.length).toBe(0);
+      expect(__stores.undoStack.length).toBe(1);
+      // stale redo が先に消されていれば、既存の historyLog(2) + 新規 apply(1) = 3 件すべて残る
+      expect(__stores.historyLog.length).toBe(3);
+    });
+  });
+
+  it("propagates a client disconnect on /edit/stream to the generation as an abort", async () => {
+    const generationStarted = deferred();
+    let received: AbortSignal | undefined;
+    claudeMock.streamComplete.mockImplementation(
+      (_prompt: string, opts: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          received = opts.signal;
+          opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          generationStarted.resolve();
+        })
+    );
+    const controller = new AbortController();
+    const pending = app.request("/api/edit/stream", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        descriptor: descriptorFor(filePath),
+        instruction: "Change the button label.",
+      }),
+      signal: controller.signal,
+    });
+    await generationStarted.promise;
+    expect(received).toBeDefined();
+    expect(received!.aborted).toBe(false);
+    controller.abort();
+    await Promise.resolve(pending).catch(() => {});
+    await vi.waitFor(() => expect(received!.aborted).toBe(true));
+  });
+
+  it("aborts /edit on client disconnect and frees concurrency slots immediately", async () => {
+    const started: AbortSignal[] = [];
+    const bothStarted = deferred();
+    claudeMock.streamComplete.mockImplementation(
+      (_prompt: string, opts: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          if (opts.signal) started.push(opts.signal);
+          opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          if (started.length === 2) bothStarted.resolve();
+        })
+    );
+    const body = JSON.stringify({
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    });
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = app.request("/api/edit", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+      signal: c1.signal,
+    });
+    const p2 = app.request("/api/edit", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+      signal: c2.signal,
+    });
+    await bothStarted.promise;
+    c1.abort();
+    c2.abort();
+    await Promise.all([
+      Promise.resolve(p1).catch(() => {}),
+      Promise.resolve(p2).catch(() => {}),
+    ]);
+    await vi.waitFor(() => expect(started.every((s) => s.aborted)).toBe(true));
+
+    // スロットが即座に解放され、3 件目が 429 にならない
+    claudeMock.streamComplete.mockResolvedValueOnce(editedContent);
+    const third = await postJson("/api/edit", {
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    });
+    expect(third.res.status).toBe(200);
+  });
+
+  it("aborts /edit/candidate on client disconnect and frees the concurrency slot", async () => {
+    const generationStarted = deferred();
+    let received: AbortSignal | undefined;
+    claudeMock.streamComplete.mockImplementation(
+      (_prompt: string, opts: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          received = opts.signal;
+          opts.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          generationStarted.resolve();
+        })
+    );
+    const controller = new AbortController();
+    const pending = app.request("/api/edit/candidate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        file: filePath,
+        line: 3,
+        instruction: "Change the button label.",
+      }),
+      signal: controller.signal,
+    });
+    await generationStarted.promise;
+    expect(received).toBeDefined();
+    controller.abort();
+    await Promise.resolve(pending).catch(() => {});
+    await vi.waitFor(() => expect(received!.aborted).toBe(true));
+  });
+
+  it("aborts /edit/stream during LLM candidate selection (resolveSource)", async () => {
+    // 同一ファイル内の 2 候補（スコア差 < 30 かつファイル跨ぎタイではない）で pickWithLLM を発火させる
+    const srcDir = dirname(filePath);
+    const candA = join(srcDir, "CandA.tsx");
+    writeFileSync(
+      candA,
+      [
+        `export function CandA() {`,
+        `  return (`,
+        `    <div>`,
+        `      <button className="ambig-cta">One</button>`,
+        `      <button className="ambig-cta">Two</button>`,
+        `    </div>`,
+        `  );`,
+        `}`,
+      ].join("\n")
+    );
+    const llmStarted = deferred();
+    let llmSignal: AbortSignal | undefined;
+    claudeMock.complete.mockImplementation(
+      (_prompt: string, opts: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          llmSignal = opts?.signal;
+          opts?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          llmStarted.resolve();
+        })
+    );
+    claudeMock.streamComplete.mockImplementation(() => {
+      throw new Error("streamComplete should not be called after abort during resolve");
+    });
+
+    const controller = new AbortController();
+    const pending = app.request("/api/edit/stream", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        descriptor: {
+          tag: "button",
+          classes: ["ambig-cta"],
+          attrs: {},
+          domPath: "button.ambig-cta",
+        },
+        instruction: "Change the button label.",
+      }),
+      signal: controller.signal,
+    });
+    await llmStarted.promise;
+    expect(llmSignal).toBeDefined();
+    expect(llmSignal!.aborted).toBe(false);
+    controller.abort();
+    await Promise.resolve(pending).catch(() => {});
+    await vi.waitFor(() => expect(llmSignal!.aborted).toBe(true));
+    expect(claudeMock.streamComplete).not.toHaveBeenCalled();
+  });
+
+  it("rejects generations beyond the concurrency limit with 429 and frees the slot afterwards", async () => {
+    const release = deferred();
+    let started = 0;
+    claudeMock.complete.mockImplementation(async () => {
+      started++;
+      await release.promise;
+      return editedContent;
+    });
+    const body = {
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    };
+    const first = postJson("/api/edit", body);
+    const second = postJson("/api/edit", body);
+    await vi.waitFor(() => expect(started).toBe(2));
+    const third = await postJson<{ error: string }>("/api/edit", body);
+    expect(third.res.status).toBe(429);
+    expect(third.body.error).toContain("生成");
+    const streamed = await postSse("/api/edit/stream", body);
+    expect(streamed.res.status).toBe(429);
+    release.resolve();
+    expect((await first).res.status).toBe(200);
+    expect((await second).res.status).toBe(200);
+    claudeMock.complete.mockResolvedValue(editedContent);
+    expect((await postJson("/api/edit", body)).res.status).toBe(200);
   });
 
   it("does not store completed generations after an A-B-A project switch", async () => {
@@ -1090,6 +1609,143 @@ describe("edit proposal API", () => {
     });
     expect(applied.res.status).toBe(200);
     expect(readFileSync(filePath, "utf8")).toBe(`${originalContent}\n`);
+  });
+
+  it("preserves trailing LF newline when model returns a fenced code block", async () => {
+    const originalWithLf = `${originalContent}\n`;
+    const editedWithLf = `${editedContent}\n`;
+    writeFileSync(filePath, originalWithLf, "utf8");
+    claudeMock.complete.mockResolvedValueOnce(`\`\`\`tsx\n${editedContent}\n\`\`\``);
+
+    const { res, body } = await postJson<ProposalBody>("/api/edit/candidate", {
+      file: filePath,
+      line: 4,
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    });
+
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.diff).not.toContain("\\ No newline at end of file");
+    expect(__stores.proposalStore.get(body.proposalId)?.proposed).toBe(
+      editedWithLf
+    );
+
+    const applied = await postJson<{ ok: true }>("/api/edit/apply", {
+      proposalId: body.proposalId,
+    });
+    expect(applied.res.status).toBe(200);
+    expect(readFileSync(filePath, "utf8")).toBe(editedWithLf);
+  });
+
+  it("preserves trailing CRLF newline when model returns LF-normalized fenced code", async () => {
+    const originalWithCrLf = `${toCrLf(originalContent)}\r\n`;
+    const editedWithCrLf = `${toCrLf(editedContent)}\r\n`;
+    writeFileSync(filePath, originalWithCrLf, "utf8");
+    claudeMock.complete.mockResolvedValueOnce(`\`\`\`tsx\n${editedContent}\n\`\`\``);
+
+    const { res, body } = await postJson<ProposalBody>("/api/edit/candidate", {
+      file: filePath,
+      line: 4,
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    });
+
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.diff).not.toContain("\\ No newline at end of file");
+    expect(__stores.proposalStore.get(body.proposalId)?.proposed).toBe(
+      editedWithCrLf
+    );
+
+    const applied = await postJson<{ ok: true }>("/api/edit/apply", {
+      proposalId: body.proposalId,
+    });
+    expect(applied.res.status).toBe(200);
+    const appliedContent = readFileSync(filePath, "utf8");
+    expect(appliedContent).toBe(editedWithCrLf);
+    expect(countBareLf(appliedContent)).toBe(0);
+  });
+
+  it("does not add a trailing newline when the original file has none", async () => {
+    writeFileSync(filePath, originalContent, "utf8");
+    claudeMock.complete.mockResolvedValueOnce(`\`\`\`tsx\n${editedContent}\n\`\`\``);
+
+    const { res, body } = await postJson<ProposalBody>("/api/edit/candidate", {
+      file: filePath,
+      line: 4,
+      descriptor: descriptorFor(filePath),
+      instruction: "Change the button label.",
+    });
+
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(__stores.proposalStore.get(body.proposalId)?.proposed).toBe(
+      editedContent
+    );
+    expect(
+      __stores.proposalStore.get(body.proposalId)?.proposed.endsWith("\n")
+    ).toBe(false);
+  });
+
+  it("treats identical fenced model output as no-change for files with trailing LF", async () => {
+    const originalWithLf = `${originalContent}\n`;
+    writeFileSync(filePath, originalWithLf, "utf8");
+    claudeMock.complete.mockResolvedValueOnce(
+      `\`\`\`tsx\n${originalContent}\n\`\`\``
+    );
+
+    const { res, body } = await postJson<{
+      ok: false;
+      proposalId?: string;
+      error?: string;
+    }>("/api/edit/candidate", {
+      file: filePath,
+      line: 4,
+      descriptor: descriptorFor(filePath),
+      instruction: "Keep the file unchanged.",
+    });
+
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(false);
+    expect(body.proposalId).toBeUndefined();
+    expect(body.error).toBe(
+      "変更が生成されませんでした。指示をより具体的にしてください。"
+    );
+    expect(__stores.proposalStore.size).toBe(0);
+  });
+
+  it("uses a dynamic 4+ backtick fence in the edit prompt when file content contains triple backticks", async () => {
+    const docOriginal = [
+      "# Docs",
+      "",
+      "```ts",
+      'const label = "Save now";',
+      "```",
+      "",
+      "Footer",
+      "",
+    ].join("\n");
+    const docEdited = docOriginal.replace("Save now", "Saved");
+    writeFileSync(filePath, docOriginal, "utf8");
+    claudeMock.complete.mockResolvedValueOnce(
+      `\`\`\`\`markdown\n${docEdited.slice(0, -1)}\n\`\`\`\``
+    );
+
+    const { res, body } = await postJson<ProposalBody>("/api/edit/candidate", {
+      file: filePath,
+      line: 4,
+      descriptor: descriptorFor(filePath),
+      instruction: "Update code example label.",
+    });
+
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    const prompt = String(claudeMock.complete.mock.calls[0][0]);
+    expect(prompt).toContain(`\n\`\`\`\`\n${docOriginal}\n\`\`\`\``);
+    expect(__stores.proposalStore.get(body.proposalId)?.proposed).toBe(
+      docEdited
+    );
   });
 
   it("rejects candidate files outside the project root", async () => {
@@ -2028,6 +2684,58 @@ describe("git API", () => {
     );
     expect(String(runGit(["status", "--porcelain"]).stdout).trim()).toBe("");
   }, 15_000);
+
+  it("returns non-ASCII filenames without octal escaping in /api/git/status", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+    expect(runGit(["config", "core.quotepath", "true"]).status).toBe(0);
+
+    const trackedJp = join(root, "src", "ボタン.tsx");
+    writeFileSync(trackedJp, "export const Button = () => <button>前</button>;\n", "utf8");
+    expect(runGit(["add", "-A"]).status).toBe(0);
+    expect(runGit(["commit", "--no-gpg-sign", "-m", "Add Japanese file"]).status).toBe(0);
+
+    writeFileSync(trackedJp, "export const Button = () => <button>後</button>;\n", "utf8");
+    const untrackedJp = join(root, "src", "見出し.tsx");
+    writeFileSync(untrackedJp, "export const Heading = () => <h1>見出し</h1>;\n", "utf8");
+
+    const result = await getJson<{ changes: string[] }>("/api/git/status");
+
+    expect(result.res.status).toBe(200);
+    expect(result.body.changes).toContain(" M src/ボタン.tsx");
+    expect(result.body.changes).toContain("?? src/見出し.tsx");
+    for (const line of result.body.changes) {
+      expect(line).not.toContain("\r");
+      expect(line).not.toMatch(/\\[0-7]{3}/);
+    }
+  }, 15_000);
+
+  it("decodes valid UTF-8 git status lines and preserves distinct invalid UTF-8 bytes", () => {
+    const validUtf8 = Buffer.from("?? src/見出し.tsx", "utf8");
+    expect(decodeGitStatusLine(validUtf8)).toBe("?? src/見出し.tsx");
+
+    const invalidFe = Buffer.concat([
+      Buffer.from("?? src/", "ascii"),
+      Buffer.from([0xfe]),
+      Buffer.from(".tsx", "ascii"),
+    ]);
+    const invalidFf = Buffer.concat([
+      Buffer.from("?? src/", "ascii"),
+      Buffer.from([0xff]),
+      Buffer.from(".tsx", "ascii"),
+    ]);
+
+    const decodedFe = decodeGitStatusLine(invalidFe);
+    const decodedFf = decodeGitStatusLine(invalidFf);
+
+    expect(decodedFe).not.toContain("\uFFFD");
+    expect(decodedFf).not.toContain("\uFFFD");
+    expect(decodedFe).not.toBe(decodedFf);
+    expect(decodedFe).toBe("?? src/\\376.tsx");
+    expect(decodedFf).toBe("?? src/\\377.tsx");
+  });
 });
 
 describe("project switch while a history write is in flight", () => {
@@ -2386,4 +3094,434 @@ describe("file write hardening", () => {
     expect(readdirSync(join(root, ".git")).filter((n) => n.includes(".tmp-"))).toEqual([]);
     expect(readdirSync(join(root, "real")).filter((n) => n.includes(".tmp-"))).toEqual([]);
   });
+});
+
+describe("expectedRoot guard and git commit serialization", () => {
+  const MISMATCH_MSG =
+    "開いているプロジェクトが切り替わっています。画面を更新してからやり直してください。";
+
+  it("returns 409 without side effects on /api/git/commit when expectedRoot does not match", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+    writeFileSync(filePath, editedContent, "utf8");
+    const headBefore = String(runGit(["rev-parse", "HEAD"]).stdout).trim();
+
+    const result = await postJson<{ error: string }>("/api/git/commit", {
+      message: "Should not commit",
+      expectedRoot: join(root, "..", "different-project"),
+    });
+
+    expect(result.res.status).toBe(409);
+    expect(result.body.error).toBe(MISMATCH_MSG);
+    expect(String(runGit(["rev-parse", "HEAD"]).stdout).trim()).toBe(headBefore);
+    expect(String(runGit(["status", "--porcelain"]).stdout).trim()).not.toBe("");
+  }, 15_000);
+
+  it("returns 409 without side effects on /api/edit/apply, /reject, /undo, and /redo when expectedRoot does not match", async () => {
+    const otherRoot = join(root, "..", "other-project");
+
+    // apply: 409 かつファイル不変・提案残存
+    const proposal = await requestProposal();
+    const applyRes = await postJson<{ error: string }>("/api/edit/apply", {
+      proposalId: proposal.proposalId,
+      expectedRoot: otherRoot,
+    });
+    expect(applyRes.res.status).toBe(409);
+    expect(applyRes.body.error).toBe(MISMATCH_MSG);
+    expect(readFileSync(filePath, "utf8")).toBe(originalContent);
+    expect(__stores.proposalStore.has(proposal.proposalId)).toBe(true);
+
+    // reject: 409 かつ提案残存
+    const rejectRes = await postJson<{ error: string }>("/api/edit/reject", {
+      proposalId: proposal.proposalId,
+      expectedRoot: otherRoot,
+    });
+    expect(rejectRes.res.status).toBe(409);
+    expect(rejectRes.body.error).toBe(MISMATCH_MSG);
+    expect(__stores.proposalStore.has(proposal.proposalId)).toBe(true);
+
+    // 正常に apply して undoStack を積む
+    const okApply = await postJson<{ ok: true }>("/api/edit/apply", {
+      proposalId: proposal.proposalId,
+      expectedRoot: root,
+    });
+    expect(okApply.res.status).toBe(200);
+    expect(readFileSync(filePath, "utf8")).toBe(editedContent);
+
+    // undo: 409 かつファイル不変・undoStack 不変
+    const undoRes = await postJson<{ error: string }>("/api/edit/undo", {
+      expectedRoot: otherRoot,
+    });
+    expect(undoRes.res.status).toBe(409);
+    expect(undoRes.body.error).toBe(MISMATCH_MSG);
+    expect(readFileSync(filePath, "utf8")).toBe(editedContent);
+    expect(__stores.undoStack.length).toBe(1);
+
+    // 正常に undo して redoStack を積む
+    const okUndo = await postJson<{ ok: true }>("/api/edit/undo", {
+      expectedRoot: root,
+    });
+    expect(okUndo.res.status).toBe(200);
+    expect(readFileSync(filePath, "utf8")).toBe(originalContent);
+
+    // redo: 409 かつファイル不変・redoStack 不変
+    const redoRes = await postJson<{ error: string }>("/api/edit/redo", {
+      expectedRoot: otherRoot,
+    });
+    expect(redoRes.res.status).toBe(409);
+    expect(redoRes.body.error).toBe(MISMATCH_MSG);
+    expect(readFileSync(filePath, "utf8")).toBe(originalContent);
+    expect(__stores.redoStack.length).toBe(1);
+  });
+
+  it("returns 409 without invoking generation on /api/edit, /api/edit/stream, and /api/edit/candidate when expectedRoot does not match", async () => {
+    const otherRoot = join(root, "..", "other-project");
+    claudeMock.streamComplete.mockClear();
+    claudeMock.complete.mockClear();
+
+    const editRes = await postJson<{ error: string }>("/api/edit", {
+      descriptor: descriptorFor(filePath),
+      instruction: "Change label",
+      expectedRoot: otherRoot,
+    });
+    expect(editRes.res.status).toBe(409);
+    expect(editRes.body.error).toBe(MISMATCH_MSG);
+
+    const streamRes = await postJson<{ error: string }>("/api/edit/stream", {
+      descriptor: descriptorFor(filePath),
+      instruction: "Change label",
+      expectedRoot: otherRoot,
+    });
+    expect(streamRes.res.status).toBe(409);
+    expect(streamRes.body.error).toBe(MISMATCH_MSG);
+
+    const candRes = await postJson<{ error: string }>("/api/edit/candidate", {
+      file: filePath,
+      instruction: "Change label",
+      expectedRoot: otherRoot,
+    });
+    expect(candRes.res.status).toBe(409);
+    expect(candRes.body.error).toBe(MISMATCH_MSG);
+
+    expect(claudeMock.streamComplete).not.toHaveBeenCalled();
+    expect(claudeMock.complete).not.toHaveBeenCalled();
+  });
+
+  it("returns 400 when expectedRoot is not a string", async () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["/api/git/commit", { message: "x", expectedRoot: 123 }],
+      ["/api/edit/apply", { proposalId: "p1", expectedRoot: 123 }],
+      ["/api/edit/undo", { expectedRoot: 123 }],
+      ["/api/edit/redo", { expectedRoot: 123 }],
+      ["/api/edit/reject", { proposalId: "p1", expectedRoot: 123 }],
+      [
+        "/api/edit",
+        { descriptor: descriptorFor(filePath), instruction: "x", expectedRoot: 123 },
+      ],
+      [
+        "/api/edit/stream",
+        { descriptor: descriptorFor(filePath), instruction: "x", expectedRoot: 123 },
+      ],
+      ["/api/edit/candidate", { file: filePath, instruction: "x", expectedRoot: 123 }],
+    ];
+
+    for (const [path, payload] of cases) {
+      const res = await postJson<{ error: string }>(path, payload);
+      expect(res.res.status, path).toBe(400);
+      expect(res.body.error, path).toContain("expectedRoot");
+    }
+  });
+
+  it("returns 409 when expectedRoot is provided but no project is open", async () => {
+    const getRootSpy = vi.spyOn(state, "getRoot").mockReturnValue(null);
+    try {
+      const commitRes = await postJson<{ error: string }>("/api/git/commit", {
+        message: "x",
+        expectedRoot: root,
+      });
+      expect(commitRes.res.status).toBe(409);
+      expect(commitRes.body.error).toBe(MISMATCH_MSG);
+
+      const applyRes = await postJson<{ error: string }>("/api/edit/apply", {
+        proposalId: "p1",
+        expectedRoot: root,
+      });
+      expect(applyRes.res.status).toBe(409);
+      expect(applyRes.body.error).toBe(MISMATCH_MSG);
+
+      const candRes = await postJson<{ error: string }>("/api/edit/candidate", {
+        file: filePath,
+        instruction: "x",
+        expectedRoot: root,
+      });
+      expect(candRes.res.status).toBe(409);
+      expect(candRes.body.error).toBe(MISMATCH_MSG);
+    } finally {
+      getRootSpy.mockRestore();
+    }
+  });
+
+  it("succeeds when expectedRoot matches via normalized path (trailing slash) and when omitted", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+    const normalizedVariant = `${root}/`;
+    claudeMock.complete.mockResolvedValueOnce(editedContent);
+    const editRes = await postJson<ProposalBody>("/api/edit", {
+      descriptor: descriptorFor(filePath),
+      instruction: "Change label",
+      expectedRoot: normalizedVariant,
+    });
+    expect(editRes.res.status).toBe(200);
+    expect(editRes.body.ok).toBe(true);
+
+    const applyRes = await postJson<{ ok: true }>("/api/edit/apply", {
+      proposalId: editRes.body.proposalId,
+      expectedRoot: normalizedVariant,
+    });
+    expect(applyRes.res.status).toBe(200);
+
+    const undoRes = await postJson<{ ok: true }>("/api/edit/undo", {
+      expectedRoot: normalizedVariant,
+    });
+    expect(undoRes.res.status).toBe(200);
+
+    const redoRes = await postJson<{ ok: true }>("/api/edit/redo", {
+      expectedRoot: normalizedVariant,
+    });
+    expect(redoRes.res.status).toBe(200);
+
+    const commitRes = await postJson<{ ok: true }>("/api/git/commit", {
+      message: "Matched root commit",
+      expectedRoot: normalizedVariant,
+    });
+    expect(commitRes.res.status).toBe(200);
+    expect(commitRes.body.ok).toBe(true);
+
+    // 省略時も従来どおり動作する
+    claudeMock.complete.mockResolvedValueOnce(originalContent);
+    const omittedEdit = await postJson<ProposalBody>("/api/edit", {
+      descriptor: descriptorFor(filePath),
+      instruction: "Revert",
+    });
+    expect(omittedEdit.res.status).toBe(200);
+    const omittedReject = await postJson<{ ok: true }>("/api/edit/reject", {
+      proposalId: omittedEdit.body.proposalId,
+    });
+    expect(omittedReject.res.status).toBe(200);
+  }, 15_000);
+
+  it("rejects /api/git/commit with 409 while a project switch is pending", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+    const proposal = await requestProposal();
+    const actualRename = fsPromisesMock.actual.rename;
+    const renameStarted = deferred();
+    const releaseRename = deferred();
+    let delayed = false;
+    fsPromisesMock.rename.mockImplementation(async (...args: any[]) => {
+      if (!delayed && String(args[1]) === filePath) {
+        delayed = true;
+        renameStarted.resolve();
+        await releaseRename.promise;
+      }
+      return actualRename(...args);
+    });
+
+    const oldRoot = root;
+    const headBefore = String(runGit(["rev-parse", "HEAD"]).stdout).trim();
+    const writePromise = postJson("/api/edit/apply", {
+      proposalId: proposal.proposalId,
+      expectedRoot: oldRoot,
+    });
+    await renameStarted.promise;
+
+    const nextRoot = mkdtempSync(join(tmpdir(), "uim-api-switch-git-"));
+    mkdirSync(join(nextRoot, "src"), { recursive: true });
+    writeFileSync(join(nextRoot, "src", "App.tsx"), originalContent, "utf8");
+    const openPromise = postJson(
+      "/api/project/open",
+      { path: nextRoot, runCommand: "echo test-server-ready" },
+      { host: "localhost:5174" }
+    );
+    await delay(50);
+
+    const rejected = await postJson<{ error: string }>("/api/git/commit", {
+      message: "During switch",
+      expectedRoot: oldRoot,
+    });
+    expect(rejected.res.status).toBe(409);
+    expect(rejected.body.error).toContain("切り替え中");
+
+    releaseRename.resolve();
+    expect((await writePromise).res.status).toBe(200);
+    await openPromise;
+    expect(state.getRoot()).toBe(nextRoot);
+    expect(String(runGit(["rev-parse", "HEAD"], oldRoot).stdout).trim()).toBe(headBefore);
+    root = nextRoot;
+    filePath = join(nextRoot, "src", "App.tsx");
+    rmSync(oldRoot, { recursive: true, force: true });
+  }, 15_000);
+
+  it("serializes /api/git/commit behind an in-flight /api/edit/apply via historyLock", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+    const proposal = await requestProposal();
+    const actualRename = fsPromisesMock.actual.rename;
+    const renameStarted = deferred();
+    const releaseRename = deferred();
+    let delayed = false;
+    fsPromisesMock.rename.mockImplementation(async (...args: any[]) => {
+      if (!delayed && String(args[1]) === filePath) {
+        delayed = true;
+        renameStarted.resolve();
+        await releaseRename.promise;
+      }
+      return actualRename(...args);
+    });
+
+    const applyPromise = postJson<{ ok: true }>("/api/edit/apply", {
+      proposalId: proposal.proposalId,
+      expectedRoot: root,
+    });
+    await renameStarted.promise;
+
+    let commitSettled = false;
+    const commitPromise = postJson<{ ok?: boolean; error?: string }>("/api/git/commit", {
+      message: "Serialized commit",
+      expectedRoot: root,
+    }).finally(() => {
+      commitSettled = true;
+    });
+
+    try {
+      await delay(80);
+      // apply の履歴ロック解放前に commit が完了してはならない
+      expect(commitSettled).toBe(false);
+    } finally {
+      releaseRename.resolve();
+    }
+    const [applyRes, commitRes] = await Promise.all([applyPromise, commitPromise]);
+    expect(applyRes.res.status).toBe(200);
+    expect(commitRes.res.status).toBe(200);
+    expect(commitRes.body.ok).toBe(true);
+    // コミットされた HEAD に適用後の内容が入っていること
+    expect(String(runGit(["show", "HEAD:src/App.tsx"]).stdout)).toBe(editedContent);
+  }, 15_000);
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a symlink alias pointing to the current root instead of re-resolving symlinks",
+    async () => {
+      const linkPath = join(dirname(root), `uim-root-link-${Date.now()}`);
+      symlinkSync(root, linkPath);
+      try {
+        const res = await postJson<{ error: string }>("/api/edit/undo", {
+          expectedRoot: linkPath,
+        });
+        expect(res.res.status).toBe(409);
+        expect(res.body.error).toBe(MISMATCH_MSG);
+      } finally {
+        rmSync(linkPath, { force: true });
+      }
+    }
+  );
+
+  it("compares expectedRoot case-sensitively without lowercasing", async () => {
+    const toggled = root.replace(/[a-z]/, (ch) => ch.toUpperCase());
+    expect(toggled).not.toBe(root);
+    const res = await postJson<{ error: string }>("/api/edit/undo", {
+      expectedRoot: toggled,
+    });
+    expect(res.res.status).toBe(409);
+    expect(res.body.error).toBe(MISMATCH_MSG);
+  });
+
+  it("returns 409 on omitted expectedRoot when project switches while reading the request body (/api/git/commit, /undo, /redo)", async (ctx) => {
+    if (!gitAvailable() || !initGitRepo(root)) {
+      ctx.skip();
+      return;
+    }
+
+    const otherRoot = mkdtempSync(join(tmpdir(), "uim-api-body-switch-"));
+    mkdirSync(join(otherRoot, "src"), { recursive: true });
+    const otherFile = join(otherRoot, "src", "App.tsx");
+    writeFileSync(otherFile, originalContent, "utf8");
+    expect(initGitRepo(otherRoot)).toBe(true);
+    writeFileSync(otherFile, editedContent, "utf8");
+    const otherHeadBefore = String(runGit(["rev-parse", "HEAD"], otherRoot).stdout).trim();
+
+    async function postWithBodySwitch(
+      path: string,
+      payload: Record<string, unknown>,
+      onBeforeBodyComplete: () => Promise<void>
+    ): Promise<JsonResponse<{ error?: string }>> {
+      const encoder = new TextEncoder();
+      const raw = JSON.stringify(payload);
+      const bodyStarted = deferred();
+      const releaseBody = deferred();
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(encoder.encode(raw.slice(0, 1)));
+          bodyStarted.resolve();
+          await releaseBody.promise;
+          controller.enqueue(encoder.encode(raw.slice(1)));
+          controller.close();
+        },
+      });
+      const reqPromise = app.request(path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: stream,
+        // @ts-expect-error Node fetch requires duplex for ReadableStream bodies
+        duplex: "half",
+      });
+      await bodyStarted.promise;
+      await onBeforeBodyComplete();
+      releaseBody.resolve();
+      const res = await reqPromise;
+      return { res, body: (await res.json()) as { error?: string } };
+    }
+
+    try {
+      // /api/git/commit: ボディ読取中に別プロジェクトへ切替 -> 409 かつ新プロジェクトにコミットされない
+      const commitRes = await postWithBodySwitch(
+        "/api/git/commit",
+        { message: "Stale client commit" },
+        async () => {
+          await openProject(otherRoot, { command: "npm run dev" });
+        }
+      );
+      expect(commitRes.res.status).toBe(409);
+      expect(commitRes.body.error).toBe(MISMATCH_MSG);
+      expect(String(runGit(["rev-parse", "HEAD"], otherRoot).stdout).trim()).toBe(
+        otherHeadBefore
+      );
+
+      // /api/edit/undo: ボディ読取中に別プロジェクトへ切替 -> 409
+      await openProject(root, { command: "npm run dev" });
+      const undoRes = await postWithBodySwitch("/api/edit/undo", {}, async () => {
+        await openProject(otherRoot, { command: "npm run dev" });
+      });
+      expect(undoRes.res.status).toBe(409);
+      expect(undoRes.body.error).toBe(MISMATCH_MSG);
+
+      // /api/edit/redo: ボディ読取中に別プロジェクトへ切替 -> 409
+      await openProject(root, { command: "npm run dev" });
+      const redoRes = await postWithBodySwitch("/api/edit/redo", {}, async () => {
+        await openProject(otherRoot, { command: "npm run dev" });
+      });
+      expect(redoRes.res.status).toBe(409);
+      expect(redoRes.body.error).toBe(MISMATCH_MSG);
+    } finally {
+      await openProject(root, { command: "npm run dev" });
+      rmSync(otherRoot, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

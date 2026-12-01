@@ -22,6 +22,8 @@ export interface CompleteOpts {
   system?: string;
   maxTokens?: number;
   allowTruncated?: boolean;
+  /** 中断シグナル。発火したら SDK のストリームを abort する。 */
+  signal?: AbortSignal;
 }
 
 const TRUNCATED_MESSAGE =
@@ -57,12 +59,17 @@ export async function complete(
   opts: CompleteOpts = {}
 ): Promise<string> {
   const c = getClient();
-  const res = await c.messages.create({
-    model: opts.model || env.editModel,
-    max_tokens: opts.maxTokens ?? 8000,
-    system: opts.system,
-    messages: [{ role: "user", content: prompt }],
-  });
+  const { signal } = opts;
+  signal?.throwIfAborted();
+  const res = await c.messages.create(
+    {
+      model: opts.model || env.editModel,
+      max_tokens: opts.maxTokens ?? 8000,
+      system: opts.system,
+      messages: [{ role: "user", content: prompt }],
+    },
+    ...(signal ? [{ signal }] : [])
+  );
   return extractText(res.content, res.stop_reason, opts.allowTruncated);
 }
 
@@ -73,13 +80,20 @@ export async function streamComplete(
   onProgress?: (info: { chars: number; tail: string }) => void
 ): Promise<string> {
   const c = getClient();
-  const stream = c.messages.stream({
-    model: opts.model || env.editModel,
-    max_tokens: opts.maxTokens ?? 64000,
-    system: opts.system,
-    messages: [{ role: "user", content: prompt }],
-    ...(opts.adaptive ? { thinking: { type: "adaptive" as const } } : {}),
-  });
+  const { signal } = opts;
+  signal?.throwIfAborted();
+  const stream = c.messages.stream(
+    {
+      model: opts.model || env.editModel,
+      max_tokens: opts.maxTokens ?? 64000,
+      system: opts.system,
+      messages: [{ role: "user", content: prompt }],
+      ...(opts.adaptive ? { thinking: { type: "adaptive" as const } } : {}),
+    },
+    ...(signal ? [{ signal }] : [])
+  );
+  const onAbort = () => stream.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
 
   let accumulated = "";
   let lastProgressAt = 0;
@@ -97,7 +111,12 @@ export async function streamComplete(
     }
   });
 
-  const final = await stream.finalMessage();
+  let final;
+  try {
+    final = await stream.finalMessage();
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
   if (onProgress && lastReported !== accumulated) {
     onProgress({
       chars: accumulated.length,
@@ -108,15 +127,33 @@ export async function streamComplete(
 }
 
 /**
- * ```lang ... ``` で囲まれたコードブロックがあれば中身だけ取り出す。
- * 前置きテキストがあっても最初の開きフェンスから最後の閉じフェンスまでを抽出し、
- * 閉じフェンスは行頭の ``` のみ認識する。
+ * 3個以上のバッククォートフェンス (```lang ... ``` や ````md ... ```` など) で
+ * 囲まれたコードブロックがあれば中身だけ取り出す。
+ * 前置きテキストや開きフェンス前のインデントがあっても、最初の開きフェンスから
+ * その長さ以上の最後の行頭閉じフェンスまでを抽出する。
  * フェンスが無ければ入力を trim して返す(既存挙動)。
  */
 export function stripCodeFence(text: string): string {
-  const m = text.match(
-    /```[a-zA-Z0-9_-]*[ \t]*\r?\n([\s\S]*)^```[ \t]*\r?\n?$/m
-  );
-  if (!m) return text.trim();
-  return m[1].replace(/\r?\n$/, "");
+  const open = text.match(/(?:^|\r?\n)[ \t]*(`{3,})[a-zA-Z0-9_-]*[ \t]*\r?\n/);
+  if (!open || open.index === undefined) return text.trim();
+  const minFenceLen = open[1].length;
+  const bodyStart = open.index + open[0].length;
+  const rest = text.slice(bodyStart);
+
+  let lastCloseIndex = -1;
+  let offset = 0;
+  while (offset <= rest.length) {
+    const nl = rest.indexOf("\n", offset);
+    const lineEnd = nl === -1 ? rest.length : nl;
+    const line = rest.slice(offset, lineEnd).replace(/\r$/, "");
+    const m = /^(`+)[ \t]*$/.exec(line);
+    if (m && m[1].length >= minFenceLen) {
+      lastCloseIndex = offset;
+    }
+    if (nl === -1) break;
+    offset = nl + 1;
+  }
+
+  if (lastCloseIndex === -1) return text.trim();
+  return rest.slice(0, lastCloseIndex).replace(/\r?\n$/, "");
 }
