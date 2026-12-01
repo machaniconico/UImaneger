@@ -63,6 +63,7 @@ export interface ProjectFacts {
   hasDenoConfig?: boolean;
   hasFresh?: boolean;
   denoTask?: "dev" | "start";
+  denoTaskCommand?: string;
 }
 
 const STATIC_SERVER_PATH = fileURLToPath(
@@ -167,23 +168,23 @@ export function detectRunnerFromFacts(
       knownPort: true,
     };
   }
+  const denoPlan = (framework: "Fresh" | "Deno"): RunnerPlan => {
+    const task = facts.denoTask!;
+    const cmd = facts.denoTaskCommand ?? "";
+    const isDenoServeWithoutPort =
+      /\bdeno\s+serve\b/.test(cmd) && !/(?:--port\b|-p\b)/.test(cmd);
+    return {
+      framework,
+      command: "deno",
+      args: isDenoServeWithoutPort
+        ? ["task", task, "--port", String(port)]
+        : ["task", task],
+      knownPort: isDenoServeWithoutPort,
+      env: { PORT: String(port) },
+    };
+  };
   if (facts.hasFresh && facts.denoTask) {
-    return {
-      framework: "Fresh",
-      command: "deno",
-      args: ["task", facts.denoTask],
-      knownPort: false,
-      env: { PORT: String(port) },
-    };
-  }
-  if (facts.hasDenoConfig && facts.denoTask && !facts.hasPackageJson) {
-    return {
-      framework: "Deno",
-      command: "deno",
-      args: ["task", facts.denoTask],
-      knownPort: false,
-      env: { PORT: String(port) },
-    };
+    return denoPlan("Fresh");
   }
 
   if (facts.hasPackageJson) {
@@ -271,10 +272,15 @@ export function detectRunnerFromFacts(
         knownPort: true,
       };
     }
-    if (
-      deps["@builder.io/qwik-city"] ||
-      (deps["@builder.io/qwik"] && deps.vite)
-    ) {
+    if (deps["@builder.io/qwik-city"]) {
+      if (devScript) return scriptPlan("Qwik");
+      return {
+        framework: "Qwik",
+        ...binaryPlan("vite", ["--mode", "ssr", "--port", String(port), "--strictPort"]),
+        knownPort: true,
+      };
+    }
+    if (deps["@builder.io/qwik"] && deps.vite) {
       return {
         framework: "Qwik",
         ...binaryPlan("vite", ["--port", String(port), "--strictPort"]),
@@ -289,6 +295,7 @@ export function detectRunnerFromFacts(
       };
     }
     if (deps["@11ty/eleventy"]) {
+      if (devScript) return scriptPlan("Eleventy");
       return {
         framework: "Eleventy",
         ...binaryPlan("eleventy", ["--serve", `--port=${port}`]),
@@ -337,6 +344,11 @@ export function detectRunnerFromFacts(
         facts.pkgName ? `node (${facts.pkgName})` : "node"
       );
     }
+  }
+
+  // package.json に起動可能な Node FW/script が無い場合も Deno task へフォールバックする。
+  if (facts.hasDenoConfig && facts.denoTask) {
+    return denoPlan("Deno");
   }
 
   // 静的サイト (index.html → 同梱 read-only server)
@@ -408,10 +420,30 @@ function stripJsonc(input: string): string {
   return out.replace(/,\s*([}\]])/g, "$1");
 }
 
+function parseDenoTaskSpec(value: unknown): { defined: boolean; command?: string } {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? { defined: true, command: trimmed } : { defined: false };
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    const command =
+      typeof obj.command === "string" && obj.command.trim().length > 0
+        ? obj.command.trim()
+        : undefined;
+    const hasDeps =
+      Array.isArray(obj.dependencies) &&
+      obj.dependencies.some((d) => typeof d === "string" && d.trim().length > 0);
+    if (command || hasDeps) return { defined: true, command };
+  }
+  return { defined: false };
+}
+
 function readDenoConfig(root: string): {
   hasDenoConfig: boolean;
   hasFresh: boolean;
   denoTask?: "dev" | "start";
+  denoTaskCommand?: string;
 } {
   let raw = "";
   for (const name of ["deno.json", "deno.jsonc"]) {
@@ -433,13 +465,14 @@ function readDenoConfig(root: string): {
     parsed && typeof parsed.tasks === "object" && parsed.tasks !== null
       ? (parsed.tasks as Record<string, unknown>)
       : {};
-  const hasDevTask = typeof tasks.dev === "string" && tasks.dev.trim().length > 0;
-  const hasStartTask = typeof tasks.start === "string" && tasks.start.trim().length > 0;
-  const denoTask: "dev" | "start" | undefined = hasDevTask
+  const devSpec = parseDenoTaskSpec(tasks.dev);
+  const startSpec = parseDenoTaskSpec(tasks.start);
+  const denoTask: "dev" | "start" | undefined = devSpec.defined
     ? "dev"
-    : hasStartTask
+    : startSpec.defined
       ? "start"
       : undefined;
+  const denoTaskCommand = devSpec.defined ? devSpec.command : startSpec.command;
 
   const imports =
     parsed && typeof parsed.imports === "object" && parsed.imports !== null
@@ -455,7 +488,7 @@ function readDenoConfig(root: string): {
     hasFreshImport ||
     hasAnyConfig(root, ["fresh.config.ts", "fresh.config.js", "fresh.config.mjs"]);
 
-  return { hasDenoConfig: true, hasFresh, denoTask };
+  return { hasDenoConfig: true, hasFresh, denoTask, denoTaskCommand };
 }
 
 function hasAnyConfig(root: string, names: string[]): boolean {
@@ -610,6 +643,7 @@ export function readFacts(root: string): ProjectFacts {
     hasDenoConfig: deno.hasDenoConfig,
     hasFresh: deno.hasFresh,
     denoTask: deno.denoTask,
+    denoTaskCommand: deno.denoTaskCommand,
   };
 }
 

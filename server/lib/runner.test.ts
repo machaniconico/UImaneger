@@ -135,7 +135,14 @@ describe("detectRunnerFromFacts — Node.js 系 FW 判別", () => {
     );
     expect(qwik.framework).toBe("Qwik");
     expect(qwik.knownPort).toBe(true);
-    expect(qwik.args).toEqual(["vite", "--port", "5173", "--strictPort"]);
+    expect(qwik.args).toEqual(["vite", "--mode", "ssr", "--port", "5173", "--strictPort"]);
+
+    const qwikScript = detectRunnerFromFacts(
+      nodeFacts({ "@builder.io/qwik-city": "^1.9.0" }, { dev: "vite --mode ssr" }),
+      5173
+    );
+    expect(qwikScript.framework).toBe("Qwik");
+    expect(qwikScript.args).toEqual(["run", "dev"]);
 
     const docusaurus = detectRunnerFromFacts(
       nodeFacts({ "@docusaurus/core": "^3.7.0" }),
@@ -153,6 +160,13 @@ describe("detectRunnerFromFacts — Node.js 系 FW 判別", () => {
     expect(eleventy.knownPort).toBe(true);
     expect(eleventy.args).toEqual(["eleventy", "--serve", "--port=8080"]);
 
+    const eleventyScript = detectRunnerFromFacts(
+      nodeFacts({ "@11ty/eleventy": "^3.0.0" }, { dev: "eleventy --serve --input=src" }),
+      8080
+    );
+    expect(eleventyScript.framework).toBe("Eleventy");
+    expect(eleventyScript.args).toEqual(["run", "dev"]);
+
     const gatsby = detectRunnerFromFacts(
       nodeFacts({ gatsby: "^5.14.0" }),
       8000
@@ -162,7 +176,7 @@ describe("detectRunnerFromFacts — Node.js 系 FW 判別", () => {
     expect(gatsby.args).toEqual(["gatsby", "develop", "-p", "8000", "-H", "127.0.0.1"]);
   });
 
-  it("reads deno.jsonc (preserving URLs in strings) for Deno and Fresh projects", () => {
+  it("reads deno.jsonc (preserving URLs, object tasks, deno serve --port, and package.json fallback)", () => {
     const root = mkdtempSync(join(tmpdir(), "uim-deno-"));
     try {
       writeFileSync(
@@ -184,18 +198,27 @@ describe("detectRunnerFromFacts — Node.js 系 FW 判別", () => {
       expect(plan.knownPort).toBe(false);
       expect(plan.env?.PORT).toBe("8000");
 
+      // Object-form deno serve task gets --port appended
       rmSync(join(root, "deno.jsonc"));
       writeFileSync(
         join(root, "deno.json"),
-        JSON.stringify({ tasks: { dev: "deno run --allow-net main.ts" } })
+        JSON.stringify({ tasks: { dev: { command: "deno serve main.ts" } } })
       );
       plan = detectRunner(root, 8001);
       expect(plan.framework).toBe("Deno");
       expect(plan.command).toBe("deno");
-      expect(plan.args).toEqual(["task", "dev"]);
+      expect(plan.args).toEqual(["task", "dev", "--port", "8001"]);
+      expect(plan.knownPort).toBe(true);
       expect(plan.env?.PORT).toBe("8001");
 
-      // When package.json is also present on a non-Fresh repo, Node wins
+      // package.json without runnable Node FW/script falls back to Deno task
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({ dependencies: { zod: "^3.0.0" } })
+      );
+      expect(detectRunner(root, 8002).framework).toBe("Deno");
+
+      // package.json WITH a runnable Node FW takes precedence over plain Deno
       writeFileSync(
         join(root, "package.json"),
         JSON.stringify({ dependencies: { vite: "^7.0.0" } })
