@@ -60,6 +60,9 @@ export interface ProjectFacts {
   hasGradleWrapper?: boolean;
   aspNetProject?: string;
   hasPhoenix?: boolean;
+  hasDenoConfig?: boolean;
+  hasFresh?: boolean;
+  denoTask?: "dev" | "start";
 }
 
 const STATIC_SERVER_PATH = fileURLToPath(
@@ -164,6 +167,24 @@ export function detectRunnerFromFacts(
       knownPort: true,
     };
   }
+  if (facts.hasFresh && facts.denoTask) {
+    return {
+      framework: "Fresh",
+      command: "deno",
+      args: ["task", facts.denoTask],
+      knownPort: false,
+      env: { PORT: String(port) },
+    };
+  }
+  if (facts.hasDenoConfig && facts.denoTask && !facts.hasPackageJson) {
+    return {
+      framework: "Deno",
+      command: "deno",
+      args: ["task", facts.denoTask],
+      knownPort: false,
+      env: { PORT: String(port) },
+    };
+  }
 
   if (facts.hasPackageJson) {
     const deps: Record<string, string> = {
@@ -243,6 +264,44 @@ export function detectRunnerFromFacts(
         knownPort: true,
       };
     }
+    if (deps["@solidjs/start"]) {
+      return {
+        framework: "SolidStart",
+        ...binaryPlan("vinxi", ["dev", "--port", String(port)]),
+        knownPort: true,
+      };
+    }
+    if (
+      deps["@builder.io/qwik-city"] ||
+      (deps["@builder.io/qwik"] && deps.vite)
+    ) {
+      return {
+        framework: "Qwik",
+        ...binaryPlan("vite", ["--port", String(port), "--strictPort"]),
+        knownPort: true,
+      };
+    }
+    if (deps["@docusaurus/core"]) {
+      return {
+        framework: "Docusaurus",
+        ...binaryPlan("docusaurus", ["start", "--port", String(port), "--no-open"]),
+        knownPort: true,
+      };
+    }
+    if (deps["@11ty/eleventy"]) {
+      return {
+        framework: "Eleventy",
+        ...binaryPlan("eleventy", ["--serve", `--port=${port}`]),
+        knownPort: true,
+      };
+    }
+    if (deps.gatsby) {
+      return {
+        framework: "Gatsby",
+        ...binaryPlan("gatsby", ["develop", "-p", String(port), "-H", "127.0.0.1"]),
+        knownPort: true,
+      };
+    }
     if (deps.vite || /(?<![\w-])vite(?![\w-])/.test(devScript)) {
       return {
         framework: "Vite",
@@ -303,6 +362,100 @@ function readPkg(root: string): any | null {
   } catch {
     return null;
   }
+}
+
+/** 文字列リテラル内の // や /* を壊さずに JSONC のコメントと末尾カンマを除去する。 */
+function stripJsonc(input: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    const next = input[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < input.length && input[i] !== "\n") i++;
+      if (i < input.length) out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) {
+        if (input[i] === "\n") out += "\n";
+        i++;
+      }
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+function readDenoConfig(root: string): {
+  hasDenoConfig: boolean;
+  hasFresh: boolean;
+  denoTask?: "dev" | "start";
+} {
+  let raw = "";
+  for (const name of ["deno.json", "deno.jsonc"]) {
+    const content = readProjectText(root, name);
+    if (content) {
+      raw = content;
+      break;
+    }
+  }
+  if (!raw) return { hasDenoConfig: false, hasFresh: false };
+
+  let parsed: any = null;
+  try {
+    parsed = JSON.parse(stripJsonc(raw));
+  } catch {
+    return { hasDenoConfig: true, hasFresh: false };
+  }
+  const tasks =
+    parsed && typeof parsed.tasks === "object" && parsed.tasks !== null
+      ? (parsed.tasks as Record<string, unknown>)
+      : {};
+  const hasDevTask = typeof tasks.dev === "string" && tasks.dev.trim().length > 0;
+  const hasStartTask = typeof tasks.start === "string" && tasks.start.trim().length > 0;
+  const denoTask: "dev" | "start" | undefined = hasDevTask
+    ? "dev"
+    : hasStartTask
+      ? "start"
+      : undefined;
+
+  const imports =
+    parsed && typeof parsed.imports === "object" && parsed.imports !== null
+      ? (parsed.imports as Record<string, unknown>)
+      : {};
+  const hasFreshImport = Object.entries(imports).some(
+    ([k, v]) =>
+      k === "$fresh/" ||
+      k === "fresh" ||
+      (typeof v === "string" && /(?:deno\.land\/x\/fresh\b|jsr:@fresh\/)/i.test(v))
+  );
+  const hasFresh =
+    hasFreshImport ||
+    hasAnyConfig(root, ["fresh.config.ts", "fresh.config.js", "fresh.config.mjs"]);
+
+  return { hasDenoConfig: true, hasFresh, denoTask };
 }
 
 function hasAnyConfig(root: string, names: string[]): boolean {
@@ -393,6 +546,7 @@ export function readFacts(root: string): ProjectFacts {
     readProjectText(root, "build.gradle.kts"),
   ].join("\n");
   const mix = readProjectText(root, "mix.exs");
+  const deno = readDenoConfig(root);
   const managePy = readProjectText(root, "manage.py");
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
@@ -453,6 +607,9 @@ export function readFacts(root: string): ProjectFacts {
     hasGradleWrapper: hasAnyConfig(root, ["gradlew", "gradlew.bat"]),
     aspNetProject: findAspNetProject(root),
     hasPhoenix: Boolean(mix) && /:phoenix\b/.test(mix),
+    hasDenoConfig: deno.hasDenoConfig,
+    hasFresh: deno.hasFresh,
+    denoTask: deno.denoTask,
   };
 }
 

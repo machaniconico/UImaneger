@@ -72,6 +72,8 @@ jobs:
             runtimes: node
           - os: ubuntu-latest
             runtimes: ruby,elixir
+          - os: ubuntu-latest
+            runtimes: node-extra,deno
           - os: windows-latest
             runtimes: python,php,go,java,dotnet
           - os: macos-latest
@@ -145,6 +147,10 @@ jobs:
         with:
           otp-version: '27'
           elixir-version: '1.18'
+      - uses: denoland/setup-deno@v2
+        if: contains(matrix.runtimes, 'deno')
+        with:
+          deno-version: v2.x
       - run: npm ci
       - name: Run target processes and record evidence
         shell: bash

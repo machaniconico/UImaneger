@@ -240,6 +240,17 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
   eq("Remix via config", plan.framework, "Remix");
 }
 
+// SolidStart / Qwik / Docusaurus / Eleventy / Gatsby / Deno / Fresh
+{
+  eq("SolidStart", detectRunnerFromFacts(nodeFacts({ "@solidjs/start": "^1.0.0", vite: "^5.0.0" }), 3000).framework, "SolidStart");
+  eq("Qwik", detectRunnerFromFacts(nodeFacts({ "@builder.io/qwik-city": "^1.9.0", vite: "^5.0.0" }), 5173).framework, "Qwik");
+  eq("Docusaurus", detectRunnerFromFacts(nodeFacts({ "@docusaurus/core": "^3.7.0" }), 3000).framework, "Docusaurus");
+  eq("Eleventy", detectRunnerFromFacts(nodeFacts({ "@11ty/eleventy": "^3.0.0" }), 8080).framework, "Eleventy");
+  eq("Gatsby", detectRunnerFromFacts(nodeFacts({ gatsby: "^5.14.0" }), 8000).framework, "Gatsby");
+  eq("Fresh", detectRunnerFromFacts(emptyFacts({ hasDenoConfig: true, hasFresh: true, denoTask: "start" }), 8000).framework, "Fresh");
+  eq("Deno", detectRunnerFromFacts(emptyFacts({ hasDenoConfig: true, denoTask: "dev" }), 8000).framework, "Deno");
+}
+
 // Rails
 {
   const plan = detectRunnerFromFacts(

@@ -119,6 +119,92 @@ describe("detectRunnerFromFacts — Node.js 系 FW 判別", () => {
     expect(plan.framework).toBe("Remix");
     expect(plan.args).toEqual(["run", "dev"]);
   });
+
+  it("detects SolidStart, Qwik, Docusaurus, Eleventy, and Gatsby ahead of generic Vite", () => {
+    const solid = detectRunnerFromFacts(
+      nodeFacts({ "@solidjs/start": "^1.0.0", vite: "^5.0.0" }),
+      3000
+    );
+    expect(solid.framework).toBe("SolidStart");
+    expect(solid.knownPort).toBe(true);
+    expect(solid.args).toEqual(["vinxi", "dev", "--port", "3000"]);
+
+    const qwik = detectRunnerFromFacts(
+      nodeFacts({ "@builder.io/qwik-city": "^1.9.0", vite: "^5.0.0" }),
+      5173
+    );
+    expect(qwik.framework).toBe("Qwik");
+    expect(qwik.knownPort).toBe(true);
+    expect(qwik.args).toEqual(["vite", "--port", "5173", "--strictPort"]);
+
+    const docusaurus = detectRunnerFromFacts(
+      nodeFacts({ "@docusaurus/core": "^3.7.0" }),
+      3000
+    );
+    expect(docusaurus.framework).toBe("Docusaurus");
+    expect(docusaurus.knownPort).toBe(true);
+    expect(docusaurus.args).toEqual(["docusaurus", "start", "--port", "3000", "--no-open"]);
+
+    const eleventy = detectRunnerFromFacts(
+      nodeFacts({ "@11ty/eleventy": "^3.0.0" }),
+      8080
+    );
+    expect(eleventy.framework).toBe("Eleventy");
+    expect(eleventy.knownPort).toBe(true);
+    expect(eleventy.args).toEqual(["eleventy", "--serve", "--port=8080"]);
+
+    const gatsby = detectRunnerFromFacts(
+      nodeFacts({ gatsby: "^5.14.0" }),
+      8000
+    );
+    expect(gatsby.framework).toBe("Gatsby");
+    expect(gatsby.knownPort).toBe(true);
+    expect(gatsby.args).toEqual(["gatsby", "develop", "-p", "8000", "-H", "127.0.0.1"]);
+  });
+
+  it("reads deno.jsonc (preserving URLs in strings) for Deno and Fresh projects", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-deno-"));
+    try {
+      writeFileSync(
+        join(root, "deno.jsonc"),
+        `{
+  // comment
+  "tasks": {
+    "start": "deno run -A dev.ts",
+  },
+  "imports": {
+    "$fresh/": "https://deno.land/x/fresh@1.7.3/",
+  }
+}\n`
+      );
+      let plan = detectRunner(root, 8000);
+      expect(plan.framework).toBe("Fresh");
+      expect(plan.command).toBe("deno");
+      expect(plan.args).toEqual(["task", "start"]);
+      expect(plan.knownPort).toBe(false);
+      expect(plan.env?.PORT).toBe("8000");
+
+      rmSync(join(root, "deno.jsonc"));
+      writeFileSync(
+        join(root, "deno.json"),
+        JSON.stringify({ tasks: { dev: "deno run --allow-net main.ts" } })
+      );
+      plan = detectRunner(root, 8001);
+      expect(plan.framework).toBe("Deno");
+      expect(plan.command).toBe("deno");
+      expect(plan.args).toEqual(["task", "dev"]);
+      expect(plan.env?.PORT).toBe("8001");
+
+      // When package.json is also present on a non-Fresh repo, Node wins
+      writeFileSync(
+        join(root, "package.json"),
+        JSON.stringify({ dependencies: { vite: "^7.0.0" } })
+      );
+      expect(detectRunner(root, 5173).framework).toBe("Vite");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("detectRunnerFromFacts — 非 Node プロジェクト判別", () => {
