@@ -239,6 +239,59 @@ urlpatterns = [path("", lambda request: HttpResponse("${marker}"))]
     },
   },
   {
+    name: "FastAPI", framework: "FastAPI", runtime: "python", tools: ["python"],
+    async prepare({ root, marker, run, versions }) {
+      const python = versions.python.command;
+      await run(python, ["-m", "venv", "--without-pip", ".venv"]);
+      const bin = join(root, ".venv", process.platform === "win32" ? "Scripts" : "bin");
+      const venvPython = join(bin, process.platform === "win32" ? "python.exe" : "python");
+      await run(python, [
+        "-m", "pip", "--python", venvPython, "install", "--no-cache-dir",
+        "--disable-pip-version-check", "fastapi==0.115.12", "uvicorn==0.34.2",
+      ]);
+      await writeFiles(root, {
+        "requirements.txt": "fastapi==0.115.12\nuvicorn==0.34.2\n",
+        "main.py": `from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+
+app = FastAPI()
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return "<!doctype html><p>${marker}</p>"
+`,
+      });
+      const freeze = await run(python, ["-m", "pip", "--python", venvPython, "freeze"], { capture: true });
+      return Object.fromEntries(freeze.trim().split(/\r?\n/).map((line) => line.split("==")));
+    },
+  },
+  {
+    name: "Flask", framework: "Flask", runtime: "python", tools: ["python"],
+    async prepare({ root, marker, run, versions }) {
+      const python = versions.python.command;
+      await run(python, ["-m", "venv", "--without-pip", ".venv"]);
+      const bin = join(root, ".venv", process.platform === "win32" ? "Scripts" : "bin");
+      const venvPython = join(bin, process.platform === "win32" ? "python.exe" : "python");
+      await run(python, [
+        "-m", "pip", "--python", venvPython, "install", "--no-cache-dir",
+        "--disable-pip-version-check", "Flask==3.1.1",
+      ]);
+      await writeFiles(root, {
+        "requirements.txt": "Flask==3.1.1\n",
+        "app.py": `from flask import Flask
+
+app = Flask(__name__)
+
+@app.get("/")
+def index():
+    return "<!doctype html><p>${marker}</p>"
+`,
+      });
+      const freeze = await run(python, ["-m", "pip", "--python", venvPython, "freeze"], { capture: true });
+      return Object.fromEntries(freeze.trim().split(/\r?\n/).map((line) => line.split("==")));
+    },
+  },
+  {
     name: "PHP (index.php)", framework: "PHP", runtime: "php", tools: ["php"],
     prepare: ({ root, marker }) => writeFiles(root, { "index.php": `<?php echo '${marker}';` }),
   },
@@ -382,6 +435,38 @@ end
       await run("mix", ["local.rebar", "--force"]);
       await run("mix", ["deps.get"]);
       await run("mix", ["compile"]);
+    },
+  },
+  {
+    name: "Rust", framework: "Rust", runtime: "rust", tools: ["cargo"],
+    async prepare({ root, marker, run }) {
+      await writeFiles(root, {
+        "Cargo.toml": `[package]
+name = "matrix-rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tiny_http = "0.12"
+`,
+        "src/main.rs": `use std::env;
+use tiny_http::{Header, Response, Server};
+
+fn main() {
+    let port = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
+    let addr = format!("127.0.0.1:{}", port);
+    let server = Server::http(&addr).expect("bind failed");
+    println!("Listening on http://{}", addr);
+    for request in server.incoming_requests() {
+        let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
+        let response = Response::from_string("<!doctype html><p>${marker}</p>").with_header(header);
+        let _ = request.respond(response);
+    }
+}
+`,
+      });
+      // Pre-compile before the runner's 60-second startup deadline.
+      await run("cargo", ["build"]);
     },
   },
 ];

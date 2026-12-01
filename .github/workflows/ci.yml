@@ -73,7 +73,7 @@ jobs:
           - os: ubuntu-latest
             runtimes: ruby,elixir
           - os: ubuntu-latest
-            runtimes: node-extra,deno
+            runtimes: rust,node-extra,deno
           - os: windows-latest
             runtimes: python,php,go,java,dotnet
           - os: macos-latest
@@ -147,6 +147,8 @@ jobs:
         with:
           otp-version: '27'
           elixir-version: '1.18'
+      - uses: dtolnay/rust-toolchain@stable
+        if: contains(matrix.runtimes, 'rust')
       - uses: denoland/setup-deno@v2
         if: contains(matrix.runtimes, 'deno')
         with:

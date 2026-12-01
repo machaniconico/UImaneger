@@ -277,6 +277,30 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
   ok("Django runserver", plan.args.includes("runserver"));
 }
 
+// FastAPI
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ fastApiTarget: "main:app", pythonBin: "/venv/bin/python" }),
+    8000
+  );
+  eq("FastAPI framework", plan.framework, "FastAPI");
+  eq("FastAPI knownPort", plan.knownPort, true);
+  eq("FastAPI command", plan.command, "/venv/bin/python");
+  ok("FastAPI uvicorn target", plan.args.includes("main:app"));
+}
+
+// Flask
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ flaskTarget: "app:app" }),
+    5000
+  );
+  eq("Flask framework", plan.framework, "Flask");
+  eq("Flask knownPort", plan.knownPort, true);
+  eq("Flask FLASK_APP env", plan.env?.FLASK_APP, "app:app");
+  ok("Flask run", plan.args.includes("run"));
+}
+
 // Go (PORT env, ポート固定不可)
 {
   const plan = detectRunnerFromFacts(
@@ -287,6 +311,30 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
   eq("Go not knownPort", plan.knownPort, false);
   ok("Go sets PORT env", plan.env?.PORT === "8080");
   ok("Go uses go run", plan.args[0] === "run");
+}
+
+// Rust Web (PORT / ROCKET_PORT env)
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ hasRustWeb: true }),
+    8080
+  );
+  eq("Rust framework", plan.framework, "Rust");
+  eq("Rust not knownPort", plan.knownPort, false);
+  eq("Rust command", plan.command, "cargo");
+  eq("Rust args", plan.args, ["run"]);
+  eq("Rust PORT env", plan.env?.PORT, "8080");
+}
+
+// Trunk (WASM)
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ hasTrunk: true, hasRustWeb: true }),
+    8080
+  );
+  eq("Trunk framework", plan.framework, "Trunk");
+  eq("Trunk knownPort", plan.knownPort, true);
+  eq("Trunk command", plan.command, "trunk");
 }
 
 {
