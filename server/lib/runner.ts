@@ -65,6 +65,7 @@ export interface ProjectFacts {
   hasQuarkusGradle?: boolean;
   hasSinatra?: boolean;
   hasRackup?: boolean;
+  rackServer?: "rackup" | "puma";
 }
 
 const STATIC_SERVER_PATH = fileURLToPath(
@@ -194,10 +195,13 @@ export function detectRunnerFromFacts(
     };
   }
   if (facts.hasSinatra || facts.hasRackup) {
+    const usePuma = facts.rackServer === "puma";
     return {
       framework: facts.hasSinatra ? "Sinatra" : "Rack",
       command: "bundle",
-      args: ["exec", "rackup", "-o", "127.0.0.1", "-p", String(port)],
+      args: usePuma
+        ? ["exec", "puma", "-b", `tcp://127.0.0.1:${port}`]
+        : ["exec", "rackup", "-o", "127.0.0.1", "-p", String(port)],
       knownPort: true,
     };
   }
@@ -436,6 +440,22 @@ function isOnPath(command: string, cwd: string): boolean {
   return false;
 }
 
+function hasAppliedQuarkusGradlePlugin(gradleText: string): boolean {
+  for (const rawLine of gradleText.split(/\r?\n/)) {
+    const line = rawLine.replace(/\/\/.*$/, "").trim();
+    if (!line) continue;
+    if (/apply\s*(?:\(\s*plugin\s*=|\s+plugin\s*:)\s*["']io\.quarkus["']/.test(line)) {
+      return true;
+    }
+    if (/id\s*(?:\(\s*["']io\.quarkus["']\s*\)|\s+["']io\.quarkus["'])/.test(line)) {
+      if (!/\bapply\s*(?:\(\s*false\s*\)|\s+false\b)/.test(line)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function hasComposerRequire(root: string, pkgName: string): boolean {
   const raw = readProjectText(root, "composer.json");
   if (!raw) return false;
@@ -466,6 +486,13 @@ export function readFacts(root: string): ProjectFacts {
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
     /execute_from_command_line/.test(managePy);
+  const hasGemRackup = Boolean(gemfile) && /^\s*gem\s+["']rackup["']/m.test(gemfile);
+  const hasGemPuma = Boolean(gemfile) && /^\s*gem\s+["']puma["']/m.test(gemfile);
+  const rackServer: "rackup" | "puma" | undefined = hasGemRackup
+    ? "rackup"
+    : hasGemPuma
+      ? "puma"
+      : undefined;
   return {
     hasPackageJson: pkg != null,
     packageManager: detectPackageManager(root, pkg?.packageManager).name,
@@ -527,17 +554,20 @@ export function readFacts(root: string): ProjectFacts {
       (existsSync(join(root, "symfony.lock")) ||
         hasComposerRequire(root, "symfony/framework-bundle")),
     hasQuarkusMaven:
-      Boolean(pom) && /io\.quarkus|quarkus-maven-plugin/i.test(pom),
+      Boolean(pom) && /<artifactId>\s*quarkus-maven-plugin\s*<\/artifactId>/i.test(pom),
     hasQuarkusGradle:
-      Boolean(gradle.trim()) && /io\.quarkus/i.test(gradle),
+      Boolean(gradle.trim()) && hasAppliedQuarkusGradlePlugin(gradle),
     hasSinatra:
       Boolean(gemfile) &&
       hasConfigRu &&
+      Boolean(rackServer) &&
       /^\s*gem\s+["']sinatra["']/m.test(gemfile),
     hasRackup:
       Boolean(gemfile) &&
       hasConfigRu &&
+      Boolean(rackServer) &&
       /^\s*gem\s+["'](?:rack|rackup)["']/m.test(gemfile),
+    rackServer,
   };
 }
 

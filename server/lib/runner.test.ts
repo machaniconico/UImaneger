@@ -401,10 +401,15 @@ describe("readFacts — backend project markers", () => {
       expect(symfonyPlan.command).toBe("php");
       expect(symfonyPlan.args).toEqual(["-S", "127.0.0.1:8000", "-t", "public"]);
 
-      // Quarkus Maven & Gradle
+      // Quarkus Maven requires quarkus-maven-plugin (BOM-only parent is ignored)
       writeFileSync(
         join(quarkusRoot, "pom.xml"),
-        "<project><dependencies><dependency><groupId>io.quarkus</groupId></dependency></dependencies></project>"
+        "<project><dependencyManagement><dependencies><dependency><groupId>io.quarkus</groupId></dependency></dependencies></dependencyManagement></project>"
+      );
+      expect(readFacts(quarkusRoot).hasQuarkusMaven).toBe(false);
+      writeFileSync(
+        join(quarkusRoot, "pom.xml"),
+        "<project><build><plugins><plugin><artifactId>quarkus-maven-plugin</artifactId></plugin></plugins></build></project>"
       );
       const quarkusMaven = detectRunner(quarkusRoot, 8080);
       expect(quarkusMaven.framework).toBe("Quarkus (Maven)");
@@ -412,7 +417,13 @@ describe("readFacts — backend project markers", () => {
       expect(quarkusMaven.args).toContain("-Dquarkus.http.port=8080");
       expect(quarkusMaven.args).toContain("-Dquarkus.console.enabled=false");
 
+      // Quarkus Gradle ignores `apply false` and detects applied plugin
       rmSync(join(quarkusRoot, "pom.xml"));
+      writeFileSync(
+        join(quarkusRoot, "build.gradle.kts"),
+        'plugins { id("io.quarkus") version "3.17.0" apply false }\n'
+      );
+      expect(readFacts(quarkusRoot).hasQuarkusGradle).toBe(false);
       writeFileSync(
         join(quarkusRoot, "build.gradle.kts"),
         'plugins { id("io.quarkus") version "3.17.0" }\n'
@@ -422,13 +433,21 @@ describe("readFacts — backend project markers", () => {
       expect(quarkusGradle.args).toContain("quarkusDev");
       expect(quarkusGradle.args).toContain("-Dquarkus.http.port=8081");
 
-      // Sinatra / Rack (config.ru + Gemfile, non-Rails)
+      // Sinatra / Rack requires rackup or puma in Gemfile (Rack 3 safety)
       writeFileSync(join(sinatraRoot, "config.ru"), "run Sinatra::Application\n");
       writeFileSync(join(sinatraRoot, "Gemfile"), 'source "https://rubygems.org"\ngem "sinatra"\n');
+      expect(readFacts(sinatraRoot).hasSinatra).toBe(false);
+
+      writeFileSync(join(sinatraRoot, "Gemfile"), 'source "https://rubygems.org"\ngem "sinatra"\ngem "rackup"\n');
       const sinatraPlan = detectRunner(sinatraRoot, 4567);
       expect(sinatraPlan.framework).toBe("Sinatra");
       expect(sinatraPlan.command).toBe("bundle");
       expect(sinatraPlan.args).toEqual(["exec", "rackup", "-o", "127.0.0.1", "-p", "4567"]);
+
+      writeFileSync(join(sinatraRoot, "Gemfile"), 'source "https://rubygems.org"\ngem "sinatra"\ngem "puma"\n');
+      const pumaPlan = detectRunner(sinatraRoot, 4569);
+      expect(pumaPlan.framework).toBe("Sinatra");
+      expect(pumaPlan.args).toEqual(["exec", "puma", "-b", "tcp://127.0.0.1:4569"]);
 
       writeFileSync(join(sinatraRoot, "Gemfile"), 'source "https://rubygems.org"\ngem "rackup"\n');
       expect(detectRunner(sinatraRoot, 4568).framework).toBe("Rack");

@@ -19,7 +19,7 @@
 |---|---|---|
 | 実プロセス検証済み | Vite + React の同梱サンプル、静的 HTML、汎用 Node `dev` script | Windows の CI 相当テストで起動と HTTP 応答を確認 |
 | 実プロセス検証済み(CI) | Next.js、Nuxt、React Router、Remix、SvelteKit、Astro、Eleventy、Docusaurus、Angular、Vue CLI、Create React App、Vite + React、静的 HTML、汎用 Node `dev` script、Deno | Ubuntu / Windows / macOS の runtime matrix で毎 push 実行（Eleventy / Docusaurus / Deno は Ubuntu で実行） |
-| 実プロセス検証済み(CI) | Django、Laravel、PHP (`index.php`)、Go、Spring Boot (Maven/Gradle)、ASP.NET Core | Ubuntu / Windows の runtime matrix で毎 push 実行(Ubuntu 初回 PASS: 2026-11-27、commit `469ae1c`。Windows 初回全 PASS: 2026-11-28、commit `07eae82`)。macOS は Django、Go、Spring Boot も実行 |
+| 実プロセス検証済み(CI) | Django、FastAPI、Flask、Laravel、Symfony、PHP (`index.php`)、Go、Rust Web、Spring Boot (Maven/Gradle)、ASP.NET Core、Hugo | Ubuntu / Windows / macOS の runtime matrix で毎 push 実行（Rust / Hugo は Ubuntu で実行） |
 | 実プロセス検証済み(CI) | Rails、Sinatra、Jekyll、Phoenix | Ubuntu の runtime matrix(Ruby 3.4 / Elixir 1.18)で毎 push 実行。Windows では未実行 |
 | 自動検出(単体検証済み) | SolidStart、Qwik、Gatsby、Fresh、Trunk、Quarkus (Maven/Gradle)、Rack | `runner.test.ts` / `runner-selftest.mjs` で検出・起動プランを検証 |
 | 手動コマンド | 任意エントリの Python/Rust/Java 構成、独自サーバ、複数アプリの monorepo | 「起動設定」でコマンドを指定。`PORT` 環境変数が渡される |
