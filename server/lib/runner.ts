@@ -60,6 +60,8 @@ export interface ProjectFacts {
   hasGradleWrapper?: boolean;
   aspNetProject?: string;
   hasPhoenix?: boolean;
+  hasTrunk?: boolean;
+  hasRustWeb?: boolean;
 }
 
 const STATIC_SERVER_PATH = fileURLToPath(
@@ -144,6 +146,27 @@ export function detectRunnerFromFacts(
       args: ["phx.server"],
       knownPort: true,
       env: { PORT: String(port), MIX_ENV: "dev" },
+    };
+  }
+  if (facts.hasTrunk) {
+    return {
+      framework: "Trunk",
+      command: "trunk",
+      args: ["serve", "--address", "127.0.0.1", "--port", String(port)],
+      knownPort: true,
+    };
+  }
+  if (facts.hasRustWeb) {
+    return {
+      framework: "Rust",
+      command: "cargo",
+      args: ["run"],
+      knownPort: false,
+      env: {
+        PORT: String(port),
+        ROCKET_PORT: String(port),
+        ROCKET_ADDRESS: "127.0.0.1",
+      },
     };
   }
   if (facts.hasGoMod && facts.hasGoMain) {
@@ -381,6 +404,50 @@ function isOnPath(command: string, cwd: string): boolean {
   return false;
 }
 
+const RUST_WEB_CRATES = new Set([
+  "axum",
+  "actix-web",
+  "rocket",
+  "warp",
+  "poem",
+  "tide",
+  "salvo",
+  "rouille",
+  "tiny_http",
+  "hyper",
+  "leptos",
+  "dioxus-fullstack",
+  "ntex",
+  "viz",
+]);
+
+function hasRustWebDependency(cargoToml: string): boolean {
+  let inDeps = false;
+  for (const rawLine of cargoToml.split(/\r?\n/)) {
+    const trimmed = rawLine.replace(/#.*$/, "").trim();
+    if (!trimmed) continue;
+    const header = trimmed.match(/^\[([^\]]+)\]$/);
+    if (header) {
+      const section = header[1].trim().toLowerCase();
+      // [dependencies.axum] または [target.'...'.dependencies.axum] 形式
+      const subCrate = section.match(/^(?:target\.[^.]+\.)?dependencies\.([a-z0-9_-]+)$/);
+      if (subCrate && RUST_WEB_CRATES.has(subCrate[1])) {
+        return true;
+      }
+      inDeps =
+        section === "dependencies" ||
+        /^target\.[^.]+\.dependencies$/.test(section);
+      continue;
+    }
+    if (!inDeps) continue;
+    const dep = trimmed.match(/^([A-Za-z0-9_-]+)\s*=/);
+    if (dep && RUST_WEB_CRATES.has(dep[1].toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** ファイルシステムから ProjectFacts を構築する。 */
 export function readFacts(root: string): ProjectFacts {
   const pkg = readPkg(root);
@@ -393,6 +460,7 @@ export function readFacts(root: string): ProjectFacts {
     readProjectText(root, "build.gradle.kts"),
   ].join("\n");
   const mix = readProjectText(root, "mix.exs");
+  const cargoToml = readProjectText(root, "Cargo.toml");
   const managePy = readProjectText(root, "manage.py");
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
@@ -453,6 +521,11 @@ export function readFacts(root: string): ProjectFacts {
     hasGradleWrapper: hasAnyConfig(root, ["gradlew", "gradlew.bat"]),
     aspNetProject: findAspNetProject(root),
     hasPhoenix: Boolean(mix) && /:phoenix\b/.test(mix),
+    hasTrunk: Boolean(cargoToml) && existsSync(join(root, "Trunk.toml")),
+    hasRustWeb:
+      Boolean(cargoToml) &&
+      existsSync(join(root, "src/main.rs")) &&
+      hasRustWebDependency(cargoToml),
   };
 }
 

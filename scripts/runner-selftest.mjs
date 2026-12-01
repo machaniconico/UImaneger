@@ -278,6 +278,30 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
   ok("Go uses go run", plan.args[0] === "run");
 }
 
+// Rust Web (PORT / ROCKET_PORT env)
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ hasRustWeb: true }),
+    8080
+  );
+  eq("Rust framework", plan.framework, "Rust");
+  eq("Rust not knownPort", plan.knownPort, false);
+  eq("Rust command", plan.command, "cargo");
+  eq("Rust args", plan.args, ["run"]);
+  eq("Rust PORT env", plan.env?.PORT, "8080");
+}
+
+// Trunk (WASM)
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ hasTrunk: true, hasRustWeb: true }),
+    8080
+  );
+  eq("Trunk framework", plan.framework, "Trunk");
+  eq("Trunk knownPort", plan.knownPort, true);
+  eq("Trunk command", plan.command, "trunk");
+}
+
 {
   let rejected = false;
   try {

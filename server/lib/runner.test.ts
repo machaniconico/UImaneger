@@ -383,6 +383,61 @@ describe("readFacts — backend project markers", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("detects Rust web servers only with src/main.rs and a web crate in [dependencies]", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-rust-web-"));
+    try {
+      // Library or CLI without web crate -> not detected
+      writeFileSync(
+        join(root, "Cargo.toml"),
+        '[package]\nname = "cli"\ndescription = "axum helper"\n[dependencies]\nserde = "1"\n[dev-dependencies]\naxum = "0.8"\n'
+      );
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(join(root, "src", "main.rs"), "fn main() {}\n");
+      expect(readFacts(root).hasRustWeb).toBe(false);
+
+      // Web crate in [dependencies] without src/main.rs (library crate) -> not detected
+      rmSync(join(root, "src", "main.rs"));
+      writeFileSync(
+        join(root, "Cargo.toml"),
+        '[package]\nname = "web"\n[dependencies]\naxum = "0.8"\n'
+      );
+      expect(readFacts(root).hasRustWeb).toBe(false);
+
+      // Web crate in [dependencies] + src/main.rs -> detected
+      writeFileSync(join(root, "src", "main.rs"), "fn main() {}\n");
+      const plan = detectRunner(root, 8080);
+      expect(plan.framework).toBe("Rust");
+      expect(plan.command).toBe("cargo");
+      expect(plan.args).toEqual(["run"]);
+      expect(plan.knownPort).toBe(false);
+      expect(plan.env?.PORT).toBe("8080");
+      expect(plan.env?.ROCKET_PORT).toBe("8080");
+      expect(plan.env?.ROCKET_ADDRESS).toBe("127.0.0.1");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("detects Trunk WASM apps and prefers Trunk over generic Rust Web", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-rust-trunk-"));
+    try {
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(
+        join(root, "Cargo.toml"),
+        '[package]\nname = "wasm-ui"\n[dependencies]\nleptos = "0.7"\n'
+      );
+      writeFileSync(join(root, "src", "main.rs"), "fn main() {}\n");
+      writeFileSync(join(root, "Trunk.toml"), "[build]\n");
+      const plan = detectRunner(root, 8080);
+      expect(plan.framework).toBe("Trunk");
+      expect(plan.command).toBe("trunk");
+      expect(plan.args).toEqual(["serve", "--address", "127.0.0.1", "--port", "8080"]);
+      expect(plan.knownPort).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("detectRunnerFromFacts — generic node fallback", () => {
