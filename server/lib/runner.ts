@@ -40,6 +40,9 @@ export interface ProjectFacts {
   hasRailsBin: boolean;
   hasManagePy: boolean;
   djangoPython?: string;
+  pythonBin?: string;
+  fastApiTarget?: string;
+  flaskTarget?: string;
   hasGoMod: boolean;
   hasGoMain: boolean;
   hasComposerJson: boolean;
@@ -88,8 +91,42 @@ export function detectRunnerFromFacts(
   if (facts.hasManagePy) {
     return {
       framework: "Django",
-      command: facts.djangoPython ?? "python",
+      command: facts.pythonBin ?? facts.djangoPython ?? "python",
       args: ["manage.py", "runserver", String(port)],
+      knownPort: true,
+    };
+  }
+  if (facts.fastApiTarget) {
+    return {
+      framework: "FastAPI",
+      command: facts.pythonBin ?? facts.djangoPython ?? "python",
+      args: [
+        "-m",
+        "uvicorn",
+        facts.fastApiTarget,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+      ],
+      knownPort: true,
+    };
+  }
+  if (facts.flaskTarget) {
+    return {
+      framework: "Flask",
+      command: facts.pythonBin ?? facts.djangoPython ?? "python",
+      args: [
+        "-m",
+        "flask",
+        "--app",
+        facts.flaskTarget,
+        "run",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+      ],
       knownPort: true,
     };
   }
@@ -381,6 +418,85 @@ function isOnPath(command: string, cwd: string): boolean {
   return false;
 }
 
+const PYTHON_DEP_PATTERNS = {
+  fastapi: {
+    req: /^\s*fastapi(?:\[[^\]]*\])?(?:\s*(?:[<>=!~;@]|$))/i,
+    pyproject: /(?:["']\s*fastapi(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])|^\s*fastapi\s*=)/im,
+  },
+  flask: {
+    req: /^\s*flask(?:\[[^\]]*\])?(?:\s*(?:[<>=!~;@]|$))/i,
+    pyproject: /(?:["']\s*flask(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])|^\s*flask\s*=)/im,
+  },
+} as const;
+
+function stripPythonComments(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.replace(/#.*$/, ""))
+    .join("\n");
+}
+
+function hasPythonDependency(
+  root: string,
+  pkg: keyof typeof PYTHON_DEP_PATTERNS
+): boolean {
+  const { req, pyproject } = PYTHON_DEP_PATTERNS[pkg];
+  for (const name of ["requirements.txt", "requirements-dev.txt"]) {
+    const content = readProjectText(root, name);
+    if (!content) continue;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, "").trim();
+      if (line && req.test(line)) return true;
+    }
+  }
+  const pyprojectText = readProjectText(root, "pyproject.toml");
+  if (pyprojectText && pyproject.test(stripPythonComments(pyprojectText))) {
+    return true;
+  }
+  return false;
+}
+
+function findFastApiTarget(root: string): string | undefined {
+  const candidates: Array<{ file: string; module: string }> = [
+    { file: "main.py", module: "main" },
+    { file: "app.py", module: "app" },
+    { file: "app/main.py", module: "app.main" },
+    { file: "src/main.py", module: "src.main" },
+  ];
+  const matches: string[] = [];
+  for (const { file, module } of candidates) {
+    const content = readProjectText(root, file);
+    if (!content) continue;
+    for (const m of content.matchAll(
+      /^([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:fastapi\.)?FastAPI\s*\(/gm
+    )) {
+      matches.push(`${module}:${m[1]}`);
+    }
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function findFlaskTarget(root: string): string | undefined {
+  const candidates: Array<{ file: string; module: string }> = [
+    { file: "app.py", module: "app" },
+    { file: "wsgi.py", module: "wsgi" },
+    { file: "main.py", module: "main" },
+  ];
+  const matches: string[] = [];
+  for (const { file, module } of candidates) {
+    const content = readProjectText(root, file);
+    if (!content) continue;
+    if (
+      /^(?:[A-Za-z_]\w*\s*(?::[^=\n]+)?=\s*(?:flask\.)?Flask\s*\(|def\s+create_app\s*\()/m.test(
+        content
+      )
+    ) {
+      matches.push(module);
+    }
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 /** ファイルシステムから ProjectFacts を構築する。 */
 export function readFacts(root: string): ProjectFacts {
   const pkg = readPkg(root);
@@ -397,6 +513,18 @@ export function readFacts(root: string): ProjectFacts {
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
     /execute_from_command_line/.test(managePy);
+  const fastApiTarget =
+    !hasManagePy && hasPythonDependency(root, "fastapi")
+      ? findFastApiTarget(root)
+      : undefined;
+  const flaskTarget =
+    !hasManagePy && !fastApiTarget && hasPythonDependency(root, "flask")
+      ? findFlaskTarget(root)
+      : undefined;
+  const pythonBin =
+    hasManagePy || fastApiTarget || flaskTarget
+      ? findProjectPython(root)
+      : undefined;
   return {
     hasPackageJson: pkg != null,
     packageManager: detectPackageManager(root, pkg?.packageManager).name,
@@ -409,7 +537,10 @@ export function readFacts(root: string): ProjectFacts {
     hasGemfile: existsSync(join(root, "Gemfile")),
     hasRailsBin: existsSync(join(root, "bin/rails")),
     hasManagePy,
-    djangoPython: hasManagePy ? findProjectPython(root) : undefined,
+    djangoPython: hasManagePy ? pythonBin : undefined,
+    pythonBin,
+    fastApiTarget,
+    flaskTarget,
     hasGoMod: existsSync(join(root, "go.mod")),
     hasGoMain: hasGoEntrypoint(root),
     hasComposerJson: existsSync(join(root, "composer.json")),

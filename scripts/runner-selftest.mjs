@@ -266,6 +266,29 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
   ok("Django runserver", plan.args.includes("runserver"));
 }
 
+// FastAPI
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ fastApiTarget: "main:app", pythonBin: "/venv/bin/python" }),
+    8000
+  );
+  eq("FastAPI framework", plan.framework, "FastAPI");
+  eq("FastAPI knownPort", plan.knownPort, true);
+  eq("FastAPI command", plan.command, "/venv/bin/python");
+  ok("FastAPI uvicorn target", plan.args.includes("main:app"));
+}
+
+// Flask
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ flaskTarget: "app" }),
+    5000
+  );
+  eq("Flask framework", plan.framework, "Flask");
+  eq("Flask knownPort", plan.knownPort, true);
+  ok("Flask --app", plan.args.includes("--app") && plan.args.includes("app"));
+}
+
 // Go (PORT env, ポート固定不可)
 {
   const plan = detectRunnerFromFacts(

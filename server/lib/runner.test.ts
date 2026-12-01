@@ -383,6 +383,116 @@ describe("readFacts — backend project markers", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("detects FastAPI from requirements.txt or pyproject.toml with unambiguous entrypoint", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-fastapi-"));
+    try {
+      // Dependency alone without entrypoint is not detected
+      writeFileSync(join(root, "requirements.txt"), "fastapi==0.115.0\nuvicorn==0.34.0\n");
+      expect(readFacts(root).fastApiTarget).toBeUndefined();
+
+      // Single main.py entrypoint
+      writeFileSync(
+        join(root, "main.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n"
+      );
+      const plan = detectRunner(root, 8000);
+      expect(plan.framework).toBe("FastAPI");
+      expect(plan.knownPort).toBe(true);
+      expect(plan.args).toEqual(["-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000"]);
+
+      // Ambiguous multiple entrypoints -> fail closed (not detected)
+      writeFileSync(
+        join(root, "app.py"),
+        "from fastapi import FastAPI\napi = FastAPI()\n"
+      );
+      expect(readFacts(root).fastApiTarget).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("detects FastAPI in app/main.py with pyproject.toml and prefers .venv python", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-fastapi-venv-"));
+    const [bin, executable] = process.platform === "win32"
+      ? ["Scripts", "python.exe"]
+      : ["bin", "python"];
+    try {
+      mkdirSync(join(root, "app"), { recursive: true });
+      mkdirSync(join(root, ".venv", bin), { recursive: true });
+      const venvPython = join(root, ".venv", bin, executable);
+      writeFileSync(venvPython, "", { mode: 0o755 });
+      writeFileSync(
+        join(root, "pyproject.toml"),
+        '[project]\nname = "demo"\ndependencies = ["fastapi[standard]>=0.115"]\n'
+      );
+      writeFileSync(
+        join(root, "app", "main.py"),
+        "from fastapi import FastAPI\nserver: FastAPI = FastAPI()\n"
+      );
+      const plan = detectRunner(root, 8100);
+      expect(plan.framework).toBe("FastAPI");
+      expect(plan.command).toBe(venvPython);
+      expect(plan.args).toEqual(["-m", "uvicorn", "app.main:server", "--host", "127.0.0.1", "--port", "8100"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not detect FastAPI when dependency is only in comments or description", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-fastapi-false-pos-"));
+    try {
+      writeFileSync(
+        join(root, "pyproject.toml"),
+        '[project]\nname = "helper"\ndescription = "Helper for FastAPI users"\ndependencies = ["httpx>=0.27"]\n'
+      );
+      writeFileSync(join(root, "main.py"), "app = FastAPI()\n");
+      expect(readFacts(root).fastApiTarget).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("detects Flask from requirements.txt or pyproject.toml (instance or factory) and fails closed on ambiguity", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-flask-"));
+    try {
+      writeFileSync(join(root, "requirements.txt"), "Flask>=3.0\n");
+      expect(readFacts(root).flaskTarget).toBeUndefined();
+
+      writeFileSync(
+        join(root, "app.py"),
+        "from flask import Flask\napp = Flask(__name__)\n"
+      );
+      let plan = detectRunner(root, 5000);
+      expect(plan.framework).toBe("Flask");
+      expect(plan.knownPort).toBe(true);
+      expect(plan.args).toEqual(["-m", "flask", "--app", "app", "run", "--host", "127.0.0.1", "--port", "5000"]);
+
+      // App factory pattern in wsgi.py
+      rmSync(join(root, "app.py"));
+      writeFileSync(
+        join(root, "wsgi.py"),
+        "def create_app():\n    return None\n"
+      );
+      plan = detectRunner(root, 5001);
+      expect(plan.framework).toBe("Flask");
+      expect(plan.args).toEqual(["-m", "flask", "--app", "wsgi", "run", "--host", "127.0.0.1", "--port", "5001"]);
+
+      // Ambiguous multiple entrypoints -> fail closed
+      writeFileSync(join(root, "main.py"), "app = Flask(__name__)\n");
+      expect(readFacts(root).flaskTarget).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers Django over FastAPI/Flask when manage.py is also present", () => {
+    const plan = detectRunnerFromFacts(
+      emptyFacts({ hasManagePy: true, fastApiTarget: "main:app", flaskTarget: "app" }),
+      8000
+    );
+    expect(plan.framework).toBe("Django");
+  });
 });
 
 describe("detectRunnerFromFacts — generic node fallback", () => {
