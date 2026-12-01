@@ -40,6 +40,9 @@ export interface ProjectFacts {
   hasRailsBin: boolean;
   hasManagePy: boolean;
   djangoPython?: string;
+  pythonBin?: string;
+  fastApiTarget?: string;
+  flaskTarget?: string;
   hasGoMod: boolean;
   hasGoMain: boolean;
   hasComposerJson: boolean;
@@ -88,9 +91,42 @@ export function detectRunnerFromFacts(
   if (facts.hasManagePy) {
     return {
       framework: "Django",
-      command: facts.djangoPython ?? "python",
+      command: facts.pythonBin ?? facts.djangoPython ?? "python",
       args: ["manage.py", "runserver", String(port)],
       knownPort: true,
+    };
+  }
+  if (facts.fastApiTarget) {
+    return {
+      framework: "FastAPI",
+      command: facts.pythonBin ?? facts.djangoPython ?? "python",
+      args: [
+        "-m",
+        "uvicorn",
+        facts.fastApiTarget,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+      ],
+      knownPort: true,
+    };
+  }
+  if (facts.flaskTarget) {
+    return {
+      framework: "Flask",
+      command: facts.pythonBin ?? facts.djangoPython ?? "python",
+      args: [
+        "-m",
+        "flask",
+        "run",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+      ],
+      knownPort: true,
+      env: { FLASK_APP: facts.flaskTarget },
     };
   }
   if (facts.hasArtisan) {
@@ -381,6 +417,228 @@ function isOnPath(command: string, cwd: string): boolean {
   return false;
 }
 
+const PYTHON_DEP_PATTERNS = {
+  fastapi: {
+    req: /^\s*fastapi(?:\[[^\]]*\])?(?:\s*(?:[<>=!~;@]|$))/i,
+    arrayItem: /["']\s*fastapi(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*fastapi\s*=/i,
+  },
+  fastapiWithUvicorn: {
+    req: /^\s*fastapi\[[^\]]*\b(?:standard|all)\b[^\]]*\](?:\s*(?:[<>=!~;@]|$))/i,
+    arrayItem: /["']\s*fastapi\[[^\]]*\b(?:standard|all)\b[^\]]*\]\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*fastapi\s*=\s*\{[^}]*\b(?:standard|all)\b/i,
+  },
+  uvicorn: {
+    req: /^\s*uvicorn(?:\[[^\]]*\])?(?:\s*(?:[<>=!~;@]|$))/i,
+    arrayItem: /["']\s*uvicorn(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*uvicorn\s*=/i,
+  },
+  flask: {
+    req: /^\s*flask(?:\[[^\]]*\])?(?:\s*(?:[<>=!~;@]|$))/i,
+    arrayItem: /["']\s*flask(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*flask\s*=/i,
+  },
+} as const;
+
+/** pyproject.toml から依存宣言ブロック(配列と table key)だけを抽出する。 */
+function extractPyprojectDependencyLines(text: string): {
+  arrayText: string;
+  tableLines: string[];
+} {
+  let section = "";
+  let inDepArray = false;
+  let bracketDepth = 0;
+  const arrayChunks: string[] = [];
+  const tableLines: string[] = [];
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "");
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    if (!inDepArray) {
+      const header = trimmed.match(/^\[([^\]]+)\]$/);
+      if (header) {
+        section = header[1].trim().toLowerCase();
+        continue;
+      }
+    }
+
+    if (inDepArray) {
+      arrayChunks.push(line);
+      for (const ch of line) {
+        if (ch === "[") bracketDepth++;
+        else if (ch === "]") bracketDepth--;
+      }
+      if (bracketDepth <= 0) {
+        inDepArray = false;
+        bracketDepth = 0;
+      }
+      continue;
+    }
+
+    const isPoetryDeps = section === "tool.poetry.dependencies";
+    if (isPoetryDeps) {
+      tableLines.push(trimmed);
+      continue;
+    }
+
+    const isPepDepArray =
+      section === "project" && /^dependencies\s*=\s*\[/.test(trimmed);
+    if (isPepDepArray) {
+      arrayChunks.push(line);
+      bracketDepth = 0;
+      for (const ch of line) {
+        if (ch === "[") bracketDepth++;
+        else if (ch === "]") bracketDepth--;
+      }
+      if (bracketDepth > 0) inDepArray = true;
+    }
+  }
+
+  return { arrayText: arrayChunks.join("\n"), tableLines };
+}
+
+function hasPythonDependency(
+  root: string,
+  pkg: keyof typeof PYTHON_DEP_PATTERNS
+): boolean {
+  const { req, arrayItem, tableKey } = PYTHON_DEP_PATTERNS[pkg];
+  const reqText = readProjectText(root, "requirements.txt");
+  if (reqText) {
+    for (const rawLine of reqText.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, "").trim();
+      if (line && req.test(line)) return true;
+    }
+  }
+  const pyprojectText = readProjectText(root, "pyproject.toml");
+  if (pyprojectText) {
+    const { arrayText, tableLines } = extractPyprojectDependencyLines(pyprojectText);
+    if (arrayItem.test(arrayText)) return true;
+    if (tableLines.some((line) => tableKey.test(line))) return true;
+  }
+  return false;
+}
+
+/** Python の三重クォート文字列(docstring 等)を除去し、行構造を維持してスキャン誤爆を防ぐ。 */
+function stripPythonTripleQuotedStrings(source: string): string {
+  return source.replace(/"""[\s\S]*?"""|'''[\s\S]*?'''/g, (match) =>
+    match.replace(/[^\n]/g, " ")
+  );
+}
+
+function isZeroArgCallableParams(rawParams: string): boolean {
+  const params = rawParams.trim();
+  if (!params) return true;
+  // 括弧のネストを考慮してトップレベルのカンマで分割
+  const parts: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const ch of params) {
+    if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") depth--;
+    if (ch === "," && depth === 0) {
+      parts.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts.every(
+    (p) =>
+      p === "/" ||
+      p === "*" ||
+      p.startsWith("*") ||
+      p.includes("=")
+  );
+}
+
+/** `def create_app(...)` の括弧バランスを考慮した完全な仮引数リストを抽出する。 */
+function extractBalancedParenContent(source: string, openParenIndex: number): string | null {
+  let depth = 0;
+  let inComment = false;
+  for (let i = openParenIndex; i < source.length; i++) {
+    const ch = source[i];
+    if (inComment) {
+      if (ch === "\n") inComment = false;
+      continue;
+    }
+    if (ch === "#") {
+      inComment = true;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return source.slice(openParenIndex + 1, i);
+    }
+  }
+  return null;
+}
+
+function isShadowedNamespacePackage(root: string, module: string): boolean {
+  const dot = module.indexOf(".");
+  if (dot === -1) return false;
+  const topPkg = module.slice(0, dot);
+  return (
+    existsSync(join(root, `${topPkg}.py`)) &&
+    !existsSync(join(root, topPkg, "__init__.py"))
+  );
+}
+
+function findFastApiTarget(root: string): string | undefined {
+  const candidates: Array<{ file: string; module: string }> = [
+    { file: "main.py", module: "main" },
+    { file: "app.py", module: "app" },
+    { file: "app/main.py", module: "app.main" },
+    { file: "src/main.py", module: "src.main" },
+  ];
+  const matches: string[] = [];
+  for (const { file, module } of candidates) {
+    if (isShadowedNamespacePackage(root, module)) continue;
+    const raw = readProjectText(root, file);
+    if (!raw) continue;
+    const content = stripPythonTripleQuotedStrings(raw);
+    for (const m of content.matchAll(
+      /^([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:fastapi\.)?FastAPI\s*\(/gm
+    )) {
+      matches.push(`${module}:${m[1]}`);
+    }
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function findFlaskTarget(root: string): string | undefined {
+  const candidates: Array<{ file: string; module: string }> = [
+    { file: "app.py", module: "app" },
+    { file: "wsgi.py", module: "wsgi" },
+    { file: "main.py", module: "main" },
+  ];
+  const matches: string[] = [];
+  for (const { file, module } of candidates) {
+    const raw = readProjectText(root, file);
+    if (!raw) continue;
+    const content = stripPythonTripleQuotedStrings(raw);
+    for (const m of content.matchAll(
+      /^([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:flask\.)?Flask\s*\(/gm
+    )) {
+      matches.push(`${module}:${m[1]}`);
+    }
+    const hasFlaskEvidence = /\b(?:flask\.)?Flask\s*\(/.test(content);
+    if (hasFlaskEvidence) {
+      for (const m of content.matchAll(/^def\s+create_app\s*\(/gm)) {
+        const openIdx = (m.index ?? 0) + m[0].length - 1;
+        const rawParams = extractBalancedParenContent(content, openIdx);
+        if (rawParams !== null && isZeroArgCallableParams(rawParams)) {
+          matches.push(`${module}:create_app`);
+        }
+      }
+    }
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 /** ファイルシステムから ProjectFacts を構築する。 */
 export function readFacts(root: string): ProjectFacts {
   const pkg = readPkg(root);
@@ -397,6 +655,22 @@ export function readFacts(root: string): ProjectFacts {
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
     /execute_from_command_line/.test(managePy);
+  const hasFastApiWithUvicorn =
+    hasPythonDependency(root, "fastapi") &&
+    (hasPythonDependency(root, "uvicorn") ||
+      hasPythonDependency(root, "fastapiWithUvicorn"));
+  const fastApiTarget =
+    !hasManagePy && hasFastApiWithUvicorn
+      ? findFastApiTarget(root)
+      : undefined;
+  const flaskTarget =
+    !hasManagePy && !fastApiTarget && hasPythonDependency(root, "flask")
+      ? findFlaskTarget(root)
+      : undefined;
+  const pythonBin =
+    hasManagePy || fastApiTarget || flaskTarget
+      ? findProjectPython(root)
+      : undefined;
   return {
     hasPackageJson: pkg != null,
     packageManager: detectPackageManager(root, pkg?.packageManager).name,
@@ -409,7 +683,10 @@ export function readFacts(root: string): ProjectFacts {
     hasGemfile: existsSync(join(root, "Gemfile")),
     hasRailsBin: existsSync(join(root, "bin/rails")),
     hasManagePy,
-    djangoPython: hasManagePy ? findProjectPython(root) : undefined,
+    djangoPython: hasManagePy ? pythonBin : undefined,
+    pythonBin,
+    fastApiTarget,
+    flaskTarget,
     hasGoMod: existsSync(join(root, "go.mod")),
     hasGoMain: hasGoEntrypoint(root),
     hasComposerJson: existsSync(join(root, "composer.json")),
