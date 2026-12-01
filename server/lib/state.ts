@@ -121,7 +121,7 @@ async function _startProject(): Promise<ProjectInfo> {
   // 例外は投げない想定だが、万が一落ちたら none へ。
   let before: BeforeHandle;
   try {
-    before = prepareBefore(session.root);
+    before = await prepareBefore(session.root);
   } catch {
     before = {
       dir: session.root,
@@ -260,8 +260,9 @@ async function _stopProject(): Promise<void> {
 
   // worktree / snapshot 後始末
   if (session.before) {
-    cleanupBefore(session.before);
+    const before = session.before;
     session.before = null;
+    await cleanupBefore(before);
   }
   session.gitMode = null;
   session.beforeError = null;

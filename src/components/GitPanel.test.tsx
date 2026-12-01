@@ -87,7 +87,7 @@ describe("GitPanel", () => {
     expect(commitButton).toHaveProperty("disabled", false);
     await user.click(commitButton);
 
-    expect(api.gitCommit).toHaveBeenCalledWith("Apply UI edit");
+    expect(api.gitCommit).toHaveBeenCalledWith("Apply UI edit", "/demo");
     expect(await screen.findByText("コミットしました")).not.toBeNull();
     await waitFor(() => expect(api.gitStatus).toHaveBeenCalledTimes(2));
     expect(screen.getByText("変更なし")).not.toBeNull();

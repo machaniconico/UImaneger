@@ -84,7 +84,7 @@ React の `_debugSource`、Vue/Svelte の private runtime property は存在す�
 - descriptor と instruction を型検証する。
 - realpath により project root 外と symlink escape を拒否する。
 - UTF-8 でないファイルは編集しない。
-- CRLF と UTF-8 BOM を維持する。
+- CRLF、末尾改行、UTF-8 BOM を維持する。
 - proposal はメモリ内 TTL 30 分、最大 100 件。
 - apply は original bytes を比較し、外部変更後の stale proposal を拒否する。
 - file 単位 lock と proposal 単位 in-flight guard で二重適用を防ぐ。

@@ -28,6 +28,8 @@ test("opens, selects, proposes, applies and undoes an edit with live HMR", async
     await page.keyboard.press("Enter");
     await expect(page.getByRole("button", { name: "選択中…" })).toHaveAttribute("aria-pressed", "true");
     await expect(page.getByText(/矢印キーで移動、Enter で選択、Esc で終了/)).toBeVisible();
+    // inspector 側の初期候補(#root の div)通知を待ってから矢印移動する(macOS での先行キー欠落防止)
+    await expect(page.locator('[aria-live="polite"]').filter({ hasText: /^div "/ })).toBeAttached();
     // 初期候補は #root。↓ で外側 div → カード → 見出しへ降りる。
     for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
     await expect(page.locator('[aria-live="polite"]').filter({ hasText: `h1 "${originalHeading}"` })).toBeAttached();
@@ -127,4 +129,72 @@ test("opens, selects, proposes, applies and undoes an edit with live HMR", async
     expect(prompt).toContain(`# ユーザーの指示\n${instruction}`);
     expect(prompt).toContain(app.original);
   });
+});
+
+test("keeps the instruction box and apply controls reachable in a short, narrow viewport", async ({ app, page }) => {
+  await page.setViewportSize({ width: 900, height: 600 });
+  const connectedHmrHosts = new Set<string>();
+  page.on("websocket", (socket) => {
+    socket.on("framereceived", ({ payload }) => {
+      if (payload === '{"type":"connected"}') {
+        connectedHmrHosts.add(new URL(socket.url()).host);
+      }
+    });
+  });
+  await page.goto(app.url);
+  await expect(page.getByText("API key OK", { exact: true }).first()).toBeVisible();
+
+  const before = page.frameLocator('iframe[title="編集前プレビュー"]');
+  const liveIframe = page.locator('iframe[title="変更後プレビュー"]');
+  const live = page.frameLocator('iframe[title="変更後プレビュー"]');
+  const log = page.getByRole("log");
+  const input = page.getByRole("textbox", { name: "編集指示" });
+  const generate = page.getByRole("button", { name: /^差分を生成/ });
+  const apply = page.getByRole("button", { name: "承認して適用" });
+
+  // プロジェクトを開き、狭い幅でもプレビューを潰さず横スクロールで右プレビュー(iframe)に届くこと
+  await page.getByRole("textbox", { name: "ローカルパスまたはGitリポジトリURL" }).fill(app.sample);
+  await page.getByRole("button", { name: "開く", exact: true }).click();
+  await expect(page.getByText("sample-app · Vite", { exact: true })).toBeVisible();
+
+  const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+  expect(scrollWidth).toBeGreaterThanOrEqual(1000);
+  await liveIframe.scrollIntoViewIfNeeded();
+  await expect(liveIframe).toBeInViewport();
+  const liveBox = await liveIframe.boundingBox();
+  expect(liveBox?.width ?? 0).toBeGreaterThan(200);
+  await expect(live.getByRole("heading", { name: originalHeading, exact: true })).toBeVisible();
+  const liveHost = await liveIframe.evaluate((iframe: HTMLIFrameElement) =>
+    new URL(iframe.src).host
+  );
+  await expect.poll(() => connectedHmrHosts.has(liveHost), {
+    message: "Vite HMR is connected through the live preview proxy",
+  }).toBe(true);
+
+  // 要素を選択し、側パネルは縦スクロールで指示入力と生成ボタンに届くこと
+  const selectBtn = page.getByRole("button", { name: "要素を選択" });
+  await selectBtn.scrollIntoViewIfNeeded();
+  await selectBtn.click();
+  await before.getByRole("heading", { name: originalHeading, exact: true }).click();
+  await expect(input).toBeEnabled();
+
+  await input.scrollIntoViewIfNeeded();
+  await generate.scrollIntoViewIfNeeded();
+  await expect(input).toBeInViewport();
+  await expect(generate).toBeInViewport();
+  const box = await input.boundingBox();
+  expect(box?.height ?? 0).toBeGreaterThan(30);
+
+  // 実際に差分生成→適用ボタンを押して適用まで完了できること
+  await input.fill(instruction);
+  await generate.click();
+  await expect(log.getByText("差分の準備ができました。承認または却下してください。")).toBeVisible();
+  await apply.scrollIntoViewIfNeeded();
+  await expect(apply).toBeInViewport();
+  await apply.click();
+  await expect(log.getByText(`✓ ${relFile} に適用しました`, { exact: true })).toBeVisible();
+  expect(await readFile(app.file, "utf8")).toBe(app.edited);
+
+  await liveIframe.scrollIntoViewIfNeeded();
+  await expect(live.getByRole("heading", { name: editedHeading, exact: true })).toBeVisible();
 });
