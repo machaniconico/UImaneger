@@ -240,6 +240,17 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
   eq("Remix via config", plan.framework, "Remix");
 }
 
+// SolidStart / Qwik / Docusaurus / Eleventy / Gatsby / Deno / Fresh
+{
+  eq("SolidStart", detectRunnerFromFacts(nodeFacts({ "@solidjs/start": "^1.0.0", vite: "^5.0.0" }), 3000).framework, "SolidStart");
+  eq("Qwik", detectRunnerFromFacts(nodeFacts({ "@builder.io/qwik-city": "^1.9.0", vite: "^5.0.0" }), 5173).framework, "Qwik");
+  eq("Docusaurus", detectRunnerFromFacts(nodeFacts({ "@docusaurus/core": "^3.7.0" }), 3000).framework, "Docusaurus");
+  eq("Eleventy", detectRunnerFromFacts(nodeFacts({ "@11ty/eleventy": "^3.0.0" }), 8080).framework, "Eleventy");
+  eq("Gatsby", detectRunnerFromFacts(nodeFacts({ gatsby: "^5.14.0" }), 8000).framework, "Gatsby");
+  eq("Fresh", detectRunnerFromFacts(emptyFacts({ hasDenoConfig: true, hasFresh: true, denoTask: "start" }), 8000).framework, "Fresh");
+  eq("Deno", detectRunnerFromFacts(emptyFacts({ hasDenoConfig: true, denoTask: "dev" }), 8000).framework, "Deno");
+}
+
 // Rails
 {
   const plan = detectRunnerFromFacts(
@@ -266,6 +277,30 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
   ok("Django runserver", plan.args.includes("runserver"));
 }
 
+// FastAPI
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ fastApiTarget: "main:app", pythonBin: "/venv/bin/python" }),
+    8000
+  );
+  eq("FastAPI framework", plan.framework, "FastAPI");
+  eq("FastAPI knownPort", plan.knownPort, true);
+  eq("FastAPI command", plan.command, "/venv/bin/python");
+  ok("FastAPI uvicorn target", plan.args.includes("main:app"));
+}
+
+// Flask
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ flaskTarget: "app:app" }),
+    5000
+  );
+  eq("Flask framework", plan.framework, "Flask");
+  eq("Flask knownPort", plan.knownPort, true);
+  eq("Flask FLASK_APP env", plan.env?.FLASK_APP, "app:app");
+  ok("Flask run", plan.args.includes("run"));
+}
+
 // Go (PORT env, ポート固定不可)
 {
   const plan = detectRunnerFromFacts(
@@ -276,6 +311,30 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
   eq("Go not knownPort", plan.knownPort, false);
   ok("Go sets PORT env", plan.env?.PORT === "8080");
   ok("Go uses go run", plan.args[0] === "run");
+}
+
+// Rust Web (PORT / ROCKET_PORT env)
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ hasRustWeb: true }),
+    8080
+  );
+  eq("Rust framework", plan.framework, "Rust");
+  eq("Rust not knownPort", plan.knownPort, false);
+  eq("Rust command", plan.command, "cargo");
+  eq("Rust args", plan.args, ["run"]);
+  eq("Rust PORT env", plan.env?.PORT, "8080");
+}
+
+// Trunk (WASM)
+{
+  const plan = detectRunnerFromFacts(
+    emptyFacts({ hasTrunk: true, hasRustWeb: true }),
+    8080
+  );
+  eq("Trunk framework", plan.framework, "Trunk");
+  eq("Trunk knownPort", plan.knownPort, true);
+  eq("Trunk command", plan.command, "trunk");
 }
 
 {
@@ -374,6 +433,19 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
   );
   eq("PHP plain framework", plan.framework, "PHP");
   ok("PHP plain docroot .", plan.args.includes("."));
+}
+
+// Hugo / Jekyll
+{
+  const hugo = detectRunnerFromFacts(emptyFacts({ hasHugo: true }), 1313);
+  eq("Hugo framework", hugo.framework, "Hugo");
+  eq("Hugo knownPort", hugo.knownPort, true);
+  eq("Hugo command", hugo.command, "hugo");
+
+  const jekyll = detectRunnerFromFacts(emptyFacts({ hasJekyll: true }), 4000);
+  eq("Jekyll framework", jekyll.framework, "Jekyll");
+  eq("Jekyll knownPort", jekyll.knownPort, true);
+  eq("Jekyll command", jekyll.command, "bundle");
 }
 
 // 静的サイト (index.html)

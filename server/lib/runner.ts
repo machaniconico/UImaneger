@@ -40,6 +40,9 @@ export interface ProjectFacts {
   hasRailsBin: boolean;
   hasManagePy: boolean;
   djangoPython?: string;
+  pythonBin?: string;
+  fastApiTarget?: string;
+  flaskTarget?: string;
   hasGoMod: boolean;
   hasGoMain: boolean;
   hasComposerJson: boolean;
@@ -60,6 +63,14 @@ export interface ProjectFacts {
   hasGradleWrapper?: boolean;
   aspNetProject?: string;
   hasPhoenix?: boolean;
+  hasTrunk?: boolean;
+  hasRustWeb?: boolean;
+  hasDenoConfig?: boolean;
+  hasFresh?: boolean;
+  denoTask?: "dev" | "start";
+  denoTaskCommand?: string;
+  hasHugo?: boolean;
+  hasJekyll?: boolean;
   hasSymfony?: boolean;
   hasQuarkusMaven?: boolean;
   hasQuarkusGradle?: boolean;
@@ -94,9 +105,42 @@ export function detectRunnerFromFacts(
   if (facts.hasManagePy) {
     return {
       framework: "Django",
-      command: facts.djangoPython ?? "python",
+      command: facts.pythonBin ?? facts.djangoPython ?? "python",
       args: ["manage.py", "runserver", String(port)],
       knownPort: true,
+    };
+  }
+  if (facts.fastApiTarget) {
+    return {
+      framework: "FastAPI",
+      command: facts.pythonBin ?? facts.djangoPython ?? "python",
+      args: [
+        "-m",
+        "uvicorn",
+        facts.fastApiTarget,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+      ],
+      knownPort: true,
+    };
+  }
+  if (facts.flaskTarget) {
+    return {
+      framework: "Flask",
+      command: facts.pythonBin ?? facts.djangoPython ?? "python",
+      args: [
+        "-m",
+        "flask",
+        "run",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+      ],
+      knownPort: true,
+      env: { FLASK_APP: facts.flaskTarget },
     };
   }
   if (facts.hasArtisan) {
@@ -205,6 +249,27 @@ export function detectRunnerFromFacts(
       knownPort: true,
     };
   }
+  if (facts.hasTrunk) {
+    return {
+      framework: "Trunk",
+      command: "trunk",
+      args: ["serve", "--address", "127.0.0.1", "--port", String(port)],
+      knownPort: true,
+    };
+  }
+  if (facts.hasRustWeb) {
+    return {
+      framework: "Rust",
+      command: "cargo",
+      args: ["run"],
+      knownPort: false,
+      env: {
+        PORT: String(port),
+        ROCKET_PORT: String(port),
+        ROCKET_ADDRESS: "127.0.0.1",
+      },
+    };
+  }
   if (facts.hasGoMod && facts.hasGoMain) {
     return {
       framework: "Go",
@@ -222,6 +287,27 @@ export function detectRunnerFromFacts(
       args: ["-S", `127.0.0.1:${port}`, "-t", docroot],
       knownPort: true,
     };
+  }
+  const denoPlan = (framework: "Fresh" | "Deno"): RunnerPlan => {
+    const task = facts.denoTask!;
+    const tokens = (facts.denoTaskCommand ?? "").trim().split(/\s+/);
+    const hasPortFlag = tokens.some(
+      (t) => t === "--port" || t.startsWith("--port=") || t === "-p" || t.startsWith("-p=")
+    );
+    const isDenoServeWithoutPort =
+      tokens[0] === "deno" && tokens[1] === "serve" && !hasPortFlag;
+    return {
+      framework,
+      command: "deno",
+      args: isDenoServeWithoutPort
+        ? ["task", task, "--port", String(port)]
+        : ["task", task],
+      knownPort: isDenoServeWithoutPort,
+      env: { PORT: String(port) },
+    };
+  };
+  if (facts.hasFresh && facts.denoTask) {
+    return denoPlan("Fresh");
   }
 
   if (facts.hasPackageJson) {
@@ -302,6 +388,50 @@ export function detectRunnerFromFacts(
         knownPort: true,
       };
     }
+    if (deps["@solidjs/start"]) {
+      return {
+        framework: "SolidStart",
+        ...binaryPlan("vinxi", ["dev", "--port", String(port)]),
+        knownPort: true,
+      };
+    }
+    if (deps["@builder.io/qwik-city"]) {
+      if (devScript) return scriptPlan("Qwik");
+      return {
+        framework: "Qwik",
+        ...binaryPlan("vite", ["--mode", "ssr", "--port", String(port), "--strictPort"]),
+        knownPort: true,
+      };
+    }
+    if (deps["@builder.io/qwik"] && deps.vite) {
+      return {
+        framework: "Qwik",
+        ...binaryPlan("vite", ["--port", String(port), "--strictPort"]),
+        knownPort: true,
+      };
+    }
+    if (deps["@docusaurus/core"]) {
+      return {
+        framework: "Docusaurus",
+        ...binaryPlan("docusaurus", ["start", "--port", String(port), "--no-open"]),
+        knownPort: true,
+      };
+    }
+    if (deps["@11ty/eleventy"]) {
+      if (devScript) return scriptPlan("Eleventy");
+      return {
+        framework: "Eleventy",
+        ...binaryPlan("eleventy", ["--serve", `--port=${port}`]),
+        knownPort: true,
+      };
+    }
+    if (deps.gatsby) {
+      return {
+        framework: "Gatsby",
+        ...binaryPlan("gatsby", ["develop", "-p", String(port), "-H", "127.0.0.1"]),
+        knownPort: true,
+      };
+    }
     if (deps.vite || /(?<![\w-])vite(?![\w-])/.test(devScript)) {
       return {
         framework: "Vite",
@@ -339,6 +469,46 @@ export function detectRunnerFromFacts(
     }
   }
 
+  // package.json に起動可能な Node FW/script が無い場合も Deno task へフォールバックする。
+  if (facts.hasDenoConfig && facts.denoTask) {
+    return denoPlan("Deno");
+  }
+  if (facts.hasHugo) {
+    return {
+      framework: "Hugo",
+      command: "hugo",
+      args: [
+        "server",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--baseURL",
+        `http://127.0.0.1:${port}/`,
+        "--appendPort=false",
+      ],
+      knownPort: true,
+    };
+  }
+  if (facts.hasJekyll) {
+    return {
+      framework: "Jekyll",
+      command: "bundle",
+      args: [
+        "exec",
+        "jekyll",
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--baseurl",
+        "",
+      ],
+      knownPort: true,
+    };
+  }
+
   // 静的サイト (index.html → 同梱 read-only server)
   if (facts.hasIndexHtml) {
     return {
@@ -362,6 +532,121 @@ function readPkg(root: string): any | null {
   } catch {
     return null;
   }
+}
+
+/** 文字列リテラル内の // や /* を壊さずに JSONC のコメントと末尾カンマを除去する。 */
+function stripJsonc(input: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    const next = input[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < input.length && input[i] !== "\n") i++;
+      if (i < input.length) out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) {
+        if (input[i] === "\n") out += "\n";
+        i++;
+      }
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+function parseDenoTaskSpec(value: unknown): { defined: boolean; command?: string } {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? { defined: true, command: trimmed } : { defined: false };
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    const command =
+      typeof obj.command === "string" && obj.command.trim().length > 0
+        ? obj.command.trim()
+        : undefined;
+    const hasDeps =
+      Array.isArray(obj.dependencies) &&
+      obj.dependencies.some((d) => typeof d === "string" && d.trim().length > 0);
+    if (command || hasDeps) return { defined: true, command };
+  }
+  return { defined: false };
+}
+
+function readDenoConfig(root: string): {
+  hasDenoConfig: boolean;
+  hasFresh: boolean;
+  denoTask?: "dev" | "start";
+  denoTaskCommand?: string;
+} {
+  let raw = "";
+  for (const name of ["deno.json", "deno.jsonc"]) {
+    const content = readProjectText(root, name);
+    if (content) {
+      raw = content;
+      break;
+    }
+  }
+  if (!raw) return { hasDenoConfig: false, hasFresh: false };
+
+  let parsed: any = null;
+  try {
+    parsed = JSON.parse(stripJsonc(raw));
+  } catch {
+    return { hasDenoConfig: true, hasFresh: false };
+  }
+  const tasks =
+    parsed && typeof parsed.tasks === "object" && parsed.tasks !== null
+      ? (parsed.tasks as Record<string, unknown>)
+      : {};
+  const devSpec = parseDenoTaskSpec(tasks.dev);
+  const startSpec = parseDenoTaskSpec(tasks.start);
+  const denoTask: "dev" | "start" | undefined = devSpec.defined
+    ? "dev"
+    : startSpec.defined
+      ? "start"
+      : undefined;
+  const denoTaskCommand = devSpec.defined ? devSpec.command : startSpec.command;
+
+  const imports =
+    parsed && typeof parsed.imports === "object" && parsed.imports !== null
+      ? (parsed.imports as Record<string, unknown>)
+      : {};
+  const hasFreshImport = Object.entries(imports).some(
+    ([k, v]) =>
+      k === "$fresh/" ||
+      k === "fresh" ||
+      (typeof v === "string" && /(?:deno\.land\/x\/fresh\b|jsr:@fresh\/)/i.test(v))
+  );
+  const hasFresh =
+    hasFreshImport ||
+    hasAnyConfig(root, ["fresh.config.ts", "fresh.config.js", "fresh.config.mjs"]);
+
+  return { hasDenoConfig: true, hasFresh, denoTask, denoTaskCommand };
 }
 
 function hasAnyConfig(root: string, names: string[]): boolean {
@@ -467,6 +752,300 @@ function hasComposerRequire(root: string, pkgName: string): boolean {
   }
 }
 
+const RUST_WEB_CRATES = new Set([
+  "axum",
+  "actix-web",
+  "rocket",
+  "warp",
+  "poem",
+  "tide",
+  "salvo",
+  "rouille",
+  "tiny_http",
+  "ntex",
+  "viz",
+]);
+
+function hasRustWebDependency(cargoToml: string): boolean {
+  let inDeps = false;
+  let inSubCrate = false;
+  for (const rawLine of cargoToml.split(/\r?\n/)) {
+    const trimmed = rawLine.replace(/#.*$/, "").trim();
+    if (!trimmed) continue;
+    const header = trimmed.match(/^\[([^\]]+)\]$/);
+    if (header) {
+      const section = header[1].trim().toLowerCase();
+      // [dependencies.axum] または [target.'...'.dependencies.axum] 形式
+      const subCrate = section.match(/^(?:target\.[^.]+\.)?dependencies\.["']?([a-z0-9_-]+)["']?$/);
+      if (subCrate) {
+        if (RUST_WEB_CRATES.has(subCrate[1])) return true;
+        inDeps = false;
+        inSubCrate = true;
+        continue;
+      }
+      inSubCrate = false;
+      inDeps =
+        section === "dependencies" ||
+        /^target\.[^.]+\.dependencies$/.test(section);
+      continue;
+    }
+    if (inSubCrate) {
+      const pkg = trimmed.match(/^package\s*=\s*["']([A-Za-z0-9_-]+)["']/);
+      if (pkg && RUST_WEB_CRATES.has(pkg[1].toLowerCase())) return true;
+      continue;
+    }
+    if (!inDeps) continue;
+    const dep = trimmed.match(/^["']?([A-Za-z0-9_-]+)["']?\s*=/);
+    if (dep && RUST_WEB_CRATES.has(dep[1].toLowerCase())) {
+      return true;
+    }
+    const aliased = trimmed.match(/\bpackage\s*=\s*["']([A-Za-z0-9_-]+)["']/);
+    if (aliased && RUST_WEB_CRATES.has(aliased[1].toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnambiguousRustBin(root: string, cargoToml: string): boolean {
+  if (!existsSync(join(root, "src/main.rs"))) return false;
+  // default-run が明示されていれば cargo run のターゲットは一意
+  if (/^\s*default-run\s*=\s*["'][^"']+["']/m.test(cargoToml)) return true;
+  // [[bin]] 宣言や src/bin/*.rs があると cargo run が曖昧で失敗するため除外
+  if (/^\s*\[\[bin\]\]/m.test(cargoToml)) return false;
+  try {
+    const binDir = join(root, "src/bin");
+    if (existsSync(binDir) && readdirSync(binDir).some((n) => n.endsWith(".rs"))) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+const PYTHON_DEP_PATTERNS = {
+  fastapi: {
+    req: /^\s*fastapi(?:\[[^\]]*\])?(?:\s*(?:[<>=!~;@]|$))/i,
+    arrayItem: /["']\s*fastapi(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*fastapi\s*=/i,
+  },
+  fastapiWithUvicorn: {
+    req: /^\s*fastapi\[[^\]]*\b(?:standard|all)\b[^\]]*\](?:\s*(?:[<>=!~;@]|$))/i,
+    arrayItem: /["']\s*fastapi\[[^\]]*\b(?:standard|all)\b[^\]]*\]\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*fastapi\s*=\s*\{[^}]*\b(?:standard|all)\b/i,
+  },
+  uvicorn: {
+    req: /^\s*uvicorn(?:\[[^\]]*\])?(?:\s*(?:[<>=!~;@]|$))/i,
+    arrayItem: /["']\s*uvicorn(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*uvicorn\s*=/i,
+  },
+  flask: {
+    req: /^\s*flask(?:\[[^\]]*\])?(?:\s*(?:[<>=!~;@]|$))/i,
+    arrayItem: /["']\s*flask(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*flask\s*=/i,
+  },
+} as const;
+
+/** pyproject.toml から依存宣言ブロック(配列と table key)だけを抽出する。 */
+function extractPyprojectDependencyLines(text: string): {
+  arrayText: string;
+  tableLines: string[];
+} {
+  let section = "";
+  let inDepArray = false;
+  let bracketDepth = 0;
+  const arrayChunks: string[] = [];
+  const tableLines: string[] = [];
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "");
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    if (!inDepArray) {
+      const header = trimmed.match(/^\[([^\]]+)\]$/);
+      if (header) {
+        section = header[1].trim().toLowerCase();
+        continue;
+      }
+    }
+
+    if (inDepArray) {
+      arrayChunks.push(line);
+      for (const ch of line) {
+        if (ch === "[") bracketDepth++;
+        else if (ch === "]") bracketDepth--;
+      }
+      if (bracketDepth <= 0) {
+        inDepArray = false;
+        bracketDepth = 0;
+      }
+      continue;
+    }
+
+    const isPoetryDeps = section === "tool.poetry.dependencies";
+    if (isPoetryDeps) {
+      tableLines.push(trimmed);
+      continue;
+    }
+
+    const isPepDepArray =
+      section === "project" && /^dependencies\s*=\s*\[/.test(trimmed);
+    if (isPepDepArray) {
+      arrayChunks.push(line);
+      bracketDepth = 0;
+      for (const ch of line) {
+        if (ch === "[") bracketDepth++;
+        else if (ch === "]") bracketDepth--;
+      }
+      if (bracketDepth > 0) inDepArray = true;
+    }
+  }
+
+  return { arrayText: arrayChunks.join("\n"), tableLines };
+}
+
+function hasPythonDependency(
+  root: string,
+  pkg: keyof typeof PYTHON_DEP_PATTERNS
+): boolean {
+  const { req, arrayItem, tableKey } = PYTHON_DEP_PATTERNS[pkg];
+  const reqText = readProjectText(root, "requirements.txt");
+  if (reqText) {
+    for (const rawLine of reqText.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, "").trim();
+      if (line && req.test(line)) return true;
+    }
+  }
+  const pyprojectText = readProjectText(root, "pyproject.toml");
+  if (pyprojectText) {
+    const { arrayText, tableLines } = extractPyprojectDependencyLines(pyprojectText);
+    if (arrayItem.test(arrayText)) return true;
+    if (tableLines.some((line) => tableKey.test(line))) return true;
+  }
+  return false;
+}
+
+/** Python の三重クォート文字列(docstring 等)を除去し、行構造を維持してスキャン誤爆を防ぐ。 */
+function stripPythonTripleQuotedStrings(source: string): string {
+  return source.replace(/"""[\s\S]*?"""|'''[\s\S]*?'''/g, (match) =>
+    match.replace(/[^\n]/g, " ")
+  );
+}
+
+function isZeroArgCallableParams(rawParams: string): boolean {
+  const params = rawParams.trim();
+  if (!params) return true;
+  // 括弧のネストを考慮してトップレベルのカンマで分割
+  const parts: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const ch of params) {
+    if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") depth--;
+    if (ch === "," && depth === 0) {
+      parts.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts.every(
+    (p) =>
+      p === "/" ||
+      p === "*" ||
+      p.startsWith("*") ||
+      p.includes("=")
+  );
+}
+
+/** `def create_app(...)` の括弧バランスを考慮した完全な仮引数リストを抽出する。 */
+function extractBalancedParenContent(source: string, openParenIndex: number): string | null {
+  let depth = 0;
+  let inComment = false;
+  for (let i = openParenIndex; i < source.length; i++) {
+    const ch = source[i];
+    if (inComment) {
+      if (ch === "\n") inComment = false;
+      continue;
+    }
+    if (ch === "#") {
+      inComment = true;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return source.slice(openParenIndex + 1, i);
+    }
+  }
+  return null;
+}
+
+function isShadowedNamespacePackage(root: string, module: string): boolean {
+  const dot = module.indexOf(".");
+  if (dot === -1) return false;
+  const topPkg = module.slice(0, dot);
+  return (
+    existsSync(join(root, `${topPkg}.py`)) &&
+    !existsSync(join(root, topPkg, "__init__.py"))
+  );
+}
+
+function findFastApiTarget(root: string): string | undefined {
+  const candidates: Array<{ file: string; module: string }> = [
+    { file: "main.py", module: "main" },
+    { file: "app.py", module: "app" },
+    { file: "app/main.py", module: "app.main" },
+    { file: "src/main.py", module: "src.main" },
+  ];
+  const matches: string[] = [];
+  for (const { file, module } of candidates) {
+    if (isShadowedNamespacePackage(root, module)) continue;
+    const raw = readProjectText(root, file);
+    if (!raw) continue;
+    const content = stripPythonTripleQuotedStrings(raw);
+    for (const m of content.matchAll(
+      /^([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:fastapi\.)?FastAPI\s*\(/gm
+    )) {
+      matches.push(`${module}:${m[1]}`);
+    }
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function findFlaskTarget(root: string): string | undefined {
+  const candidates: Array<{ file: string; module: string }> = [
+    { file: "app.py", module: "app" },
+    { file: "wsgi.py", module: "wsgi" },
+    { file: "main.py", module: "main" },
+  ];
+  const matches: string[] = [];
+  for (const { file, module } of candidates) {
+    const raw = readProjectText(root, file);
+    if (!raw) continue;
+    const content = stripPythonTripleQuotedStrings(raw);
+    for (const m of content.matchAll(
+      /^([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:flask\.)?Flask\s*\(/gm
+    )) {
+      matches.push(`${module}:${m[1]}`);
+    }
+    const hasFlaskEvidence = /\b(?:flask\.)?Flask\s*\(/.test(content);
+    if (hasFlaskEvidence) {
+      for (const m of content.matchAll(/^def\s+create_app\s*\(/gm)) {
+        const openIdx = (m.index ?? 0) + m[0].length - 1;
+        const rawParams = extractBalancedParenContent(content, openIdx);
+        if (rawParams !== null && isZeroArgCallableParams(rawParams)) {
+          matches.push(`${module}:create_app`);
+        }
+      }
+    }
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 /** ファイルシステムから ProjectFacts を構築する。 */
 export function readFacts(root: string): ProjectFacts {
   const pkg = readPkg(root);
@@ -479,6 +1058,8 @@ export function readFacts(root: string): ProjectFacts {
     readProjectText(root, "build.gradle.kts"),
   ].join("\n");
   const mix = readProjectText(root, "mix.exs");
+  const cargoToml = readProjectText(root, "Cargo.toml");
+  const deno = readDenoConfig(root);
   const gemfile = readProjectText(root, "Gemfile");
   const hasPublicIndexPhp = existsSync(join(root, "public/index.php"));
   const hasConfigRu = existsSync(join(root, "config.ru"));
@@ -486,6 +1067,22 @@ export function readFacts(root: string): ProjectFacts {
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
     /execute_from_command_line/.test(managePy);
+  const hasFastApiWithUvicorn =
+    hasPythonDependency(root, "fastapi") &&
+    (hasPythonDependency(root, "uvicorn") ||
+      hasPythonDependency(root, "fastapiWithUvicorn"));
+  const fastApiTarget =
+    !hasManagePy && hasFastApiWithUvicorn
+      ? findFastApiTarget(root)
+      : undefined;
+  const flaskTarget =
+    !hasManagePy && !fastApiTarget && hasPythonDependency(root, "flask")
+      ? findFlaskTarget(root)
+      : undefined;
+  const pythonBin =
+    hasManagePy || fastApiTarget || flaskTarget
+      ? findProjectPython(root)
+      : undefined;
   const hasGemRackup = Boolean(gemfile) && /^\s*gem\s+["']rackup["']/m.test(gemfile);
   const hasGemPuma = Boolean(gemfile) && /^\s*gem\s+["']puma["']/m.test(gemfile);
   const rackServer: "rackup" | "puma" | undefined = hasGemRackup
@@ -505,7 +1102,10 @@ export function readFacts(root: string): ProjectFacts {
     hasGemfile: existsSync(join(root, "Gemfile")),
     hasRailsBin: existsSync(join(root, "bin/rails")),
     hasManagePy,
-    djangoPython: hasManagePy ? findProjectPython(root) : undefined,
+    djangoPython: hasManagePy ? pythonBin : undefined,
+    pythonBin,
+    fastApiTarget,
+    flaskTarget,
     hasGoMod: existsSync(join(root, "go.mod")),
     hasGoMain: hasGoEntrypoint(root),
     hasComposerJson: existsSync(join(root, "composer.json")),
@@ -549,6 +1149,36 @@ export function readFacts(root: string): ProjectFacts {
     hasGradleWrapper: hasAnyConfig(root, ["gradlew", "gradlew.bat"]),
     aspNetProject: findAspNetProject(root),
     hasPhoenix: Boolean(mix) && /:phoenix\b/.test(mix),
+    hasTrunk: Boolean(cargoToml) && existsSync(join(root, "Trunk.toml")),
+    hasRustWeb:
+      Boolean(cargoToml) &&
+      hasUnambiguousRustBin(root, cargoToml) &&
+      hasRustWebDependency(cargoToml),
+    hasDenoConfig: deno.hasDenoConfig,
+    hasFresh: deno.hasFresh,
+    denoTask: deno.denoTask,
+    denoTaskCommand: deno.denoTaskCommand,
+    hasHugo:
+      hasAnyConfig(root, [
+        "hugo.toml",
+        "hugo.yaml",
+        "hugo.yml",
+        "hugo.json",
+        "config/_default/hugo.toml",
+        "config/_default/hugo.yaml",
+        "config/_default/hugo.yml",
+        "config/_default/hugo.json",
+        "config/_default/config.toml",
+        "config/_default/config.yaml",
+        "config/_default/config.yml",
+      ]) ||
+      (hasAnyConfig(root, ["config.toml", "config.yaml", "config.yml"]) &&
+        (existsSync(join(root, "archetypes")) ||
+          (existsSync(join(root, "layouts")) && existsSync(join(root, "content"))))),
+    hasJekyll:
+      Boolean(gemfile) &&
+      hasAnyConfig(root, ["_config.yml", "_config.yaml"]) &&
+      /^\s*gem\s+["'](?:jekyll|github-pages)["']/m.test(gemfile),
     hasSymfony:
       hasPublicIndexPhp &&
       (existsSync(join(root, "symfony.lock")) ||

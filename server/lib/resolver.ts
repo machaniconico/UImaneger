@@ -64,15 +64,25 @@ const IGNORE_DIRS = new Set([
   ".next",
   ".svelte-kit",
   ".nuxt",
+  ".docusaurus",
+  ".vinxi",
+  ".output",
+  "_site",
+  ".deno",
   "vendor",
+  "target",
   "coverage",
   ".cache",
 ]);
+const RG_IGNORE_ARGS: string[] = [...IGNORE_DIRS].flatMap((dir) => [
+  "-g",
+  `!**/${dir}/**`,
+]);
 // テキストとして検索する拡張子 (バイナリ回避)
 const TEXT_EXT =
-  /\.(tsx?|jsx?|mjs|cjs|vue|svelte|astro|html?|css|scss|sass|less|md|mdx|json|ya?ml|php|rb|erb|py|go|java|kt|rs|c|h|cpp|cs|swift|ex|exs|txt|hbs|ejs|pug|twig|cshtml|vbhtml|razor|jsp|jspx|tag|ftl|mustache|liquid|njk|nunjucks|heex|leex|haml|slim|jinja2?|tmpl|templ)$/i;
+  /\.(tsx?|jsx?|mjs|cjs|vue|svelte|astro|html?|css|scss|sass|less|md|mdx|json|ya?ml|php|rb|erb|py|go|java|kt|rs|c|h|cpp|cs|swift|ex|exs|txt|hbs|ejs|pug|twig|cshtml|vbhtml|razor|jsp|jspx|tag|ftl|mustache|liquid|njk|nunjucks|heex|leex|haml|slim|jinja2?|j2|tera|askama|tmpl|templ)$/i;
 const AUTHORING_EXT =
-  /\.(tsx?|jsx?|vue|svelte|astro|html?|mdx|php|erb|hbs|ejs|pug|twig|cshtml|vbhtml|razor|jsp|jspx|tag|ftl|mustache|liquid|njk|nunjucks|heex|leex|haml|slim|jinja2?|tmpl|templ)$/i;
+  /\.(tsx?|jsx?|vue|svelte|astro|html?|mdx|php|erb|hbs|ejs|pug|twig|cshtml|vbhtml|razor|jsp|jspx|tag|ftl|mustache|liquid|njk|nunjucks|heex|leex|haml|slim|jinja2?|j2|tera|askama|tmpl|templ)$/i;
 const NODE_GREP_FILE_CAP = 6000; // 暴走防止
 const NODE_GREP_MAX_FILE_SIZE = 1.5 * 1024 * 1024;
 const NODE_GREP_TOTAL_BYTES_CAP = 200 * 1024 * 1024;
@@ -574,26 +584,7 @@ async function rgSearch(
         "--color=never",
         "--no-messages",
         "--max-count=5",
-        "-g",
-        "!**/node_modules/**",
-        "-g",
-        "!**/dist/**",
-        "-g",
-        "!**/.git/**",
-        "-g",
-        "!**/build/**",
-        "-g",
-        "!**/.next/**",
-        "-g",
-        "!**/.svelte-kit/**",
-        "-g",
-        "!**/.nuxt/**",
-        "-g",
-        "!**/vendor/**",
-        "-g",
-        "!**/coverage/**",
-        "-g",
-        "!**/.cache/**",
+        ...RG_IGNORE_ARGS,
         "--",
         term,
         root,
@@ -645,26 +636,7 @@ async function rgCount(
         "--no-filename",
         "--color=never",
         "--no-messages",
-        "-g",
-        "!**/node_modules/**",
-        "-g",
-        "!**/dist/**",
-        "-g",
-        "!**/.git/**",
-        "-g",
-        "!**/build/**",
-        "-g",
-        "!**/.next/**",
-        "-g",
-        "!**/.svelte-kit/**",
-        "-g",
-        "!**/.nuxt/**",
-        "-g",
-        "!**/vendor/**",
-        "-g",
-        "!**/coverage/**",
-        "-g",
-        "!**/.cache/**",
+        ...RG_IGNORE_ARGS,
         "--",
         term,
         root,
