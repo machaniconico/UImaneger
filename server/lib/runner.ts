@@ -229,9 +229,12 @@ export function detectRunnerFromFacts(
   }
   const denoPlan = (framework: "Fresh" | "Deno"): RunnerPlan => {
     const task = facts.denoTask!;
-    const cmd = facts.denoTaskCommand ?? "";
+    const tokens = (facts.denoTaskCommand ?? "").trim().split(/\s+/);
+    const hasPortFlag = tokens.some(
+      (t) => t === "--port" || t.startsWith("--port=") || t === "-p" || t.startsWith("-p=")
+    );
     const isDenoServeWithoutPort =
-      /\bdeno\s+serve\b/.test(cmd) && !/(?:--port\b|-p\b)/.test(cmd);
+      tokens[0] === "deno" && tokens[1] === "serve" && !hasPortFlag;
     return {
       framework,
       command: "deno",
