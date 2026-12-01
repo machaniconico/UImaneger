@@ -312,6 +312,26 @@ end
     },
   },
   {
+    name: "Jekyll", framework: "Jekyll", runtime: "ruby", tools: ["ruby", "gem", "bundle"],
+    async prepare({ root, marker, run, env }) {
+      env.GEM_HOME = join(root, ".gems");
+      env.GEM_PATH = env.GEM_HOME;
+      await run("gem", ["install", "--no-document", "jekyll:4.4.1", "webrick:1.9.1"]);
+      await writeFiles(root, {
+        Gemfile: 'source "https://rubygems.org"\ngem "jekyll", "4.4.1"\ngem "webrick", "1.9.1"\n',
+        "_config.yml": "title: Matrix\n",
+        "index.html": `<!doctype html><p>${marker}</p>\n`,
+      });
+    },
+  },
+  {
+    name: "Hugo", framework: "Hugo", runtime: "hugo", tools: ["hugo"],
+    prepare: ({ root, marker }) => writeFiles(root, {
+      "hugo.toml": 'baseURL = "http://127.0.0.1/"\ntitle = "Matrix"\n',
+      "layouts/index.html": `<!doctype html><p>${marker}</p>\n`,
+    }),
+  },
+  {
     name: "Phoenix", framework: "Phoenix", runtime: "elixir", tools: ["mix"],
     async prepare({ root, marker, run, env }) {
       env.MIX_HOME = join(root, ".mix");

@@ -367,6 +367,19 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
   ok("PHP plain docroot .", plan.args.includes("."));
 }
 
+// Hugo / Jekyll
+{
+  const hugo = detectRunnerFromFacts(emptyFacts({ hasHugo: true }), 1313);
+  eq("Hugo framework", hugo.framework, "Hugo");
+  eq("Hugo knownPort", hugo.knownPort, true);
+  eq("Hugo command", hugo.command, "hugo");
+
+  const jekyll = detectRunnerFromFacts(emptyFacts({ hasJekyll: true }), 4000);
+  eq("Jekyll framework", jekyll.framework, "Jekyll");
+  eq("Jekyll knownPort", jekyll.knownPort, true);
+  eq("Jekyll command", jekyll.command, "bundle");
+}
+
 // 静的サイト (index.html)
 {
   const plan = detectRunnerFromFacts(

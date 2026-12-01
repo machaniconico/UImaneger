@@ -383,6 +383,51 @@ describe("readFacts — backend project markers", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("detects Hugo sites via hugo.toml or legacy config.toml with Hugo dirs", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-hugo-"));
+    try {
+      // Bare config.toml without Hugo directories is not detected
+      writeFileSync(join(root, "config.toml"), 'title = "Not Hugo"\n');
+      expect(readFacts(root).hasHugo).toBe(false);
+
+      // Adding layouts/ turns legacy config.toml into a Hugo site
+      mkdirSync(join(root, "layouts"));
+      let plan = detectRunner(root, 1313);
+      expect(plan.framework).toBe("Hugo");
+      expect(plan.command).toBe("hugo");
+      expect(plan.args).toEqual(["server", "--bind", "127.0.0.1", "--port", "1313"]);
+      expect(plan.knownPort).toBe(true);
+
+      // hugo.toml alone is unambiguous
+      rmSync(join(root, "config.toml"));
+      rmSync(join(root, "layouts"), { recursive: true });
+      writeFileSync(join(root, "hugo.toml"), 'baseURL = "http://localhost/"\n');
+      plan = detectRunner(root, 1314);
+      expect(plan.framework).toBe("Hugo");
+      expect(plan.args).toEqual(["server", "--bind", "127.0.0.1", "--port", "1314"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("detects Jekyll sites via Gemfile + _config.yml and ignores commented gems", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-jekyll-"));
+    try {
+      writeFileSync(join(root, "_config.yml"), "title: Demo\n");
+      writeFileSync(join(root, "Gemfile"), '# gem "jekyll"\nsource "https://rubygems.org"\n');
+      expect(readFacts(root).hasJekyll).toBe(false);
+
+      writeFileSync(join(root, "Gemfile"), 'source "https://rubygems.org"\ngem "jekyll", "~> 4.3"\n');
+      const plan = detectRunner(root, 4000);
+      expect(plan.framework).toBe("Jekyll");
+      expect(plan.command).toBe("bundle");
+      expect(plan.args).toEqual(["exec", "jekyll", "serve", "--host", "127.0.0.1", "--port", "4000"]);
+      expect(plan.knownPort).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("detectRunnerFromFacts — generic node fallback", () => {

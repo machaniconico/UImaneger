@@ -34,7 +34,7 @@ for (const name of required) {
 }
 
 const toolArgs = {
-  java: ["-version"], go: ["version"], php: ["-v"], dotnet: ["--list-sdks"],
+  java: ["-version"], go: ["version"], php: ["-v"], dotnet: ["--list-sdks"], hugo: ["version"],
 };
 
 function syncCommand(command, args) {

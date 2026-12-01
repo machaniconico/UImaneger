@@ -60,6 +60,8 @@ export interface ProjectFacts {
   hasGradleWrapper?: boolean;
   aspNetProject?: string;
   hasPhoenix?: boolean;
+  hasHugo?: boolean;
+  hasJekyll?: boolean;
 }
 
 const STATIC_SERVER_PATH = fileURLToPath(
@@ -280,6 +282,23 @@ export function detectRunnerFromFacts(
     }
   }
 
+  if (facts.hasHugo) {
+    return {
+      framework: "Hugo",
+      command: "hugo",
+      args: ["server", "--bind", "127.0.0.1", "--port", String(port)],
+      knownPort: true,
+    };
+  }
+  if (facts.hasJekyll) {
+    return {
+      framework: "Jekyll",
+      command: "bundle",
+      args: ["exec", "jekyll", "serve", "--host", "127.0.0.1", "--port", String(port)],
+      knownPort: true,
+    };
+  }
+
   // 静的サイト (index.html → 同梱 read-only server)
   if (facts.hasIndexHtml) {
     return {
@@ -393,6 +412,7 @@ export function readFacts(root: string): ProjectFacts {
     readProjectText(root, "build.gradle.kts"),
   ].join("\n");
   const mix = readProjectText(root, "mix.exs");
+  const gemfile = readProjectText(root, "Gemfile");
   const managePy = readProjectText(root, "manage.py");
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
@@ -453,6 +473,14 @@ export function readFacts(root: string): ProjectFacts {
     hasGradleWrapper: hasAnyConfig(root, ["gradlew", "gradlew.bat"]),
     aspNetProject: findAspNetProject(root),
     hasPhoenix: Boolean(mix) && /:phoenix\b/.test(mix),
+    hasHugo:
+      hasAnyConfig(root, ["hugo.toml", "hugo.yaml", "hugo.yml", "hugo.json"]) ||
+      (hasAnyConfig(root, ["config.toml", "config.yaml", "config.yml"]) &&
+        hasAnyConfig(root, ["archetypes", "layouts", "themes"])),
+    hasJekyll:
+      Boolean(gemfile) &&
+      hasAnyConfig(root, ["_config.yml", "_config.yaml"]) &&
+      /^\s*gem\s+["'](?:jekyll|github-pages)["']/m.test(gemfile),
   };
 }
 
