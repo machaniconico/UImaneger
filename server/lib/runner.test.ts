@@ -499,18 +499,25 @@ describe("readFacts — backend project markers", () => {
       );
       expect(readFacts(root).flaskTarget).toBeUndefined();
 
-      // Factory requiring arguments -> fail closed
+      // Factory requiring arguments (including after nested parens) -> fail closed
       rmSync(join(root, "app.py"));
       writeFileSync(
         join(root, "wsgi.py"),
-        "def create_app(config_name):\n    return None\n"
+        "from flask import Flask\ndef create_app(config=dict(), *, secret):\n    return Flask(__name__)\n"
       );
       expect(readFacts(root).flaskTarget).toBeUndefined();
 
-      // Zero-arg (or default-arg) factory in wsgi.py -> detected
+      // Factory without Flask evidence -> fail closed
       writeFileSync(
         join(root, "wsgi.py"),
-        "def create_app(config=None):\n    return None\n"
+        "def create_app():\n    return None\n"
+      );
+      expect(readFacts(root).flaskTarget).toBeUndefined();
+
+      // Multiline zero-arg (default-arg) factory with Flask evidence -> detected
+      writeFileSync(
+        join(root, "wsgi.py"),
+        "from flask import Flask\ndef create_app(\n    config=None,\n):\n    return Flask(__name__)\n"
       );
       plan = detectRunner(root, 5001);
       expect(plan.framework).toBe("Flask");
@@ -520,6 +527,23 @@ describe("readFacts — backend project markers", () => {
       // Ambiguous multiple entrypoints across files -> fail closed
       writeFileSync(join(root, "main.py"), "app = Flask(__name__)\n");
       expect(readFacts(root).flaskTarget).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("skips FastAPI nested target shadowed by root app.py without __init__.py", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-fastapi-shadow-"));
+    try {
+      mkdirSync(join(root, "app"), { recursive: true });
+      writeFileSync(join(root, "requirements.txt"), "fastapi[standard]==0.115.0\n");
+      writeFileSync(join(root, "app.py"), "print('helper')\n");
+      writeFileSync(join(root, "app", "main.py"), "from fastapi import FastAPI\napp = FastAPI()\n");
+      expect(readFacts(root).fastApiTarget).toBeUndefined();
+
+      // Adding app/__init__.py resolves shadowing cleanly
+      writeFileSync(join(root, "app", "__init__.py"), "");
+      expect(readFacts(root).fastApiTarget).toBe("app.main:app");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -477,20 +477,14 @@ function extractPyprojectDependencyLines(text: string): {
       continue;
     }
 
-    const isPoetryDeps =
-      section === "tool.poetry.dependencies" ||
-      /^tool\.poetry\.group\.[^.]+\.dependencies$/.test(section) ||
-      section === "tool.poetry.dev-dependencies";
+    const isPoetryDeps = section === "tool.poetry.dependencies";
     if (isPoetryDeps) {
       tableLines.push(trimmed);
       continue;
     }
 
     const isPepDepArray =
-      (section === "project" && /^dependencies\s*=\s*\[/.test(trimmed)) ||
-      ((section === "project.optional-dependencies" ||
-        section === "dependency-groups") &&
-        /^[A-Za-z0-9_.-]+\s*=\s*\[/.test(trimmed));
+      section === "project" && /^dependencies\s*=\s*\[/.test(trimmed);
     if (isPepDepArray) {
       arrayChunks.push(line);
       bracketDepth = 0;
@@ -510,10 +504,9 @@ function hasPythonDependency(
   pkg: keyof typeof PYTHON_DEP_PATTERNS
 ): boolean {
   const { req, arrayItem, tableKey } = PYTHON_DEP_PATTERNS[pkg];
-  for (const name of ["requirements.txt", "requirements-dev.txt"]) {
-    const content = readProjectText(root, name);
-    if (!content) continue;
-    for (const rawLine of content.split(/\r?\n/)) {
+  const reqText = readProjectText(root, "requirements.txt");
+  if (reqText) {
+    for (const rawLine of reqText.split(/\r?\n/)) {
       const line = rawLine.replace(/#.*$/, "").trim();
       if (line && req.test(line)) return true;
     }
@@ -561,6 +554,39 @@ function isZeroArgCallableParams(rawParams: string): boolean {
   );
 }
 
+/** `def create_app(...)` の括弧バランスを考慮した完全な仮引数リストを抽出する。 */
+function extractBalancedParenContent(source: string, openParenIndex: number): string | null {
+  let depth = 0;
+  let inComment = false;
+  for (let i = openParenIndex; i < source.length; i++) {
+    const ch = source[i];
+    if (inComment) {
+      if (ch === "\n") inComment = false;
+      continue;
+    }
+    if (ch === "#") {
+      inComment = true;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return source.slice(openParenIndex + 1, i);
+    }
+  }
+  return null;
+}
+
+function isShadowedNamespacePackage(root: string, module: string): boolean {
+  const dot = module.indexOf(".");
+  if (dot === -1) return false;
+  const topPkg = module.slice(0, dot);
+  return (
+    existsSync(join(root, `${topPkg}.py`)) &&
+    !existsSync(join(root, topPkg, "__init__.py"))
+  );
+}
+
 function findFastApiTarget(root: string): string | undefined {
   const candidates: Array<{ file: string; module: string }> = [
     { file: "main.py", module: "main" },
@@ -570,6 +596,7 @@ function findFastApiTarget(root: string): string | undefined {
   ];
   const matches: string[] = [];
   for (const { file, module } of candidates) {
+    if (isShadowedNamespacePackage(root, module)) continue;
     const raw = readProjectText(root, file);
     if (!raw) continue;
     const content = stripPythonTripleQuotedStrings(raw);
@@ -598,11 +625,14 @@ function findFlaskTarget(root: string): string | undefined {
     )) {
       matches.push(`${module}:${m[1]}`);
     }
-    for (const m of content.matchAll(
-      /^def\s+create_app\s*\(([^)\n]*)\)/gm
-    )) {
-      if (isZeroArgCallableParams(m[1])) {
-        matches.push(`${module}:create_app`);
+    const hasFlaskEvidence = /\b(?:flask\.)?Flask\s*\(/.test(content);
+    if (hasFlaskEvidence) {
+      for (const m of content.matchAll(/^def\s+create_app\s*\(/gm)) {
+        const openIdx = (m.index ?? 0) + m[0].length - 1;
+        const rawParams = extractBalancedParenContent(content, openIdx);
+        if (rawParams !== null && isZeroArgCallableParams(rawParams)) {
+          matches.push(`${module}:create_app`);
+        }
       }
     }
   }
