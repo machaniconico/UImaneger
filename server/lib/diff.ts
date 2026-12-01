@@ -26,10 +26,55 @@ function hasTrailingNewline(text: string): boolean {
 }
 
 function fullReplacementDiff(a: string[], b: string[]): DiffLine[] {
-  return [
-    ...a.map((text) => ({ type: "remove" as const, text })),
-    ...b.map((text) => ({ type: "add" as const, text })),
-  ];
+  const out: DiffLine[] = [];
+  for (let i = 0; i < a.length; i++) {
+    out.push({ type: "remove", text: a[i] });
+  }
+  for (let i = 0; i < b.length; i++) {
+    out.push({ type: "add", text: b[i] });
+  }
+  return out;
+}
+
+function lcsDiff(a: string[], b: string[]): DiffLine[] {
+  const n = a.length;
+  const m = b.length;
+
+  // dp[i][j] = a[0..i-1] と b[0..j-1] の LCS 長
+  const dp: number[][] = Array.from({ length: n + 1 }, () =>
+    new Array<number>(m + 1).fill(0)
+  );
+  for (let i = 1; i <= n; i++) {
+    for (let j = 1; j <= m; j++) {
+      if (a[i - 1] === b[j - 1]) dp[i][j] = dp[i - 1][j - 1] + 1;
+      else dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
+    }
+  }
+
+  const out: DiffLine[] = [];
+  let i = n;
+  let j = m;
+  while (i > 0 && j > 0) {
+    if (a[i - 1] === b[j - 1]) {
+      out.push({ type: "context", text: a[i - 1] });
+      i--;
+      j--;
+    } else if (dp[i - 1][j] > dp[i][j - 1]) {
+      out.push({ type: "remove", text: a[i - 1] });
+      i--;
+    } else {
+      out.push({ type: "add", text: b[j - 1] });
+      j--;
+    }
+  }
+  while (i > 0) {
+    out.push({ type: "remove", text: a[--i] });
+  }
+  while (j > 0) {
+    out.push({ type: "add", text: b[--j] });
+  }
+  out.reverse();
+  return out;
 }
 
 function createTrailingNewlineOnlyDiff(
@@ -66,44 +111,56 @@ export function diffLines(original: string, proposed: string): DiffLine[] {
   const n = a.length;
   const m = b.length;
 
-  if (Math.max(n, m) > MAX_LCS_LINES || n * m > MAX_LCS_CELLS) {
-    return fullReplacementDiff(a, b);
+  // 共通接頭辞・共通接尾辞を O(n) でトリムし、中央の変更範囲だけ LCS 計算する
+  // 末尾改行なしの最終行が、改行ありの行（または最終行でない行）に誤って前方一致しないよう
+  // 改行有無も含めて一致する場合のみ共通接頭辞として消費する
+  const oldNoNL = !hasTrailingNewline(original);
+  const newNoNL = !hasTrailingNewline(proposed);
+  const minLen = Math.min(n, m);
+  let prefix = 0;
+  while (
+    prefix < minLen &&
+    a[prefix] === b[prefix] &&
+    (prefix === n - 1 && oldNoNL) === (prefix === m - 1 && newNoNL)
+  ) {
+    prefix++;
   }
 
-  // dp[i][j] = a[0..i-1] と b[0..j-1] の LCS 長
-  const dp: number[][] = Array.from({ length: n + 1 }, () =>
-    new Array<number>(m + 1).fill(0)
-  );
-  for (let i = 1; i <= n; i++) {
-    for (let j = 1; j <= m; j++) {
-      if (a[i - 1] === b[j - 1]) dp[i][j] = dp[i - 1][j - 1] + 1;
-      else dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
-    }
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (suffix < maxSuffix && a[n - 1 - suffix] === b[m - 1 - suffix]) {
+    suffix++;
+  }
+
+  const aMid = a.slice(prefix, n - suffix);
+  const bMid = b.slice(prefix, m - suffix);
+  const midN = aMid.length;
+  const midM = bMid.length;
+
+  let midDiff: DiffLine[];
+  if (midN === 0 && midM === 0) {
+    midDiff = [];
+  } else if (
+    midN === 0 ||
+    midM === 0 ||
+    Math.max(midN, midM) > MAX_LCS_LINES ||
+    midN * midM > MAX_LCS_CELLS
+  ) {
+    midDiff = fullReplacementDiff(aMid, bMid);
+  } else {
+    midDiff = lcsDiff(aMid, bMid);
   }
 
   const out: DiffLine[] = [];
-  let i = n;
-  let j = m;
-  while (i > 0 && j > 0) {
-    if (a[i - 1] === b[j - 1]) {
-      out.push({ type: "context", text: a[i - 1] });
-      i--;
-      j--;
-    } else if (dp[i - 1][j] > dp[i][j - 1]) {
-      out.push({ type: "remove", text: a[i - 1] });
-      i--;
-    } else {
-      out.push({ type: "add", text: b[j - 1] });
-      j--;
-    }
+  for (let i = 0; i < prefix; i++) {
+    out.push({ type: "context", text: a[i] });
   }
-  while (i > 0) {
-    out.push({ type: "remove", text: a[--i] });
+  for (let i = 0; i < midDiff.length; i++) {
+    out.push(midDiff[i]);
   }
-  while (j > 0) {
-    out.push({ type: "add", text: b[--j] });
+  for (let i = n - suffix; i < n; i++) {
+    out.push({ type: "context", text: a[i] });
   }
-  out.reverse();
   return out;
 }
 

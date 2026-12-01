@@ -99,6 +99,55 @@ describe("api client errors", () => {
       body: JSON.stringify({ message: "Apply edit" }),
     });
   });
+
+  it("includes expectedRoot in JSON body for mutation and edit endpoints when provided", async () => {
+    const okJson = () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const fetchMock = vi.fn().mockImplementation(async () => okJson());
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.gitCommit("Apply edit", "/proj");
+    await api.applyEdit("p1", "/proj");
+    await api.rejectEdit("p1", "/proj");
+    await api.undoEdit("/proj");
+    await api.redoEdit("/proj");
+    await api.edit(descriptor, "赤く", "/proj");
+    await api.editCandidate(
+      { file: "src/App.tsx", line: 4, preview: "x" },
+      descriptor,
+      "赤く",
+      "claude-haiku-4-5",
+      undefined,
+      "/proj"
+    );
+
+    const bodies = fetchMock.mock.calls.map(([url, init]) => [
+      url,
+      JSON.parse(String(init?.body)),
+    ]);
+    expect(bodies).toEqual([
+      ["/api/git/commit", { message: "Apply edit", expectedRoot: "/proj" }],
+      ["/api/edit/apply", { proposalId: "p1", expectedRoot: "/proj" }],
+      ["/api/edit/reject", { proposalId: "p1", expectedRoot: "/proj" }],
+      ["/api/edit/undo", { expectedRoot: "/proj" }],
+      ["/api/edit/redo", { expectedRoot: "/proj" }],
+      ["/api/edit", { descriptor, instruction: "赤く", expectedRoot: "/proj" }],
+      [
+        "/api/edit/candidate",
+        {
+          file: "src/App.tsx",
+          line: 4,
+          descriptor,
+          instruction: "赤く",
+          model: "claude-haiku-4-5",
+          expectedRoot: "/proj",
+        },
+      ],
+    ]);
+  });
 });
 
 const descriptor: DomDescriptor = {

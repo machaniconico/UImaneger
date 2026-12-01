@@ -1,8 +1,12 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { foldEnvKey, parsePort, readDotEnvFile } from "./server/lib/dotenv.ts";
+
+// server/lib/env.ts と同じく、cwd ではなくリポジトリ直下(このファイルの位置)の .env を参照する。
+export const defaultEnvFile = resolve(dirname(fileURLToPath(import.meta.url)), ".env");
 
 /**
  * API サーバ(server/lib/env.ts)と同じ規則でポートを決める:
@@ -10,7 +14,7 @@ import { foldEnvKey, parsePort, readDotEnvFile } from "./server/lib/dotenv.ts";
  */
 export function resolveDevPorts(
   base: NodeJS.ProcessEnv = process.env,
-  envFile: string = resolve(process.cwd(), ".env"),
+  envFile: string = defaultEnvFile,
   platform: NodeJS.Platform = process.platform
 ): { serverPort: number; clientPort: number } {
   const dotenv = readDotEnvFile(envFile);

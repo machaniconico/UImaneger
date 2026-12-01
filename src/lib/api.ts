@@ -193,6 +193,7 @@ export interface EditStreamBody {
   instruction: string;
   previousProposalId?: string;
   model?: string;
+  expectedRoot?: string;
 }
 
 export interface EditModel {
@@ -392,8 +393,12 @@ export const api = {
   stop: () => post<{ info: ProjectInfo | null }>("/api/project/stop", {}),
 
   /** 指示 → 提案(差分)を取得。まだ適用しない。 */
-  edit: (descriptor: DomDescriptor, instruction: string) =>
-    post<EditProposal>("/api/edit", { descriptor, instruction }),
+  edit: (descriptor: DomDescriptor, instruction: string, expectedRoot?: string) =>
+    post<EditProposal>("/api/edit", {
+      descriptor,
+      instruction,
+      ...(expectedRoot ? { expectedRoot } : {}),
+    }),
   editStream,
   /** 候補ファイルを指定して提案を作る。 */
   editCandidate: (
@@ -401,7 +406,8 @@ export const api = {
     descriptor: DomDescriptor,
     instruction: string,
     model?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    expectedRoot?: string
   ) =>
     post<EditProposal>(
       "/api/edit/candidate",
@@ -411,21 +417,28 @@ export const api = {
         descriptor,
         instruction,
         ...(model ? { model } : {}),
+        ...(expectedRoot ? { expectedRoot } : {}),
       },
       { signal, timeoutMs: STREAM_IDLE_TIMEOUT_MS }
     ),
   /** 提案を適用(実書き込み)。 */
-  applyEdit: (proposalId: string) =>
+  applyEdit: (proposalId: string, expectedRoot?: string) =>
     post<{
       ok: boolean;
       file?: string;
       relFile?: string;
       error?: string;
       undoDepth?: number;
-    }>("/api/edit/apply", { proposalId }),
-  rejectEdit: (proposalId: string) =>
-    post<{ ok: boolean; error?: string }>("/api/edit/reject", { proposalId }),
-  undoEdit: () =>
+    }>("/api/edit/apply", {
+      proposalId,
+      ...(expectedRoot ? { expectedRoot } : {}),
+    }),
+  rejectEdit: (proposalId: string, expectedRoot?: string) =>
+    post<{ ok: boolean; error?: string }>("/api/edit/reject", {
+      proposalId,
+      ...(expectedRoot ? { expectedRoot } : {}),
+    }),
+  undoEdit: (expectedRoot?: string) =>
     post<{
       ok: boolean;
       relFile?: string;
@@ -434,19 +447,25 @@ export const api = {
       redoDepth?: number;
     }>(
       "/api/edit/undo",
-      {}
+      expectedRoot ? { expectedRoot } : {}
     ),
   gitStatus: (): Promise<GitStatusResp> =>
     get<GitStatusResp>("/api/git/status"),
-  gitCommit: (message: string) =>
-    post<{ ok: boolean }>("/api/git/commit", { message }),
-  redoEdit: () =>
+  gitCommit: (message: string, expectedRoot?: string) =>
+    post<{ ok: boolean }>("/api/git/commit", {
+      message,
+      ...(expectedRoot ? { expectedRoot } : {}),
+    }),
+  redoEdit: (expectedRoot?: string) =>
     post<{
       ok: boolean;
       relFile?: string;
       error?: string;
       undoDepth?: number;
       redoDepth?: number;
-    }>("/api/edit/redo", {}),
+    }>(
+      "/api/edit/redo",
+      expectedRoot ? { expectedRoot } : {}
+    ),
   editHistory: () => get<{ history: HistoryEntry[] }>("/api/edit/history"),
 };

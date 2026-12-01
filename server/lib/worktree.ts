@@ -13,10 +13,11 @@
  * node_modules は worktree / snapshot 側に存在しないため、作業ツリーの
  * node_modules を symlink で共有して before 側の install をスキップできるようにする。
  */
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync, type ChildProcess } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -43,6 +44,23 @@ export interface BeforeHandle {
   worktreeRoot?: string;
 }
 
+export interface SnapshotLimits {
+  maxFiles?: number;
+  maxBytes?: number;
+}
+
+export interface PrepareBeforeOptions {
+  snapshotLimits?: SnapshotLimits;
+  gitTimeoutMs?: number;
+}
+
+export const DEFAULT_SNAPSHOT_MAX_FILES = 5_000;
+export const DEFAULT_SNAPSHOT_MAX_BYTES = 200 * 1024 * 1024; // 200 MiB
+
+const GIT_SYNC_TIMEOUT_MS = 15_000;
+const GIT_ASYNC_TIMEOUT_MS = 30_000;
+const GIT_MAX_BUFFER = 4 * 1024 * 1024; // 4 MiB
+
 /** 巨大/不要ディレクトリ。snapshot コピー & worktree symlink 対象外。 */
 const SKIP_DIRS = new Set([
   "node_modules",
@@ -54,9 +72,30 @@ const SKIP_DIRS = new Set([
   ".vite",
   ".turbo",
   "coverage",
+  ".venv",
+  "venv",
+  "target",
+  "vendor",
+  ".nuxt",
+  ".svelte-kit",
+  "__pycache__",
 ]);
 
+class SnapshotLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SnapshotLimitError";
+  }
+}
+
+interface GitResult {
+  ok: boolean;
+  out: string;
+  err: string;
+}
+
 const liveBeforeHandles = new Set<BeforeHandle>();
+const activeGitChildren = new Set<ChildProcess>();
 const WORKTREE_SOURCE_MARKER = ".uim-worktree-source";
 
 function trackBefore(h: BeforeHandle): BeforeHandle {
@@ -64,28 +103,104 @@ function trackBefore(h: BeforeHandle): BeforeHandle {
   return h;
 }
 
-function runGit(
+function buildGitEnv(): NodeJS.ProcessEnv {
+  return buildChildEnv({ GIT_TERMINAL_PROMPT: "0" });
+}
+
+/**
+ * 同期シャットダウンフック (cleanupAllBefore / sweepStaleBeforeDirs) 専用の git 実行。
+ * タイムアウト・maxBuffer・windowsHide・GIT_TERMINAL_PROMPT=0 を常に設定する。
+ */
+function runGitSync(
   root: string,
-  args: string[]
-): { ok: boolean; out: string; err: string } {
+  args: string[],
+  timeoutMs: number = GIT_SYNC_TIMEOUT_MS
+): GitResult {
   const r = spawnSync("git", args, {
     cwd: root,
     encoding: "utf8",
-    env: buildChildEnv(),
+    env: buildGitEnv(),
+    timeout: timeoutMs,
+    maxBuffer: GIT_MAX_BUFFER,
+    windowsHide: true,
   });
   return {
-    ok: r.status === 0,
+    ok: r.status === 0 && !r.error,
     out: (r.stdout ?? "").trim(),
-    err: (r.stderr ?? "").trim(),
+    err: (r.stderr ?? (r.error ? r.error.message : "")).trim(),
   };
 }
 
-function isGitRepo(root: string): boolean {
-  return runGit(root, ["rev-parse", "--is-inside-work-tree"]).ok;
+/**
+ * 通常経路 (prepareBefore / cleanupBefore) 用の非同期 git 実行。
+ * イベントループをブロックせず、タイムアウト・maxBuffer・windowsHide・GIT_TERMINAL_PROMPT=0 を常に設定する。
+ */
+function runGitAsync(
+  root: string,
+  args: string[],
+  timeoutMs: number = GIT_ASYNC_TIMEOUT_MS
+): Promise<GitResult> {
+  return new Promise((resolveResult) => {
+    let child: ChildProcess | undefined;
+    try {
+      child = execFile(
+        "git",
+        args,
+        {
+          cwd: root,
+          encoding: "utf8",
+          env: buildGitEnv(),
+          timeout: timeoutMs,
+          maxBuffer: GIT_MAX_BUFFER,
+          windowsHide: true,
+        },
+        (error, stdout, stderr) => {
+          if (child) activeGitChildren.delete(child);
+          resolveResult({
+            ok: !error,
+            out: (stdout ?? "").trim(),
+            err: (stderr ?? (error ? error.message : "")).trim(),
+          });
+        }
+      );
+      if (child) {
+        activeGitChildren.add(child);
+      }
+    } catch (err) {
+      if (child) activeGitChildren.delete(child);
+      resolveResult({
+        ok: false,
+        out: "",
+        err: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
 }
 
-function hasHead(root: string): boolean {
-  return runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"]).ok;
+function killActiveGitChildren(): void {
+  for (const child of Array.from(activeGitChildren)) {
+    activeGitChildren.delete(child);
+    try {
+      if (
+        typeof child.kill === "function" &&
+        child.exitCode == null &&
+        child.signalCode == null &&
+        !child.killed
+      ) {
+        child.kill("SIGKILL");
+      }
+    } catch {
+      // ベストエフォート
+    }
+  }
+}
+
+async function isGitRepo(root: string, timeoutMs?: number): Promise<boolean> {
+  return (await runGitAsync(root, ["rev-parse", "--is-inside-work-tree"], timeoutMs)).ok;
+}
+
+async function hasHead(root: string, timeoutMs?: number): Promise<boolean> {
+  return (await runGitAsync(root, ["rev-parse", "--verify", "--quiet", "HEAD"], timeoutMs)).ok;
 }
 
 function writeWorktreeSourceMarker(wtDir: string, sourceRoot: string): void {
@@ -126,18 +241,76 @@ function isPidAlive(pid: number): boolean {
 }
 
 /**
- * 作業ツリー(root/node_modules)を dir/node_modules へ symlink する。
- * Windowsでは管理者権限を要求しにくいjunction、それ以外はdirectory symlinkを使う。
+ * 実体コピーをスキップしつつ、before 配信先へ symlink (Windows は junction) で共有する
+ * ランタイム依存ディレクトリ。Node / Laravel / Python(Django 等) の起動を壊さないため。
  */
-function linkNodeModules(root: string, dir: string): void {
-  const rootNm = join(root, "node_modules");
-  if (!existsSync(rootNm)) return;
-  const dirNm = join(dir, "node_modules");
-  if (existsSync(dirNm)) return;
+const LINKED_DEPENDENCY_DIRS = ["node_modules", "vendor", ".venv", "venv"] as const;
+const LINKED_DEPENDENCY_DIR_SET = new Set<string>(LINKED_DEPENDENCY_DIRS);
+
+function linkDirectory(src: string, dst: string): void {
+  if (!existsSync(src) || existsSync(dst)) return;
   try {
-    symlinkSync(rootNm, dirNm, process.platform === "win32" ? "junction" : "dir");
+    symlinkSync(src, dst, process.platform === "win32" ? "junction" : "dir");
   } catch {
     // symlink 不可環境では静かに無視。before 起動時に install が必要になる可能性がある。
+  }
+}
+
+/**
+ * 作業ツリー直下の依存ディレクトリ(node_modules / vendor / .venv / venv)を
+ * dir 側へ symlink する。
+ * Windowsでは管理者権限を要求しにくいjunction、それ以外はdirectory symlinkを使う。
+ */
+function linkDependencyDirs(root: string, dir: string): void {
+  for (const name of LINKED_DEPENDENCY_DIRS) {
+    linkDirectory(join(root, name), join(dir, name));
+  }
+}
+
+/** tmpdir 直下に uim-<kind>-<pid>-<time>-XXXXXX を排他的に作る。 */
+function makeTempDir(kind: "before" | "snap"): string {
+  return mkdtempSync(join(tmpdir(), `uim-${kind}-${process.pid}-${Date.now()}-`));
+}
+
+/**
+ * 失敗した worktree のメタデータと一時ディレクトリを確実に掃除する。
+ * `worktree remove --force` → `rmSync` → 失敗時は `worktree remove --force --force`
+ * の順で実行し、ロック済みの自 worktree も無関係な worktree を巻き込まず確実に除去する。
+ */
+async function rollbackWorktreeDir(
+  absRoot: string,
+  wtDir: string,
+  worktreeAdded: boolean,
+  timeoutMs?: number
+): Promise<void> {
+  let removedOk = false;
+  if (worktreeAdded) {
+    try {
+      const removed = await runGitAsync(
+        absRoot,
+        ["worktree", "remove", "--force", wtDir],
+        timeoutMs
+      );
+      removedOk = removed.ok;
+    } catch {
+      // ベストエフォート
+    }
+  }
+  try {
+    rmSync(wtDir, { recursive: true, force: true });
+  } catch {
+    // ベストエフォート
+  }
+  if (worktreeAdded && !removedOk) {
+    try {
+      await runGitAsync(
+        absRoot,
+        ["worktree", "remove", "--force", "--force", wtDir],
+        timeoutMs
+      );
+    } catch {
+      // ベストエフォート
+    }
   }
 }
 
@@ -145,43 +318,57 @@ function linkNodeModules(root: string, dir: string): void {
  * 編集前スナップショット配信用ディレクトリを準備する。
  * 例外は投げず、最悪でも mode='none' へ degrade する。
  */
-/** tmpdir 直下に uim-<kind>-<pid>-<time>-XXXXXX を排他的に作る。 */
-function makeTempDir(kind: "before" | "snap"): string {
-  return mkdtempSync(join(tmpdir(), `uim-${kind}-${process.pid}-${Date.now()}-`));
-}
-
-export function prepareBefore(root: string): BeforeHandle {
+export async function prepareBefore(
+  root: string,
+  options?: PrepareBeforeOptions
+): Promise<BeforeHandle> {
   const absRoot = resolve(root);
+  const gitTimeoutMs = options?.gitTimeoutMs;
 
   // 1. worktree モード
-  if (isGitRepo(absRoot) && hasHead(absRoot)) {
+  if ((await isGitRepo(absRoot, gitTimeoutMs)) && (await hasHead(absRoot, gitTimeoutMs))) {
     let wtDir = "";
+    let worktreeAdded = false;
+    let pendingHandle: BeforeHandle | null = null;
+    let succeeded = false;
     try {
       // mkdtemp で排他的に作る。予測可能な名前 + recursive mkdir だと、他者が先に
       // 作ったディレクトリをそのまま使ってしまう。接頭辞は sweepStaleBeforeDirs の照合形式。
       wtDir = makeTempDir("before");
+      // worktree add 実行中のシャットダウンでも cleanupAllBefore が掃除できるよう先行登録する。
+      pendingHandle = trackBefore({
+        dir: wtDir,
+        mode: "worktree",
+        root: absRoot,
+        worktreeAdded: true,
+        worktreeRoot: wtDir,
+      });
       // --detach で HEAD を detach して checkout。HEAD 時点の読み取り専用
       // スナップショットとなり、作業ツリーの編集が before に波及しない。
-      const r = runGit(absRoot, [
-        "worktree",
-        "add",
-        "--detach",
-        "--force",
-        wtDir,
-        "HEAD",
-      ]);
+      const r = await runGitAsync(
+        absRoot,
+        ["worktree", "add", "--detach", "--force", wtDir, "HEAD"],
+        gitTimeoutMs
+      );
       if (r.ok) {
+        worktreeAdded = true;
+        // SIGKILL 等の強制終了後にも sweepStaleBeforeDirs が回収できるよう早期にマーカーを残す。
+        writeWorktreeSourceMarker(wtDir, absRoot);
         // worktree は git ルート全体を checkout する。対象がサブディレクトリの
         // 場合は before 配信ディレクトリをそのオフセット分ずらす。
-        const top = runGit(absRoot, ["rev-parse", "--show-toplevel"]);
+        const top = await runGitAsync(
+          absRoot,
+          ["rev-parse", "--show-toplevel"],
+          gitTimeoutMs
+        );
         // toplevel が分からなければオフセットを決められない(ルート扱いにすると worktree 全体を配信する)
         if (!top.ok) throw new Error("git rev-parse --show-toplevel failed");
         const gitRoot = resolve(top.out);
         // git は実体パスを返す(macOS の /var → /private/var、Windows の 8.3 短縮名 RUNNER~1 の展開)。
         // 字面のまま比べると relative が ".." 始まりになり、サブディレクトリでも worktree 全体を配信してしまう。
         // 解決できない・範囲外なら worktree を諦めて snapshot に落とす(広い範囲を配信しない)。
-        const isOutside = (r: string) =>
-          r === ".." || r.startsWith(`..${sep}`) || isAbsolute(r);
+        const isOutside = (relPath: string) =>
+          relPath === ".." || relPath.startsWith(`..${sep}`) || isAbsolute(relPath);
         const rel = relative(realpathSync.native(gitRoot), realpathSync.native(absRoot));
         if (isOutside(rel)) throw new Error("project is not inside its git toplevel");
         const beforeDir = rel ? join(wtDir, rel) : wtDir;
@@ -189,49 +376,87 @@ export function prepareBefore(root: string): BeforeHandle {
         const relInWt = relative(realpathSync.native(wtDir), realpathSync.native(beforeDir));
         if (isOutside(relInWt)) throw new Error("before dir escapes the worktree");
         writeWorktreeSourceMarker(wtDir, gitRoot);
-        // 依存解決のため node_modules を symlink:
+        // 依存解決のため依存ディレクトリを symlink:
         //  - git ルート側 (モノレポ/hoisted 依存) を worktree ルートへ
-        //  - 対象ディレクトリ固有の node_modules があれば before ディレクトリへ
-        linkNodeModules(gitRoot, wtDir);
-        if (beforeDir !== wtDir) linkNodeModules(absRoot, beforeDir);
-        return trackBefore({
-          dir: beforeDir,
-          mode: "worktree",
-          root: absRoot,
-          worktreeAdded: true,
-          worktreeRoot: wtDir,
-        });
+        //  - 対象ディレクトリ固有の依存ディレクトリがあれば before ディレクトリへ
+        linkDependencyDirs(gitRoot, wtDir);
+        if (beforeDir !== wtDir) linkDependencyDirs(absRoot, beforeDir);
+        pendingHandle.dir = beforeDir;
+        succeeded = true;
+        return pendingHandle;
       }
       // 失敗した中間ディレクトリを掃除
-      runGit(absRoot, ["worktree", "remove", "--force", wtDir]);
-      rmSync(wtDir, { recursive: true, force: true });
+      await rollbackWorktreeDir(absRoot, wtDir, true, gitTimeoutMs);
     } catch {
-      if (wtDir) rmSync(wtDir, { recursive: true, force: true });
+      if (wtDir) {
+        await rollbackWorktreeDir(absRoot, wtDir, worktreeAdded, gitTimeoutMs);
+      }
       // fall through to snapshot
+    } finally {
+      if (!succeeded && pendingHandle) {
+        liveBeforeHandles.delete(pendingHandle);
+      }
     }
   }
 
-  // 2. snapshot モード: 作業ツリーをコピー
+  // 2. snapshot モード: 作業ツリーをコピー (エントリ数・総バイト数上限付き)
+  const maxFiles = options?.snapshotLimits?.maxFiles ?? DEFAULT_SNAPSHOT_MAX_FILES;
+  const maxBytes = options?.snapshotLimits?.maxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES;
   let snapDir = "";
+  let copiedEntries = 0;
+  let copiedBytes = 0;
+  const skippedDepRelPaths: string[] = [];
   try {
     snapDir = makeTempDir("snap");
     cpSync(absRoot, snapDir, {
       recursive: true,
       filter: (src: string) => {
+        if (src === absRoot || src === snapDir) return true;
         const base = src.split(/[/\\]/).pop() || "";
-        // ルート自身は除外リストに入っている名前で無い限りコピー対象。
-        // node_modules/.git 等は subtree ごと除外される。
-        return !SKIP_DIRS.has(base) || src === absRoot || src === snapDir;
+        // node_modules/.git/vendor/.venv 等は subtree ごと除外される。
+        if (SKIP_DIRS.has(base)) {
+          if (LINKED_DEPENDENCY_DIR_SET.has(base)) {
+            const relPath = relative(absRoot, src);
+            if (relPath && !relPath.startsWith("..") && !isAbsolute(relPath)) {
+              skippedDepRelPaths.push(relPath);
+            }
+          }
+          return false;
+        }
+        const st = lstatSync(src);
+        copiedEntries += 1;
+        if (copiedEntries > maxFiles) {
+          throw new SnapshotLimitError(
+            `snapshot entry count limit exceeded (>${maxFiles})`
+          );
+        }
+        if (!st.isDirectory()) {
+          copiedBytes += st.size;
+          if (copiedBytes > maxBytes) {
+            throw new SnapshotLimitError(
+              `snapshot size limit exceeded (>${maxBytes} bytes)`
+            );
+          }
+        }
+        return true;
       },
     });
-    linkNodeModules(absRoot, snapDir);
+    for (const relPath of skippedDepRelPaths) {
+      linkDirectory(join(absRoot, relPath), join(snapDir, relPath));
+    }
+    linkDependencyDirs(absRoot, snapDir);
     return trackBefore({
       dir: snapDir,
       mode: "snapshot",
       root: absRoot,
       worktreeAdded: false,
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof SnapshotLimitError) {
+      console.warn(
+        `[UImaneger] ${err.message}; falling back to beforeMode="none"`
+      );
+    }
     try {
       if (snapDir) rmSync(snapDir, { recursive: true, force: true });
     } catch {
@@ -248,31 +473,93 @@ export function prepareBefore(root: string): BeforeHandle {
 }
 
 /**
- * prepareBefore で確保したリソースを解放する。
+ * prepareBefore で確保したリソースを非同期に解放する。
  * worktree は `git worktree remove` で正しく後始末し、ディレクトリも削除。
  * snapshot はディレクトリを再帰削除。none は何もしない。
  */
-export function cleanupBefore(h: BeforeHandle): void {
-  liveBeforeHandles.delete(h);
-  if (!h || h.mode === "none") return;
+export async function cleanupBefore(h: BeforeHandle): Promise<void> {
+  if (!h || h.mode === "none") {
+    liveBeforeHandles.delete(h);
+    return;
+  }
 
   const wtRoot = h.worktreeRoot ?? h.dir;
-  if (h.mode === "worktree" && h.worktreeAdded) {
-    runGit(h.root, ["worktree", "remove", "--force", wtRoot]);
-    // 念のため prune
-    runGit(h.root, ["worktree", "prune"]);
-  }
+  const isWorktree = h.mode === "worktree" && h.worktreeAdded;
+  let removedOk = false;
   try {
-    rmSync(wtRoot, { recursive: true, force: true });
-  } catch {
-    // ベストエフォート
+    if (isWorktree) {
+      const removed = await runGitAsync(h.root, [
+        "worktree",
+        "remove",
+        "--force",
+        wtRoot,
+      ]);
+      removedOk = removed.ok;
+    }
+    try {
+      rmSync(wtRoot, { recursive: true, force: true });
+    } catch {
+      // ベストエフォート
+    }
+    if (isWorktree && !removedOk) {
+      // ロック済み自 worktree も無関係な worktree を巻き込まず確実に除去する
+      await runGitAsync(h.root, [
+        "worktree",
+        "remove",
+        "--force",
+        "--force",
+        wtRoot,
+      ]);
+    }
+  } finally {
+    liveBeforeHandles.delete(h);
+  }
+}
+
+function cleanupBeforeSync(h: BeforeHandle): void {
+  if (!h || h.mode === "none") {
+    liveBeforeHandles.delete(h);
+    return;
+  }
+
+  const wtRoot = h.worktreeRoot ?? h.dir;
+  const isWorktree = h.mode === "worktree" && h.worktreeAdded;
+  let removedOk = false;
+  try {
+    if (isWorktree) {
+      const removed = runGitSync(h.root, [
+        "worktree",
+        "remove",
+        "--force",
+        wtRoot,
+      ]);
+      removedOk = removed.ok;
+    }
+    try {
+      rmSync(wtRoot, { recursive: true, force: true });
+    } catch {
+      // ベストエフォート
+    }
+    if (isWorktree && !removedOk) {
+      runGitSync(h.root, [
+        "worktree",
+        "remove",
+        "--force",
+        "--force",
+        wtRoot,
+      ]);
+    }
+  } finally {
+    liveBeforeHandles.delete(h);
   }
 }
 
 export function cleanupAllBefore(): void {
+  // 進行中の非同期 git 子プロセスを先に停止し、削除処理との競合を防ぐ。
+  killActiveGitChildren();
   for (const h of Array.from(liveBeforeHandles)) {
     try {
-      cleanupBefore(h);
+      cleanupBeforeSync(h);
     } catch {
       // ベストエフォート
     }
@@ -294,13 +581,13 @@ export function sweepStaleBeforeDirs(): void {
     const sourceRoot = readWorktreeSourceMarker(beforeDir);
     if (sourceRoot) {
       try {
-        const removed = runGit(sourceRoot, [
+        const removed = runGitSync(sourceRoot, [
           "worktree",
           "remove",
           "--force",
           beforeDir,
         ]);
-        if (!removed.ok) runGit(sourceRoot, ["worktree", "prune"]);
+        if (!removed.ok) runGitSync(sourceRoot, ["worktree", "prune"]);
       } catch {
         // ベストエフォート
       }

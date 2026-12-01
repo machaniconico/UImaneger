@@ -482,4 +482,60 @@ describe("startTarget", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 15_000);
+
+  it.skipIf(process.platform === "win32")(
+    "unregister keeps the orphan record while the process group is still alive and removes it after killGroup",
+    async () => {
+      const { spawn } = await import("node:child_process");
+      const { existsSync } = await import("node:fs");
+      const runnerMod = await import("./runner.ts");
+      const registerChild = (runnerMod as { registerChild?: (p: import("node:child_process").ChildProcess) => void }).registerChild;
+      expect(typeof registerChild).toBe("function");
+
+      const orphanDir = join(tmpdir(), `uim-${process.getuid!()}`);
+      const proc = spawn(
+        "sh",
+        ["-c", "sleep 60 </dev/null >/dev/null 2>&1 & echo CHILD:$!; sleep 0.1"],
+        { detached: true, stdio: ["ignore", "pipe", "ignore"] }
+      );
+      const pid = proc.pid!;
+      const recFile = join(orphanDir, `uim-child-${process.pid}-${pid}.json`);
+      let childPid = 0;
+      try {
+        registerChild!(proc);
+        let out = "";
+        await new Promise<void>((res) => {
+          proc.stdout!.on("data", (d) => {
+            out += d.toString();
+            const m = out.match(/CHILD:(\d+)/);
+            if (m) {
+              childPid = Number(m[1]);
+              res();
+            }
+          });
+        });
+        // ランチャー終了を待つ(子孫は同一プロセスグループで生存中)
+        await new Promise((r) => proc.once("close", r));
+        expect(existsSync(recFile)).toBe(true);
+
+        // killGroup でプロセスグループを終了すると記録も削除される
+        await killGroup(proc);
+        expect(existsSync(recFile)).toBe(false);
+      } finally {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // already exited
+        }
+        if (childPid) {
+          try {
+            process.kill(childPid, "SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
+        rmSync(recFile, { force: true });
+      }
+    }
+  );
 });
