@@ -439,21 +439,44 @@ describe("readFacts — backend project markers", () => {
     }
   });
 
-  it("does not detect FastAPI when dependency is only in comments or description", () => {
+  it("does not detect FastAPI when uvicorn is missing or dependency is only in description", () => {
     const root = mkdtempSync(join(tmpdir(), "uim-fastapi-false-pos-"));
     try {
+      // Description mentioning Flask/FastAPI must not trigger detection
       writeFileSync(
         join(root, "pyproject.toml"),
-        '[project]\nname = "helper"\ndescription = "Helper for FastAPI users"\ndependencies = ["httpx>=0.27"]\n'
+        '[project]\nname = "helper"\ndescription = "Flask, FastAPI, and Django integrations"\ndependencies = ["httpx>=0.27"]\n'
       );
-      writeFileSync(join(root, "main.py"), "app = FastAPI()\n");
+      writeFileSync(join(root, "main.py"), "app = FastAPI()\ndef create_app(): return None\n");
+      expect(readFacts(root).fastApiTarget).toBeUndefined();
+      expect(readFacts(root).flaskTarget).toBeUndefined();
+
+      // Plain fastapi without uvicorn (and without fastapi[standard]) must not trigger uvicorn launch
+      writeFileSync(
+        join(root, "pyproject.toml"),
+        '[project]\nname = "helper"\ndependencies = ["fastapi>=0.115"]\n'
+      );
       expect(readFacts(root).fastApiTarget).toBeUndefined();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it("detects Flask from requirements.txt or pyproject.toml (instance or factory) and fails closed on ambiguity", () => {
+  it("ignores FastAPI/Flask examples inside triple-quoted docstrings", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-python-docstring-"));
+    try {
+      writeFileSync(join(root, "requirements.txt"), "fastapi==0.115.0\nuvicorn==0.34.0\n");
+      writeFileSync(
+        join(root, "main.py"),
+        '"""Example:\nexample = FastAPI()\n"""\nfrom fastapi import FastAPI\napp = FastAPI()\n'
+      );
+      expect(readFacts(root).fastApiTarget).toBe("main:app");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("detects Flask from requirements.txt or pyproject.toml (instance or zero-arg factory) and fails closed on ambiguity", () => {
     const root = mkdtempSync(join(tmpdir(), "uim-flask-"));
     try {
       writeFileSync(join(root, "requirements.txt"), "Flask>=3.0\n");
@@ -466,19 +489,35 @@ describe("readFacts — backend project markers", () => {
       let plan = detectRunner(root, 5000);
       expect(plan.framework).toBe("Flask");
       expect(plan.knownPort).toBe(true);
-      expect(plan.args).toEqual(["-m", "flask", "--app", "app", "run", "--host", "127.0.0.1", "--port", "5000"]);
+      expect(plan.args).toEqual(["-m", "flask", "run", "--host", "127.0.0.1", "--port", "5000"]);
+      expect(plan.env?.FLASK_APP).toBe("app:app");
 
-      // App factory pattern in wsgi.py
+      // Multiple Flask apps inside a single file -> fail closed
+      writeFileSync(
+        join(root, "app.py"),
+        "from flask import Flask\npublic_app = Flask(__name__)\nadmin_app = Flask(__name__)\n"
+      );
+      expect(readFacts(root).flaskTarget).toBeUndefined();
+
+      // Factory requiring arguments -> fail closed
       rmSync(join(root, "app.py"));
       writeFileSync(
         join(root, "wsgi.py"),
-        "def create_app():\n    return None\n"
+        "def create_app(config_name):\n    return None\n"
+      );
+      expect(readFacts(root).flaskTarget).toBeUndefined();
+
+      // Zero-arg (or default-arg) factory in wsgi.py -> detected
+      writeFileSync(
+        join(root, "wsgi.py"),
+        "def create_app(config=None):\n    return None\n"
       );
       plan = detectRunner(root, 5001);
       expect(plan.framework).toBe("Flask");
-      expect(plan.args).toEqual(["-m", "flask", "--app", "wsgi", "run", "--host", "127.0.0.1", "--port", "5001"]);
+      expect(plan.args).toEqual(["-m", "flask", "run", "--host", "127.0.0.1", "--port", "5001"]);
+      expect(plan.env?.FLASK_APP).toBe("wsgi:create_app");
 
-      // Ambiguous multiple entrypoints -> fail closed
+      // Ambiguous multiple entrypoints across files -> fail closed
       writeFileSync(join(root, "main.py"), "app = Flask(__name__)\n");
       expect(readFacts(root).flaskTarget).toBeUndefined();
     } finally {

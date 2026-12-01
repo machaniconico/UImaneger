@@ -119,8 +119,6 @@ export function detectRunnerFromFacts(
       args: [
         "-m",
         "flask",
-        "--app",
-        facts.flaskTarget,
         "run",
         "--host",
         "127.0.0.1",
@@ -128,6 +126,7 @@ export function detectRunnerFromFacts(
         String(port),
       ],
       knownPort: true,
+      env: { FLASK_APP: facts.flaskTarget },
     };
   }
   if (facts.hasArtisan) {
@@ -421,26 +420,96 @@ function isOnPath(command: string, cwd: string): boolean {
 const PYTHON_DEP_PATTERNS = {
   fastapi: {
     req: /^\s*fastapi(?:\[[^\]]*\])?(?:\s*(?:[<>=!~;@]|$))/i,
-    pyproject: /(?:["']\s*fastapi(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])|^\s*fastapi\s*=)/im,
+    arrayItem: /["']\s*fastapi(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*fastapi\s*=/i,
+  },
+  fastapiWithUvicorn: {
+    req: /^\s*fastapi\[[^\]]*\b(?:standard|all)\b[^\]]*\](?:\s*(?:[<>=!~;@]|$))/i,
+    arrayItem: /["']\s*fastapi\[[^\]]*\b(?:standard|all)\b[^\]]*\]\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*fastapi\s*=\s*\{[^}]*\b(?:standard|all)\b/i,
+  },
+  uvicorn: {
+    req: /^\s*uvicorn(?:\[[^\]]*\])?(?:\s*(?:[<>=!~;@]|$))/i,
+    arrayItem: /["']\s*uvicorn(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*uvicorn\s*=/i,
   },
   flask: {
     req: /^\s*flask(?:\[[^\]]*\])?(?:\s*(?:[<>=!~;@]|$))/i,
-    pyproject: /(?:["']\s*flask(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])|^\s*flask\s*=)/im,
+    arrayItem: /["']\s*flask(?:\[[^\]]*\])?\s*(?:[<>=!~;,]|["'])/i,
+    tableKey: /^\s*flask\s*=/i,
   },
 } as const;
 
-function stripPythonComments(text: string): string {
-  return text
-    .split(/\r?\n/)
-    .map((line) => line.replace(/#.*$/, ""))
-    .join("\n");
+/** pyproject.toml から依存宣言ブロック(配列と table key)だけを抽出する。 */
+function extractPyprojectDependencyLines(text: string): {
+  arrayText: string;
+  tableLines: string[];
+} {
+  let section = "";
+  let inDepArray = false;
+  let bracketDepth = 0;
+  const arrayChunks: string[] = [];
+  const tableLines: string[] = [];
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "");
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    if (!inDepArray) {
+      const header = trimmed.match(/^\[([^\]]+)\]$/);
+      if (header) {
+        section = header[1].trim().toLowerCase();
+        continue;
+      }
+    }
+
+    if (inDepArray) {
+      arrayChunks.push(line);
+      for (const ch of line) {
+        if (ch === "[") bracketDepth++;
+        else if (ch === "]") bracketDepth--;
+      }
+      if (bracketDepth <= 0) {
+        inDepArray = false;
+        bracketDepth = 0;
+      }
+      continue;
+    }
+
+    const isPoetryDeps =
+      section === "tool.poetry.dependencies" ||
+      /^tool\.poetry\.group\.[^.]+\.dependencies$/.test(section) ||
+      section === "tool.poetry.dev-dependencies";
+    if (isPoetryDeps) {
+      tableLines.push(trimmed);
+      continue;
+    }
+
+    const isPepDepArray =
+      (section === "project" && /^dependencies\s*=\s*\[/.test(trimmed)) ||
+      ((section === "project.optional-dependencies" ||
+        section === "dependency-groups") &&
+        /^[A-Za-z0-9_.-]+\s*=\s*\[/.test(trimmed));
+    if (isPepDepArray) {
+      arrayChunks.push(line);
+      bracketDepth = 0;
+      for (const ch of line) {
+        if (ch === "[") bracketDepth++;
+        else if (ch === "]") bracketDepth--;
+      }
+      if (bracketDepth > 0) inDepArray = true;
+    }
+  }
+
+  return { arrayText: arrayChunks.join("\n"), tableLines };
 }
 
 function hasPythonDependency(
   root: string,
   pkg: keyof typeof PYTHON_DEP_PATTERNS
 ): boolean {
-  const { req, pyproject } = PYTHON_DEP_PATTERNS[pkg];
+  const { req, arrayItem, tableKey } = PYTHON_DEP_PATTERNS[pkg];
   for (const name of ["requirements.txt", "requirements-dev.txt"]) {
     const content = readProjectText(root, name);
     if (!content) continue;
@@ -450,10 +519,46 @@ function hasPythonDependency(
     }
   }
   const pyprojectText = readProjectText(root, "pyproject.toml");
-  if (pyprojectText && pyproject.test(stripPythonComments(pyprojectText))) {
-    return true;
+  if (pyprojectText) {
+    const { arrayText, tableLines } = extractPyprojectDependencyLines(pyprojectText);
+    if (arrayItem.test(arrayText)) return true;
+    if (tableLines.some((line) => tableKey.test(line))) return true;
   }
   return false;
+}
+
+/** Python の三重クォート文字列(docstring 等)を除去し、行構造を維持してスキャン誤爆を防ぐ。 */
+function stripPythonTripleQuotedStrings(source: string): string {
+  return source.replace(/"""[\s\S]*?"""|'''[\s\S]*?'''/g, (match) =>
+    match.replace(/[^\n]/g, " ")
+  );
+}
+
+function isZeroArgCallableParams(rawParams: string): boolean {
+  const params = rawParams.trim();
+  if (!params) return true;
+  // 括弧のネストを考慮してトップレベルのカンマで分割
+  const parts: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const ch of params) {
+    if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") depth--;
+    if (ch === "," && depth === 0) {
+      parts.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts.every(
+    (p) =>
+      p === "/" ||
+      p === "*" ||
+      p.startsWith("*") ||
+      p.includes("=")
+  );
 }
 
 function findFastApiTarget(root: string): string | undefined {
@@ -465,8 +570,9 @@ function findFastApiTarget(root: string): string | undefined {
   ];
   const matches: string[] = [];
   for (const { file, module } of candidates) {
-    const content = readProjectText(root, file);
-    if (!content) continue;
+    const raw = readProjectText(root, file);
+    if (!raw) continue;
+    const content = stripPythonTripleQuotedStrings(raw);
     for (const m of content.matchAll(
       /^([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:fastapi\.)?FastAPI\s*\(/gm
     )) {
@@ -484,14 +590,20 @@ function findFlaskTarget(root: string): string | undefined {
   ];
   const matches: string[] = [];
   for (const { file, module } of candidates) {
-    const content = readProjectText(root, file);
-    if (!content) continue;
-    if (
-      /^(?:[A-Za-z_]\w*\s*(?::[^=\n]+)?=\s*(?:flask\.)?Flask\s*\(|def\s+create_app\s*\()/m.test(
-        content
-      )
-    ) {
-      matches.push(module);
+    const raw = readProjectText(root, file);
+    if (!raw) continue;
+    const content = stripPythonTripleQuotedStrings(raw);
+    for (const m of content.matchAll(
+      /^([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:flask\.)?Flask\s*\(/gm
+    )) {
+      matches.push(`${module}:${m[1]}`);
+    }
+    for (const m of content.matchAll(
+      /^def\s+create_app\s*\(([^)\n]*)\)/gm
+    )) {
+      if (isZeroArgCallableParams(m[1])) {
+        matches.push(`${module}:create_app`);
+      }
     }
   }
   return matches.length === 1 ? matches[0] : undefined;
@@ -513,8 +625,12 @@ export function readFacts(root: string): ProjectFacts {
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
     /execute_from_command_line/.test(managePy);
+  const hasFastApiWithUvicorn =
+    hasPythonDependency(root, "fastapi") &&
+    (hasPythonDependency(root, "uvicorn") ||
+      hasPythonDependency(root, "fastapiWithUvicorn"));
   const fastApiTarget =
-    !hasManagePy && hasPythonDependency(root, "fastapi")
+    !hasManagePy && hasFastApiWithUvicorn
       ? findFastApiTarget(root)
       : undefined;
   const flaskTarget =

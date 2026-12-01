@@ -281,12 +281,13 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
 // Flask
 {
   const plan = detectRunnerFromFacts(
-    emptyFacts({ flaskTarget: "app" }),
+    emptyFacts({ flaskTarget: "app:app" }),
     5000
   );
   eq("Flask framework", plan.framework, "Flask");
   eq("Flask knownPort", plan.knownPort, true);
-  ok("Flask --app", plan.args.includes("--app") && plan.args.includes("app"));
+  eq("Flask FLASK_APP env", plan.env?.FLASK_APP, "app:app");
+  ok("Flask run", plan.args.includes("run"));
 }
 
 // Go (PORT env, ポート固定不可)
