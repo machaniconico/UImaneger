@@ -18,7 +18,7 @@ interface InspectorPayload {
 interface InspectorHelpers {
   isTrustedOrigin: (origin: string) => boolean;
   safeProps: (props: unknown) => Record<string, unknown> | undefined;
-  textWithBoundaries: (el: Element) => string;
+  textWithBoundaries: (el: Element, maxLen?: number) => string;
   describe: (el: Element) => InspectorPayload;
   isKeyboardCandidate: (el: Element) => boolean;
   getKeyboardCandidates: () => Element[];
@@ -217,6 +217,60 @@ describe("inspector-client helpers", () => {
 
     const payload = helpers.describe(doc.querySelector("#label")!);
     expect(payload.textSnippet).toBe("Hello World Again");
+  });
+
+  it("excludes script, style, noscript, and template content from describe()", () => {
+    const { helpers, doc } = loadInspector();
+    doc.body.innerHTML = `<main><style>.a{color:red}</style><script>window.x=1</script><noscript>nojs</noscript><template>tpl</template><h1>見出し</h1></main>`;
+
+    const payload = helpers.describe(doc.querySelector("main")!);
+    expect(payload.textSnippet).toBe("見出し");
+  });
+
+  it("excludes hidden and aria-hidden child elements but still inspects a hidden root", () => {
+    const { helpers, doc } = loadInspector();
+    doc.body.innerHTML = `
+      <section id="wrap">
+        <span hidden>secret-hidden</span>
+        <span aria-hidden="true">secret-aria</span>
+        <p>可視テキスト</p>
+      </section>
+      <div id="self-hidden" hidden>ルート自身</div>
+    `;
+
+    expect(helpers.describe(doc.querySelector("#wrap")!).textSnippet).toBe(
+      "可視テキスト"
+    );
+    expect(helpers.describe(doc.querySelector("#self-hidden")!).textSnippet).toBe(
+      "ルート自身"
+    );
+  });
+
+  it("stops collecting text near maxLen for large elements", () => {
+    const { helpers, doc } = loadInspector();
+    const container = doc.createElement("div");
+    for (let i = 0; i < 200; i++) {
+      const p = doc.createElement("p");
+      p.textContent = "abcdefghij";
+      container.appendChild(p);
+    }
+    doc.body.appendChild(container);
+
+    const defaultText = helpers.textWithBoundaries(container);
+    expect(defaultText.length).toBeLessThanOrEqual(256);
+    expect(defaultText.length).toBeGreaterThan(0);
+
+    const customText = helpers.textWithBoundaries(container, 40);
+    expect(customText.length).toBeLessThanOrEqual(40);
+    expect(customText.length).toBeGreaterThan(0);
+  });
+
+  it("applies maxLen to normalized text so leading whitespace does not hide headings", () => {
+    const { helpers, doc } = loadInspector();
+    doc.body.innerHTML = `<main>${" ".repeat(300)}<h1>Unique heading</h1></main>`;
+
+    const payload = helpers.describe(doc.querySelector("main")!);
+    expect(payload.textSnippet).toBe("Unique heading");
   });
 
   it("uses the innermost composed-path element inside open shadow DOM", () => {
@@ -626,5 +680,20 @@ describe("inspector keyboard tree navigation", () => {
     dispatchKey(ctx.win, ctx.doc, "Tab");
     const m = ctx.messages.find((x) => (x.message as { type: string }).type === "uim:hover-candidate");
     expect(m?.message).toEqual({ type: "uim:hover-candidate", tag: "h1", text: "abcdef" });
+  });
+
+  it("キーボード選択時の uim:hover-candidate に style/script/noscript/template の内容を混ぜない", () => {
+    const ctx = setup(
+      `<main><style>.a{color:red}</style><script>window.x=1</script><noscript>nojs</noscript><template>tpl</template><h1>見出し</h1></main>`
+    );
+    enable(ctx);
+    const m = ctx.messages.find(
+      (x) => (x.message as { type: string }).type === "uim:hover-candidate"
+    );
+    expect(m?.message).toEqual({
+      type: "uim:hover-candidate",
+      tag: "main",
+      text: "見出し",
+    });
   });
 });

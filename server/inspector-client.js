@@ -235,16 +235,90 @@
     }
   }
 
-  function textWithBoundaries(el) {
-    var s = "";
-    if (!el || !el.childNodes) return s;
-    el.childNodes.forEach(function (n) {
-      s +=
-        n.nodeType === 3
-          ? n.textContent || ""
-          : " " + textWithBoundaries(n) + " ";
-    });
-    return s;
+  var SKIP_TEXT_TAGS = {
+    SCRIPT: true,
+    STYLE: true,
+    NOSCRIPT: true,
+    TEMPLATE: true,
+  };
+
+  function shouldSkipTextNode(n) {
+    if (!n || n.nodeType !== 1) return false;
+    var tag = n.nodeName ? n.nodeName.toUpperCase() : "";
+    if (SKIP_TEXT_TAGS[tag]) return true;
+    if (n.hasAttribute && n.hasAttribute("hidden")) return true;
+    if (n.getAttribute && n.getAttribute("aria-hidden") === "true") return true;
+    return false;
+  }
+
+  // \s から U+FEFF (BOM) を除いた空白文字群。BOM は呼び出し側(describeCandidate)で空白化せず除去するため残す。
+  var TEXT_WS_RE = /[ \t\n\v\f\r\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]+/g;
+
+  function textWithBoundaries(el, maxLen) {
+    if (!el || !el.childNodes) return "";
+    var limit = typeof maxLen === "number" && maxLen >= 0 ? maxLen : 256;
+    var parts = [];
+    var len = 0;
+    var pendingSpace = false;
+
+    function appendToken(tok) {
+      if (!tok || len >= limit) return;
+      if (pendingSpace) {
+        if (len + 1 >= limit) {
+          len = limit;
+          return;
+        }
+        parts.push(" ");
+        len += 1;
+        pendingSpace = false;
+      }
+      var remain = limit - len;
+      if (tok.length > remain) {
+        parts.push(tok.slice(0, remain));
+        len = limit;
+      } else {
+        parts.push(tok);
+        len += tok.length;
+      }
+    }
+
+    function appendText(t) {
+      if (!t || len >= limit) return;
+      TEXT_WS_RE.lastIndex = 0;
+      var pos = 0;
+      var match;
+      while ((match = TEXT_WS_RE.exec(t)) !== null) {
+        if (match.index > pos) {
+          appendToken(t.slice(pos, match.index));
+          if (len >= limit) return;
+        }
+        if (len > 0) pendingSpace = true;
+        pos = match.index + match[0].length;
+      }
+      if (pos < t.length) {
+        appendToken(t.slice(pos));
+      }
+    }
+
+    function walk(node) {
+      if (len >= limit || !node || !node.childNodes) return;
+      var children = node.childNodes;
+      for (var i = 0; i < children.length; i++) {
+        if (len >= limit) break;
+        var n = children[i];
+        if (n.nodeType === 3) {
+          appendText(n.textContent || "");
+        } else if (n.nodeType === 1) {
+          if (shouldSkipTextNode(n)) continue;
+          if (len > 0) pendingSpace = true;
+          walk(n);
+          if (len > 0) pendingSpace = true;
+        }
+      }
+    }
+
+    walk(el);
+    return parts.join("");
   }
 
   // 層A含め全て失敗した時の DOM のみ最小 descriptor (payload 互換性を維持)
