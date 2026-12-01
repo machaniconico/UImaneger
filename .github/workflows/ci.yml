@@ -72,6 +72,8 @@ jobs:
             runtimes: node
           - os: ubuntu-latest
             runtimes: ruby,elixir
+          - os: ubuntu-latest
+            runtimes: rust
           - os: windows-latest
             runtimes: python,php,go,java,dotnet
           - os: macos-latest
@@ -145,6 +147,8 @@ jobs:
         with:
           otp-version: '27'
           elixir-version: '1.18'
+      - uses: dtolnay/rust-toolchain@stable
+        if: contains(matrix.runtimes, 'rust')
       - run: npm ci
       - name: Run target processes and record evidence
         shell: bash

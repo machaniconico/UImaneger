@@ -405,4 +405,36 @@ end
       await run("mix", ["compile"]);
     },
   },
+  {
+    name: "Rust", framework: "Rust", runtime: "rust", tools: ["cargo"],
+    async prepare({ root, marker, run }) {
+      await writeFiles(root, {
+        "Cargo.toml": `[package]
+name = "matrix-rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tiny_http = "0.12"
+`,
+        "src/main.rs": `use std::env;
+use tiny_http::{Header, Response, Server};
+
+fn main() {
+    let port = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
+    let addr = format!("127.0.0.1:{}", port);
+    let server = Server::http(&addr).expect("bind failed");
+    println!("Listening on http://{}", addr);
+    for request in server.incoming_requests() {
+        let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
+        let response = Response::from_string("<!doctype html><p>${marker}</p>").with_header(header);
+        let _ = request.respond(response);
+    }
+}
+`,
+      });
+      // Pre-compile before the runner's 60-second startup deadline.
+      await run("cargo", ["build"]);
+    },
+  },
 ];
