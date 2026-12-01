@@ -71,6 +71,12 @@ export interface ProjectFacts {
   denoTaskCommand?: string;
   hasHugo?: boolean;
   hasJekyll?: boolean;
+  hasSymfony?: boolean;
+  hasQuarkusMaven?: boolean;
+  hasQuarkusGradle?: boolean;
+  hasSinatra?: boolean;
+  hasRackup?: boolean;
+  rackServer?: "rackup" | "puma";
 }
 
 const STATIC_SERVER_PATH = fileURLToPath(
@@ -145,6 +151,14 @@ export function detectRunnerFromFacts(
       knownPort: true,
     };
   }
+  if (facts.hasSymfony) {
+    return {
+      framework: "Symfony",
+      command: "php",
+      args: ["-S", `127.0.0.1:${port}`, "-t", "public"],
+      knownPort: true,
+    };
+  }
   if (facts.hasSpringBootMaven) {
     return {
       framework: "Spring Boot (Maven)",
@@ -160,6 +174,23 @@ export function detectRunnerFromFacts(
       knownPort: true,
     };
   }
+  if (facts.hasQuarkusMaven) {
+    return {
+      framework: "Quarkus (Maven)",
+      command: facts.hasMavenWrapper
+        ? process.platform === "win32"
+          ? "mvnw.cmd"
+          : "./mvnw"
+        : "mvn",
+      args: [
+        "quarkus:dev",
+        `-Dquarkus.http.port=${port}`,
+        "-Dquarkus.http.host=127.0.0.1",
+        "-Dquarkus.console.enabled=false",
+      ],
+      knownPort: true,
+    };
+  }
   if (facts.hasSpringBootGradle) {
     return {
       framework: "Spring Boot (Gradle)",
@@ -169,6 +200,23 @@ export function detectRunnerFromFacts(
           : "./gradlew"
         : "gradle",
       args: ["bootRun", `--args=--server.port=${port}`],
+      knownPort: true,
+    };
+  }
+  if (facts.hasQuarkusGradle) {
+    return {
+      framework: "Quarkus (Gradle)",
+      command: facts.hasGradleWrapper
+        ? process.platform === "win32"
+          ? "gradlew.bat"
+          : "./gradlew"
+        : "gradle",
+      args: [
+        "quarkusDev",
+        `-Dquarkus.http.port=${port}`,
+        "-Dquarkus.http.host=127.0.0.1",
+        "-Dquarkus.console.enabled=false",
+      ],
       knownPort: true,
     };
   }
@@ -188,6 +236,17 @@ export function detectRunnerFromFacts(
       args: ["phx.server"],
       knownPort: true,
       env: { PORT: String(port), MIX_ENV: "dev" },
+    };
+  }
+  if (facts.hasSinatra || facts.hasRackup) {
+    const usePuma = facts.rackServer === "puma";
+    return {
+      framework: facts.hasSinatra ? "Sinatra" : "Rack",
+      command: "bundle",
+      args: usePuma
+        ? ["exec", "puma", "-b", `tcp://127.0.0.1:${port}`]
+        : ["exec", "rackup", "-o", "127.0.0.1", "-p", String(port)],
+      knownPort: true,
     };
   }
   if (facts.hasTrunk) {
@@ -666,6 +725,33 @@ function isOnPath(command: string, cwd: string): boolean {
   return false;
 }
 
+function hasAppliedQuarkusGradlePlugin(gradleText: string): boolean {
+  for (const rawLine of gradleText.split(/\r?\n/)) {
+    const line = rawLine.replace(/\/\/.*$/, "").trim();
+    if (!line) continue;
+    if (/apply\s*(?:\(\s*plugin\s*=|\s+plugin\s*:)\s*["']io\.quarkus["']/.test(line)) {
+      return true;
+    }
+    if (/id\s*(?:\(\s*["']io\.quarkus["']\s*\)|\s+["']io\.quarkus["'])/.test(line)) {
+      if (!/\bapply\s*(?:\(\s*false\s*\)|\s+false\b)/.test(line)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasComposerRequire(root: string, pkgName: string): boolean {
+  const raw = readProjectText(root, "composer.json");
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed?.require && typeof parsed.require[pkgName] === "string");
+  } catch {
+    return false;
+  }
+}
+
 const RUST_WEB_CRATES = new Set([
   "axum",
   "actix-web",
@@ -975,6 +1061,8 @@ export function readFacts(root: string): ProjectFacts {
   const cargoToml = readProjectText(root, "Cargo.toml");
   const deno = readDenoConfig(root);
   const gemfile = readProjectText(root, "Gemfile");
+  const hasPublicIndexPhp = existsSync(join(root, "public/index.php"));
+  const hasConfigRu = existsSync(join(root, "config.ru"));
   const managePy = readProjectText(root, "manage.py");
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
@@ -994,6 +1082,13 @@ export function readFacts(root: string): ProjectFacts {
   const pythonBin =
     hasManagePy || fastApiTarget || flaskTarget
       ? findProjectPython(root)
+      : undefined;
+  const hasGemRackup = Boolean(gemfile) && /^\s*gem\s+["']rackup["']/m.test(gemfile);
+  const hasGemPuma = Boolean(gemfile) && /^\s*gem\s+["']puma["']/m.test(gemfile);
+  const rackServer: "rackup" | "puma" | undefined = hasGemRackup
+    ? "rackup"
+    : hasGemPuma
+      ? "puma"
       : undefined;
   return {
     hasPackageJson: pkg != null,
@@ -1015,7 +1110,7 @@ export function readFacts(root: string): ProjectFacts {
     hasGoMain: hasGoEntrypoint(root),
     hasComposerJson: existsSync(join(root, "composer.json")),
     hasArtisan: existsSync(join(root, "artisan")),
-    hasPublicIndexPhp: existsSync(join(root, "public/index.php")),
+    hasPublicIndexPhp,
     hasIndexPhp: existsSync(join(root, "index.php")),
     hasPublicDir: existsSync(join(root, "public")),
     hasIndexHtml: existsSync(join(root, "index.html")),
@@ -1084,6 +1179,25 @@ export function readFacts(root: string): ProjectFacts {
       Boolean(gemfile) &&
       hasAnyConfig(root, ["_config.yml", "_config.yaml"]) &&
       /^\s*gem\s+["'](?:jekyll|github-pages)["']/m.test(gemfile),
+    hasSymfony:
+      hasPublicIndexPhp &&
+      (existsSync(join(root, "symfony.lock")) ||
+        hasComposerRequire(root, "symfony/framework-bundle")),
+    hasQuarkusMaven:
+      Boolean(pom) && /<artifactId>\s*quarkus-maven-plugin\s*<\/artifactId>/i.test(pom),
+    hasQuarkusGradle:
+      Boolean(gradle.trim()) && hasAppliedQuarkusGradlePlugin(gradle),
+    hasSinatra:
+      Boolean(gemfile) &&
+      hasConfigRu &&
+      Boolean(rackServer) &&
+      /^\s*gem\s+["']sinatra["']/m.test(gemfile),
+    hasRackup:
+      Boolean(gemfile) &&
+      hasConfigRu &&
+      Boolean(rackServer) &&
+      /^\s*gem\s+["'](?:rack|rackup)["']/m.test(gemfile),
+    rackServer,
   };
 }
 

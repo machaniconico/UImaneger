@@ -21,11 +21,11 @@ UImaneger は、信頼できるコードをローカルで扱う単一ユーザ�
 
 自動判定:
 
-- Node: Next.js、Nuxt、React Router、Remix、SvelteKit、Astro、Vite、Angular、Vue CLI、Create React App、`dev`/`start` script
-- Backend: Rails、Django、Laravel、PHP、Go、Spring Boot Maven/Gradle、ASP.NET Core、Phoenix
-- Static: 同梱の read-only HTTP server
+- Node / Deno: Next.js、Nuxt、React Router、Remix、SvelteKit、Astro、SolidStart、Qwik、Docusaurus、Eleventy、Gatsby、Vite、Angular、Vue CLI、Create React App、`dev`/`start` script、Deno / Fresh
+- Backend: Rails、Django、FastAPI、Flask、Laravel、Symfony、PHP、Go、Rust Web / Trunk、Spring Boot Maven/Gradle、Quarkus Maven/Gradle、ASP.NET Core、Phoenix、Sinatra / Rack
+- Static Site Generators & Static: Hugo、Jekyll、同梱の read-only HTTP server
 
-汎用ライブラリをサーバとして誤起動しないため、Go はルートの `package main` と `func main`、PHP は `index.php`、Django は標準的な `manage.py` を要求します。Django はプロジェクト直下の `.venv`、`venv`、PATH 上の `python` の順に起動用の Python を選びます。
+汎用ライブラリをサーバとして誤起動しないため、Go はルートの `package main` と `func main`、PHP は `index.php`、Django は標準的な `manage.py`、FastAPI/Flask は依存宣言と単一の明確なエントリポイント、Rust は `[dependencies]` の Web クレートと曖昧でない `src/main.rs` を要求します。Django / FastAPI / Flask はプロジェクト直下の `.venv`、`venv`、PATH 上の `python`/`python3` の順に起動用の Python を選びます。
 
 Node の package manager は `packageManager`、pnpm/Yarn/Bun lockfile、npm fallback の順で決めます。Windows の `.cmd`/`.bat` と package-manager shim は `cmd.exe` 経由で起動します。待受は `127.0.0.1` と `::1` の実アドレスを確認し、既存 listener を対象プロセスと誤認しません。
 

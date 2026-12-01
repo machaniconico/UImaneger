@@ -358,6 +358,15 @@ function nodeFacts(deps = {}, scripts = {}, extra = {}) {
   ok("Laravel uses artisan serve", plan.args.includes("artisan"));
 }
 
+// Symfony / Quarkus / Sinatra / Rack
+{
+  eq("Symfony", detectRunnerFromFacts(emptyFacts({ hasSymfony: true }), 8000).framework, "Symfony");
+  eq("Quarkus Maven", detectRunnerFromFacts(emptyFacts({ hasQuarkusMaven: true }), 8080).framework, "Quarkus (Maven)");
+  eq("Quarkus Gradle", detectRunnerFromFacts(emptyFacts({ hasQuarkusGradle: true }), 8080).framework, "Quarkus (Gradle)");
+  eq("Sinatra", detectRunnerFromFacts(emptyFacts({ hasSinatra: true }), 4567).framework, "Sinatra");
+  eq("Rack", detectRunnerFromFacts(emptyFacts({ hasRackup: true }), 4567).framework, "Rack");
+}
+
 // Spring Boot (Maven wrapper)
 {
   const plan = detectRunnerFromFacts(
