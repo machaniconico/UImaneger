@@ -384,28 +384,43 @@ describe("readFacts — backend project markers", () => {
     }
   });
 
-  it("detects Hugo sites via hugo.toml or legacy config.toml with Hugo dirs", () => {
+  it("detects Hugo sites via hugo.toml, config/_default, or legacy config.toml with Hugo dirs", () => {
     const root = mkdtempSync(join(tmpdir(), "uim-hugo-"));
     try {
-      // Bare config.toml without Hugo directories is not detected
-      writeFileSync(join(root, "config.toml"), 'title = "Not Hugo"\n');
+      // Static site with unrelated config.yml + themes/ must stay on Static fallback
+      writeFileSync(join(root, "index.html"), "<h1>Hi</h1>");
+      writeFileSync(join(root, "config.yml"), "theme: light\n");
+      mkdirSync(join(root, "themes"));
       expect(readFacts(root).hasHugo).toBe(false);
+      expect(detectRunner(root, 4000).framework).toBe("Static");
 
-      // Adding layouts/ turns legacy config.toml into a Hugo site
+      // Adding layouts/ + content/ turns legacy config.yml into a Hugo site
       mkdirSync(join(root, "layouts"));
+      mkdirSync(join(root, "content"));
       let plan = detectRunner(root, 1313);
       expect(plan.framework).toBe("Hugo");
       expect(plan.command).toBe("hugo");
-      expect(plan.args).toEqual(["server", "--bind", "127.0.0.1", "--port", "1313"]);
+      expect(plan.args).toEqual([
+        "server",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "1313",
+        "--baseURL",
+        "http://127.0.0.1:1313/",
+        "--appendPort=false",
+      ]);
       expect(plan.knownPort).toBe(true);
 
-      // hugo.toml alone is unambiguous
-      rmSync(join(root, "config.toml"));
+      // Split config directory config/_default/hugo.toml is also detected
+      rmSync(join(root, "config.yml"));
       rmSync(join(root, "layouts"), { recursive: true });
-      writeFileSync(join(root, "hugo.toml"), 'baseURL = "http://localhost/"\n');
+      rmSync(join(root, "content"), { recursive: true });
+      mkdirSync(join(root, "config", "_default"), { recursive: true });
+      writeFileSync(join(root, "config", "_default", "hugo.toml"), 'baseURL = "https://example.org/docs/"\n');
       plan = detectRunner(root, 1314);
       expect(plan.framework).toBe("Hugo");
-      expect(plan.args).toEqual(["server", "--bind", "127.0.0.1", "--port", "1314"]);
+      expect(plan.args).toContain("http://127.0.0.1:1314/");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -414,7 +429,7 @@ describe("readFacts — backend project markers", () => {
   it("detects Jekyll sites via Gemfile + _config.yml and ignores commented gems", () => {
     const root = mkdtempSync(join(tmpdir(), "uim-jekyll-"));
     try {
-      writeFileSync(join(root, "_config.yml"), "title: Demo\n");
+      writeFileSync(join(root, "_config.yml"), "title: Demo\nbaseurl: /docs\n");
       writeFileSync(join(root, "Gemfile"), '# gem "jekyll"\nsource "https://rubygems.org"\n');
       expect(readFacts(root).hasJekyll).toBe(false);
 
@@ -422,7 +437,17 @@ describe("readFacts — backend project markers", () => {
       const plan = detectRunner(root, 4000);
       expect(plan.framework).toBe("Jekyll");
       expect(plan.command).toBe("bundle");
-      expect(plan.args).toEqual(["exec", "jekyll", "serve", "--host", "127.0.0.1", "--port", "4000"]);
+      expect(plan.args).toEqual([
+        "exec",
+        "jekyll",
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "4000",
+        "--baseurl",
+        "",
+      ]);
       expect(plan.knownPort).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });

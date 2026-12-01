@@ -286,7 +286,16 @@ export function detectRunnerFromFacts(
     return {
       framework: "Hugo",
       command: "hugo",
-      args: ["server", "--bind", "127.0.0.1", "--port", String(port)],
+      args: [
+        "server",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--baseURL",
+        `http://127.0.0.1:${port}/`,
+        "--appendPort=false",
+      ],
       knownPort: true,
     };
   }
@@ -294,7 +303,17 @@ export function detectRunnerFromFacts(
     return {
       framework: "Jekyll",
       command: "bundle",
-      args: ["exec", "jekyll", "serve", "--host", "127.0.0.1", "--port", String(port)],
+      args: [
+        "exec",
+        "jekyll",
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--baseurl",
+        "",
+      ],
       knownPort: true,
     };
   }
@@ -474,9 +493,22 @@ export function readFacts(root: string): ProjectFacts {
     aspNetProject: findAspNetProject(root),
     hasPhoenix: Boolean(mix) && /:phoenix\b/.test(mix),
     hasHugo:
-      hasAnyConfig(root, ["hugo.toml", "hugo.yaml", "hugo.yml", "hugo.json"]) ||
+      hasAnyConfig(root, [
+        "hugo.toml",
+        "hugo.yaml",
+        "hugo.yml",
+        "hugo.json",
+        "config/_default/hugo.toml",
+        "config/_default/hugo.yaml",
+        "config/_default/hugo.yml",
+        "config/_default/hugo.json",
+        "config/_default/config.toml",
+        "config/_default/config.yaml",
+        "config/_default/config.yml",
+      ]) ||
       (hasAnyConfig(root, ["config.toml", "config.yaml", "config.yml"]) &&
-        hasAnyConfig(root, ["archetypes", "layouts", "themes"])),
+        (existsSync(join(root, "archetypes")) ||
+          (existsSync(join(root, "layouts")) && existsSync(join(root, "content"))))),
     hasJekyll:
       Boolean(gemfile) &&
       hasAnyConfig(root, ["_config.yml", "_config.yaml"]) &&

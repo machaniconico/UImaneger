@@ -319,7 +319,7 @@ end
       await run("gem", ["install", "--no-document", "jekyll:4.4.1", "webrick:1.9.1"]);
       await writeFiles(root, {
         Gemfile: 'source "https://rubygems.org"\ngem "jekyll", "4.4.1"\ngem "webrick", "1.9.1"\n',
-        "_config.yml": "title: Matrix\n",
+        "_config.yml": "title: Matrix\nbaseurl: /docs\n",
         "index.html": `<!doctype html><p>${marker}</p>\n`,
       });
     },
@@ -327,7 +327,7 @@ end
   {
     name: "Hugo", framework: "Hugo", runtime: "hugo", tools: ["hugo"],
     prepare: ({ root, marker }) => writeFiles(root, {
-      "hugo.toml": 'baseURL = "http://127.0.0.1/"\ntitle = "Matrix"\n',
+      "hugo.toml": 'baseURL = "https://example.org/docs/"\ntitle = "Matrix"\n',
       "layouts/index.html": `<!doctype html><p>${marker}</p>\n`,
     }),
   },
