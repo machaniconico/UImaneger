@@ -414,15 +414,13 @@ const RUST_WEB_CRATES = new Set([
   "salvo",
   "rouille",
   "tiny_http",
-  "hyper",
-  "leptos",
-  "dioxus-fullstack",
   "ntex",
   "viz",
 ]);
 
 function hasRustWebDependency(cargoToml: string): boolean {
   let inDeps = false;
+  let inSubCrate = false;
   for (const rawLine of cargoToml.split(/\r?\n/)) {
     const trimmed = rawLine.replace(/#.*$/, "").trim();
     if (!trimmed) continue;
@@ -430,22 +428,52 @@ function hasRustWebDependency(cargoToml: string): boolean {
     if (header) {
       const section = header[1].trim().toLowerCase();
       // [dependencies.axum] または [target.'...'.dependencies.axum] 形式
-      const subCrate = section.match(/^(?:target\.[^.]+\.)?dependencies\.([a-z0-9_-]+)$/);
-      if (subCrate && RUST_WEB_CRATES.has(subCrate[1])) {
-        return true;
+      const subCrate = section.match(/^(?:target\.[^.]+\.)?dependencies\.["']?([a-z0-9_-]+)["']?$/);
+      if (subCrate) {
+        if (RUST_WEB_CRATES.has(subCrate[1])) return true;
+        inDeps = false;
+        inSubCrate = true;
+        continue;
       }
+      inSubCrate = false;
       inDeps =
         section === "dependencies" ||
         /^target\.[^.]+\.dependencies$/.test(section);
       continue;
     }
+    if (inSubCrate) {
+      const pkg = trimmed.match(/^package\s*=\s*["']([A-Za-z0-9_-]+)["']/);
+      if (pkg && RUST_WEB_CRATES.has(pkg[1].toLowerCase())) return true;
+      continue;
+    }
     if (!inDeps) continue;
-    const dep = trimmed.match(/^([A-Za-z0-9_-]+)\s*=/);
+    const dep = trimmed.match(/^["']?([A-Za-z0-9_-]+)["']?\s*=/);
     if (dep && RUST_WEB_CRATES.has(dep[1].toLowerCase())) {
+      return true;
+    }
+    const aliased = trimmed.match(/\bpackage\s*=\s*["']([A-Za-z0-9_-]+)["']/);
+    if (aliased && RUST_WEB_CRATES.has(aliased[1].toLowerCase())) {
       return true;
     }
   }
   return false;
+}
+
+function hasUnambiguousRustBin(root: string, cargoToml: string): boolean {
+  if (!existsSync(join(root, "src/main.rs"))) return false;
+  // default-run が明示されていれば cargo run のターゲットは一意
+  if (/^\s*default-run\s*=\s*["'][^"']+["']/m.test(cargoToml)) return true;
+  // [[bin]] 宣言や src/bin/*.rs があると cargo run が曖昧で失敗するため除外
+  if (/^\s*\[\[bin\]\]/m.test(cargoToml)) return false;
+  try {
+    const binDir = join(root, "src/bin");
+    if (existsSync(binDir) && readdirSync(binDir).some((n) => n.endsWith(".rs"))) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 /** ファイルシステムから ProjectFacts を構築する。 */
@@ -524,7 +552,7 @@ export function readFacts(root: string): ProjectFacts {
     hasTrunk: Boolean(cargoToml) && existsSync(join(root, "Trunk.toml")),
     hasRustWeb:
       Boolean(cargoToml) &&
-      existsSync(join(root, "src/main.rs")) &&
+      hasUnambiguousRustBin(root, cargoToml) &&
       hasRustWebDependency(cargoToml),
   };
 }

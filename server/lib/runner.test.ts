@@ -414,6 +414,25 @@ describe("readFacts — backend project markers", () => {
       expect(plan.env?.PORT).toBe("8080");
       expect(plan.env?.ROCKET_PORT).toBe("8080");
       expect(plan.env?.ROCKET_ADDRESS).toBe("127.0.0.1");
+
+      // Quoted and aliased package declarations are also recognized
+      writeFileSync(
+        join(root, "Cargo.toml"),
+        '[package]\nname = "web"\n[dependencies]\nweb = { package = "axum", version = "0.8" }\n'
+      );
+      expect(readFacts(root).hasRustWeb).toBe(true);
+
+      // Multiple binaries (src/bin/migrate.rs without default-run) -> fail closed
+      mkdirSync(join(root, "src", "bin"), { recursive: true });
+      writeFileSync(join(root, "src", "bin", "migrate.rs"), "fn main() {}\n");
+      expect(readFacts(root).hasRustWeb).toBe(false);
+
+      // default-run resolves ambiguity
+      writeFileSync(
+        join(root, "Cargo.toml"),
+        '[package]\nname = "web"\ndefault-run = "web"\n[dependencies]\n"axum" = "0.8"\n'
+      );
+      expect(readFacts(root).hasRustWeb).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
