@@ -73,7 +73,7 @@ jobs:
           - os: ubuntu-latest
             runtimes: ruby,elixir
           - os: ubuntu-latest
-            runtimes: hugo
+            runtimes: rust,node-extra,deno,hugo
           - os: windows-latest
             runtimes: python,php,go,java,dotnet
           - os: macos-latest
@@ -147,6 +147,12 @@ jobs:
         with:
           otp-version: '27'
           elixir-version: '1.18'
+      - uses: dtolnay/rust-toolchain@stable
+        if: contains(matrix.runtimes, 'rust')
+      - uses: denoland/setup-deno@v2
+        if: contains(matrix.runtimes, 'deno')
+        with:
+          deno-version: v2.x
       - uses: peaceiris/actions-hugo@v3
         if: contains(matrix.runtimes, 'hugo')
         with:

@@ -14,10 +14,10 @@ async function writeFiles(root, files) {
 const react = { react: "19.2.3", "react-dom": "19.2.3" };
 const react18 = { react: "18.3.1", "react-dom": "18.3.1" };
 
-function nodeApp(name, framework, dependencies, files, { scripts, checkPath } = {}) {
+function nodeApp(name, framework, dependencies, files, { scripts, checkPath, runtime = "node" } = {}) {
   const installDependencies = Object.keys(dependencies).length > 0;
   return {
-    name, framework, runtime: "node", checkPath,
+    name, framework, runtime, checkPath,
     tools: scripts || installDependencies ? ["node", "npm"] : ["node"],
     async prepare({ root, marker, run, platform = process.platform }) {
       await writeFiles(root, {
@@ -177,6 +177,38 @@ createRoot(document.getElementById('root')).render(<p>${marker}</p>);
 `,
     ".browserslistrc": "defaults\n",
   }), { checkPath: "/static/js/bundle.js" }),
+  nodeApp("Eleventy", "Eleventy", { "@11ty/eleventy": "3.1.2" }, (marker) => ({
+    "index.html": `<!doctype html><p>${marker}</p>`,
+  }), { runtime: "node-extra" }),
+  nodeApp("Docusaurus", "Docusaurus", {
+    ...react18, "@docusaurus/core": "3.10.2", "@docusaurus/preset-classic": "3.10.2",
+  }, (marker) => ({
+    "docusaurus.config.js": `module.exports = {
+  title: '${marker}',
+  url: 'http://127.0.0.1',
+  baseUrl: '/',
+  presets: [['classic', { docs: false, blog: false }]],
+};
+`,
+    "src/pages/index.js": `import React from 'react';
+export default function Home() { return <p>${marker}</p>; }
+`,
+  }), { runtime: "node-extra" }),
+  {
+    name: "Deno", framework: "Deno", runtime: "deno", tools: ["deno"],
+    prepare: ({ root, marker }) => writeFiles(root, {
+      "deno.json": JSON.stringify({
+        tasks: { dev: "deno run --allow-net --allow-env main.ts" },
+      }),
+      "main.ts": `const port = Number(Deno.env.get("PORT") ?? "8000");
+Deno.serve({ hostname: "127.0.0.1", port }, () =>
+  new Response("<!doctype html><p>${marker}</p>", {
+    headers: { "content-type": "text/html; charset=utf-8" },
+  })
+);
+`,
+    }),
+  },
   {
     name: "Django", framework: "Django", runtime: "python", tools: ["python"],
     async prepare({ root, marker, run, versions }) {
@@ -200,6 +232,59 @@ SECRET_KEY = "runtime-matrix-fixture"
 ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
 ROOT_URLCONF = __name__
 urlpatterns = [path("", lambda request: HttpResponse("${marker}"))]
+`,
+      });
+      const freeze = await run(python, ["-m", "pip", "--python", venvPython, "freeze"], { capture: true });
+      return Object.fromEntries(freeze.trim().split(/\r?\n/).map((line) => line.split("==")));
+    },
+  },
+  {
+    name: "FastAPI", framework: "FastAPI", runtime: "python", tools: ["python"],
+    async prepare({ root, marker, run, versions }) {
+      const python = versions.python.command;
+      await run(python, ["-m", "venv", "--without-pip", ".venv"]);
+      const bin = join(root, ".venv", process.platform === "win32" ? "Scripts" : "bin");
+      const venvPython = join(bin, process.platform === "win32" ? "python.exe" : "python");
+      await run(python, [
+        "-m", "pip", "--python", venvPython, "install", "--no-cache-dir",
+        "--disable-pip-version-check", "fastapi==0.115.12", "uvicorn==0.34.2",
+      ]);
+      await writeFiles(root, {
+        "requirements.txt": "fastapi==0.115.12\nuvicorn==0.34.2\n",
+        "main.py": `from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+
+app = FastAPI()
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return "<!doctype html><p>${marker}</p>"
+`,
+      });
+      const freeze = await run(python, ["-m", "pip", "--python", venvPython, "freeze"], { capture: true });
+      return Object.fromEntries(freeze.trim().split(/\r?\n/).map((line) => line.split("==")));
+    },
+  },
+  {
+    name: "Flask", framework: "Flask", runtime: "python", tools: ["python"],
+    async prepare({ root, marker, run, versions }) {
+      const python = versions.python.command;
+      await run(python, ["-m", "venv", "--without-pip", ".venv"]);
+      const bin = join(root, ".venv", process.platform === "win32" ? "Scripts" : "bin");
+      const venvPython = join(bin, process.platform === "win32" ? "python.exe" : "python");
+      await run(python, [
+        "-m", "pip", "--python", venvPython, "install", "--no-cache-dir",
+        "--disable-pip-version-check", "Flask==3.1.1",
+      ]);
+      await writeFiles(root, {
+        "requirements.txt": "Flask==3.1.1\n",
+        "app.py": `from flask import Flask
+
+app = Flask(__name__)
+
+@app.get("/")
+def index():
+    return "<!doctype html><p>${marker}</p>"
 `,
       });
       const freeze = await run(python, ["-m", "pip", "--python", venvPython, "freeze"], { capture: true });
@@ -370,6 +455,38 @@ end
       await run("mix", ["local.rebar", "--force"]);
       await run("mix", ["deps.get"]);
       await run("mix", ["compile"]);
+    },
+  },
+  {
+    name: "Rust", framework: "Rust", runtime: "rust", tools: ["cargo"],
+    async prepare({ root, marker, run }) {
+      await writeFiles(root, {
+        "Cargo.toml": `[package]
+name = "matrix-rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tiny_http = "0.12"
+`,
+        "src/main.rs": `use std::env;
+use tiny_http::{Header, Response, Server};
+
+fn main() {
+    let port = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
+    let addr = format!("127.0.0.1:{}", port);
+    let server = Server::http(&addr).expect("bind failed");
+    println!("Listening on http://{}", addr);
+    for request in server.incoming_requests() {
+        let header = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
+        let response = Response::from_string("<!doctype html><p>${marker}</p>").with_header(header);
+        let _ = request.respond(response);
+    }
+}
+`,
+      });
+      // Pre-compile before the runner's 60-second startup deadline.
+      await run("cargo", ["build"]);
     },
   },
 ];
