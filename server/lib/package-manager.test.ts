@@ -138,17 +138,20 @@ describe("prepareCommandInvocation on Windows PATH lookup", () => {
         rmSync(local, { recursive: true, force: true });
       }
       // cmd.exe が展開・分割してしまう引数は拒否する
+      writeFileSync(join(bin, "npm.cmd"), "");
       expect(() =>
         prepareCommandInvocation("mvn", ["-Dvalue=%TEMP%"], { platform: "win32", env })
       ).toThrow(/%/);
-      expect(() => prepareCommandInvocation("npm", ["run", "a\nb"], { platform: "win32" })).toThrow();
-      // .exe は spawn が直接解決できるので cmd.exe を挟まない
-      expect(prepareCommandInvocation("go", ["run", "."], { platform: "win32", env })).toEqual({
-        command: "go",
+      expect(() => prepareCommandInvocation("npm", ["run", "a\nb"], { platform: "win32", env })).toThrow();
+      // .exe は cmd.exe を挟まず PATH 上の絶対パスを直接起動する
+      const goInvocation = prepareCommandInvocation("go", ["run", "."], { platform: "win32", env });
+      expect(goInvocation.command.toLowerCase()).toBe(join(bin, "go.exe").toLowerCase());
+      expect(goInvocation).toMatchObject({
         args: ["run", "."],
         shell: false,
         detached: false,
       });
+      expect(goInvocation.windowsVerbatimArguments).toBeUndefined();
       // 見つからないコマンドはそのまま渡し、spawn の ENOENT として報告させる
       expect(prepareCommandInvocation("missing-tool", [], { platform: "win32", env }).command).toBe(
         "missing-tool"
@@ -159,20 +162,186 @@ describe("prepareCommandInvocation on Windows PATH lookup", () => {
       rmSync(bin, { recursive: true, force: true });
     }
   });
+
+  it("resolves npm and pnpm shims to absolute PATH .cmd files instead of bare names", () => {
+    const bin = tempDir();
+    writeFileSync(join(bin, "npm.cmd"), "");
+    writeFileSync(join(bin, "pnpm.cmd"), "");
+    const env = { PATH: bin, PATHEXT: ".COM;.EXE;.BAT;.CMD" };
+    const commandLine = (invocation: { args: string[] }) =>
+      invocation.args.at(-1)!.replace(/"/g, "").toLowerCase();
+
+    const npmInvocation = prepareCommandInvocation("npm", ["run", "dev"], {
+      platform: "win32",
+      comspec: "C:\\Windows\\System32\\cmd.exe",
+      env,
+    });
+    expect(npmInvocation).toMatchObject({
+      command: "C:\\Windows\\System32\\cmd.exe",
+      args: ["/d", "/s", "/c", expect.any(String)],
+      shell: false,
+      detached: false,
+      windowsVerbatimArguments: true,
+    });
+    expect(commandLine(npmInvocation)).toBe(`${join(bin, "npm.cmd").toLowerCase()} run dev`);
+
+    const pnpmInvocation = prepareCommandInvocation("pnpm", ["install", "--ignore-scripts"], {
+      platform: "win32",
+      comspec: "C:\\Windows\\System32\\cmd.exe",
+      env,
+    });
+    expect(pnpmInvocation).toMatchObject({
+      command: "C:\\Windows\\System32\\cmd.exe",
+      args: ["/d", "/s", "/c", expect.any(String)],
+      shell: false,
+      detached: false,
+      windowsVerbatimArguments: true,
+    });
+    expect(commandLine(pnpmInvocation)).toBe(
+      `${join(bin, "pnpm.cmd").toLowerCase()} install --ignore-scripts`
+    );
+  });
+
+  it("runs bun directly from its resolved PATH .exe without cmd.exe", () => {
+    const bin = tempDir();
+    writeFileSync(join(bin, "bun.exe"), "");
+    const env = { PATH: bin, PATHEXT: ".COM;.EXE;.BAT;.CMD" };
+
+    const bunInvocation = prepareCommandInvocation("bun", ["install", "--ignore-scripts"], {
+      platform: "win32",
+      comspec: "C:\\Windows\\System32\\cmd.exe",
+      env,
+    });
+    expect(bunInvocation.command.toLowerCase()).toBe(join(bin, "bun.exe").toLowerCase());
+    expect(bunInvocation).toMatchObject({
+      args: ["install", "--ignore-scripts"],
+      shell: false,
+      detached: false,
+    });
+    expect(bunInvocation.windowsVerbatimArguments).toBeUndefined();
+  });
+
+  it("fails closed when a known package manager shim is missing from absolute PATH", () => {
+    const emptyBin = tempDir();
+    const env = { PATH: emptyBin, PATHEXT: ".COM;.EXE;.BAT;.CMD" };
+
+    expect(() =>
+      prepareCommandInvocation("pnpm", ["install"], {
+        platform: "win32",
+        comspec: "C:\\Windows\\System32\\cmd.exe",
+        env,
+      })
+    ).toThrow(/PATH.*pnpm/);
+    expect(() =>
+      prepareCommandInvocation("npm", ["run", "dev"], {
+        platform: "win32",
+        comspec: "C:\\Windows\\System32\\cmd.exe",
+        env: { PATH: "" },
+      })
+    ).toThrow(/PATH.*npm/);
+  });
+
+  it("ignores relative PATH entries such as '.' for package manager shims", () => {
+    mkdirSync(join(process.cwd(), ".tmp"), { recursive: true });
+    const local = mkdtempSync(join(process.cwd(), ".tmp", "uim-relshim-"));
+    const safeBin = tempDir();
+    try {
+      writeFileSync(join(local, "pnpm.cmd"), "");
+      writeFileSync(join(local, "npm.cmd"), "");
+      writeFileSync(join(safeBin, "pnpm.cmd"), "");
+      const relativeDir = relative(process.cwd(), local);
+      expect(isAbsolute(relativeDir)).toBe(false);
+
+      // 相対 PATH 要素しか無ければ fail-closed（例外送出）
+      expect(() =>
+        prepareCommandInvocation("npm", ["run", "dev"], {
+          platform: "win32",
+          comspec: "C:\\Windows\\System32\\cmd.exe",
+          env: { PATH: `.;${relativeDir}`, PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+        })
+      ).toThrow(/PATH.*npm/);
+
+      // 相対 PATH 要素の後ろに絶対 PATH があればそちらを使う
+      const resolved = prepareCommandInvocation("pnpm", ["run", "dev"], {
+        platform: "win32",
+        comspec: "C:\\Windows\\System32\\cmd.exe",
+        env: { PATH: `.;${relativeDir};${safeBin}`, PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+      });
+      expect(resolved).toMatchObject({
+        command: "C:\\Windows\\System32\\cmd.exe",
+        windowsVerbatimArguments: true,
+      });
+      expect(resolved.args.at(-1)!.replace(/"/g, "").toLowerCase()).toBe(
+        `${join(safeBin, "pnpm.cmd").toLowerCase()} run dev`
+      );
+    } finally {
+      rmSync(local, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves explicit .cmd/.bat commands such as mvnw.cmd and gradlew.bat even with empty PATH", () => {
+    expect(
+      prepareCommandInvocation("mvnw.cmd", ["spring-boot:run"], {
+        platform: "win32",
+        comspec: "C:\\Windows\\System32\\cmd.exe",
+        env: { PATH: "" },
+      })
+    ).toMatchObject({
+      command: "C:\\Windows\\System32\\cmd.exe",
+      args: ["/d", "/s", "/c", '"mvnw.cmd spring-boot:run"'],
+      shell: false,
+      detached: false,
+      windowsVerbatimArguments: true,
+    });
+
+    expect(
+      prepareCommandInvocation("gradlew.bat", ["bootRun"], {
+        platform: "win32",
+        comspec: "C:\\Windows\\System32\\cmd.exe",
+        env: { PATH: "" },
+      })
+    ).toMatchObject({
+      command: "C:\\Windows\\System32\\cmd.exe",
+      args: ["/d", "/s", "/c", '"gradlew.bat bootRun"'],
+      shell: false,
+      detached: false,
+      windowsVerbatimArguments: true,
+    });
+
+    expect(
+      prepareCommandInvocation(".\\scripts\\build.cmd", ["--watch"], {
+        platform: "win32",
+        comspec: "C:\\Windows\\System32\\cmd.exe",
+        env: { PATH: "" },
+      })
+    ).toMatchObject({
+      command: "C:\\Windows\\System32\\cmd.exe",
+      args: ["/d", "/s", "/c", '".\\scripts\\build.cmd --watch"'],
+      shell: false,
+      detached: false,
+      windowsVerbatimArguments: true,
+    });
+  });
 });
 
 describe("prepareCommandInvocation", () => {
   it("keeps Windows npm dev output attached", () => {
+    const bin = tempDir();
+    writeFileSync(join(bin, "npm.cmd"), "");
     expect(prepareCommandInvocation("npm", ["run", "dev"], {
       platform: "win32",
       detached: true,
+      env: { PATH: bin, PATHEXT: ".COM;.EXE;.BAT;.CMD" },
     })).toMatchObject({ shell: false, detached: false });
   });
 
   it("keeps Windows npm JSON output attached", () => {
+    const bin = tempDir();
+    writeFileSync(join(bin, "npm.cmd"), "");
     expect(prepareCommandInvocation("npm", ["ls", "--depth=0", "--json"], {
       platform: "win32",
       detached: true,
+      env: { PATH: bin, PATHEXT: ".COM;.EXE;.BAT;.CMD" },
     })).toMatchObject({ shell: false, detached: false });
   });
 
@@ -199,7 +368,7 @@ describe("prepareCommandInvocation", () => {
 
   it("keeps native commands direct", () => {
     expect(
-      prepareCommandInvocation("python", ["manage.py"], { platform: "win32" })
+      prepareCommandInvocation("python", ["manage.py"], { platform: "win32", env: { PATH: "" } })
     ).toEqual({ command: "python", args: ["manage.py"], shell: false, detached: false });
   });
 });

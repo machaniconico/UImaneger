@@ -116,13 +116,6 @@ const WINDOWS_COMMAND_SHIMS = new Set([
   "bunx",
 ]);
 
-function commandBase(command: string): string {
-  return command
-    .replace(/^.*[\\/]/, "")
-    .replace(/\.(?:cmd|bat|ps1|exe)$/i, "")
-    .toLowerCase();
-}
-
 function quoteCmdToken(token: string): string {
   if (/^[A-Za-z0-9_@+=:,./\\-]+$/.test(token)) return token;
   return `"${token.replace(/"/g, '""')}"`;
@@ -136,18 +129,37 @@ export interface CommandInvocation {
   windowsVerbatimArguments?: true;
 }
 
+interface ResolvedWindowsExecutable {
+  path: string;
+  isBatch: boolean;
+}
+
+function isFile(candidate: string): boolean {
+  try {
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
- * 拡張子なしのコマンド名(`mvn`、`composer` など)が Windows の PATH 上で .cmd/.bat に解決されるなら、その絶対パスを返す。
- * spawn は PATHEXT のうち .com/.exe しか補わないため、バッチの実体は cmd.exe 経由でないと ENOENT になる。
- * 絶対パスを返すのは、cmd.exe がカレントディレクトリ(開いたリポジトリ)を PATH より先に探すため。
+ * パス区切りを含まない裸コマンド(`npm`、`pnpm`、`bun`、`mvn`、`go` など)を
+ * Windows の絶対 PATH 要素と PATHEXT から解決し、実体の絶対パスとバッチ判定を返す。
+ * 絶対パスを返すのは、cmd.exe や CreateProcess がカレントディレクトリ(開いたリポジトリ)を
+ * PATH より先に探して悪意ある .cmd/.bat/.exe を実行する CWD ハイジャックを防ぐため。
  * PATH の各要素で PATHEXT の順に探し、最初に見つかった実体の拡張子で判定する。
  */
-function resolveWindowsBatch(
+function hasPathSeparator(value: string): boolean {
+  return value.includes("\\") || value.includes("/");
+}
+
+function resolveWindowsExecutable(
   command: string,
   env: { PATH?: string; Path?: string; PATHEXT?: string }
-): string | null {
+): ResolvedWindowsExecutable | null {
+  if (hasPathSeparator(command)) return null;
   // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 文字クラス 1 つと末尾アンカーのみで入れ子の量指定子なし
-  if (/[\\/]/.test(command) || /\.[^.\\/]+$/.test(command)) return null;
+  const hasExtension = /\.[^.\\/]+$/.test(command);
   let extensions = (env.PATHEXT ?? "")
     .split(";")
     .map((ext) => ext.trim())
@@ -156,20 +168,28 @@ function resolveWindowsBatch(
   for (const rawDirectory of (env.PATH ?? env.Path ?? "").split(";")) {
     // PATH の要素は "C:\Program Files\x" のように引用符で囲まれていることがある。
     const directory = rawDirectory.trim().replace(/^"(.*)"$/, "$1");
-    // 相対要素(`.` など)は cmd.exe が子の cwd = 開いたリポジトリ基準で解決するため探さない。
+    // 相対要素(`.` など)は子の cwd = 開いたリポジトリ基準で解決されるため探さない。
     if (!directory || !isAbsolute(directory)) continue;
+    if (hasExtension) {
+      const candidates = [command];
+      const lower = command.toLowerCase();
+      if (lower !== command) candidates.push(lower);
+      const found = candidates.map((name) => join(directory, name)).find(isFile);
+      if (found) {
+        // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 固定の拡張子照合で量指定子なし
+        return { path: found, isBatch: /\.(?:cmd|bat)$/i.test(found) };
+      }
+      continue;
+    }
     for (const ext of extensions) {
       // Windows のファイル名は大文字小文字を区別しない。PATHEXT は大文字なので小文字形も試す。
-      const path = [ext, ext.toLowerCase()]
+      const found = [ext, ext.toLowerCase()]
         .map((suffix) => join(directory, command + suffix))
-        .find((candidate) => {
-          try {
-            return statSync(candidate).isFile();
-          } catch {
-            return false;
-          }
-        });
-      if (path) return /^\.(?:cmd|bat)$/i.test(ext) ? path : null;
+        .find(isFile);
+      if (found) {
+        // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 固定の拡張子照合で量指定子なし
+        return { path: found, isBatch: /^\.(?:cmd|bat)$/i.test(ext) };
+      }
     }
   }
   return null;
@@ -202,24 +222,40 @@ export function prepareCommandInvocation(
   const detached = platform !== "win32" && options.detached === true;
   if (options.shell) return { command, args, shell: true, detached };
 
-  const isKnownBatch =
-    platform === "win32" &&
+  if (platform === "win32") {
     // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 固定の拡張子照合で量指定子なし
-    (WINDOWS_COMMAND_SHIMS.has(commandBase(command)) || /\.(?:cmd|bat)$/i.test(command));
-  const resolvedBatch =
-    platform === "win32" && !isKnownBatch ? resolveWindowsBatch(command, options.env ?? process.env) : null;
-  if (isKnownBatch || resolvedBatch) {
-    const executable = resolvedBatch ?? command;
-    assertCmdSafeArgs([executable, ...args]);
-    const commandLine = [executable, ...args].map(quoteCmdToken).join(" ");
-    return {
-      command: options.comspec || process.env.ComSpec || "cmd.exe",
-      // cmd /s strips the outer quotes. Pass the inner token quotes verbatim.
-      args: ["/d", "/s", "/c", `"${commandLine}"`],
-      shell: false,
-      detached,
-      windowsVerbatimArguments: true,
-    };
+    const isExplicitBatch = /\.(?:cmd|bat)$/i.test(command);
+    const isBareCommand = !hasPathSeparator(command);
+    const resolved =
+      !isExplicitBatch && isBareCommand
+        ? resolveWindowsExecutable(command, options.env ?? process.env)
+        : null;
+    const batchExecutable = isExplicitBatch
+      ? command
+      : resolved?.isBatch
+        ? resolved.path
+        : null;
+    if (batchExecutable) {
+      assertCmdSafeArgs([batchExecutable, ...args]);
+      const commandLine = [batchExecutable, ...args].map(quoteCmdToken).join(" ");
+      return {
+        command: options.comspec || process.env.ComSpec || "cmd.exe",
+        // cmd /s strips the outer quotes. Pass the inner token quotes verbatim.
+        args: ["/d", "/s", "/c", `"${commandLine}"`],
+        shell: false,
+        detached,
+        windowsVerbatimArguments: true,
+      };
+    }
+    // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 固定の拡張子照合で量指定子なし
+    if (resolved && /\.(?:exe|com)$/i.test(resolved.path)) {
+      return { command: resolved.path, args, shell: false, detached };
+    }
+    if (!resolved && isBareCommand && WINDOWS_COMMAND_SHIMS.has(command.toLowerCase())) {
+      throw new Error(
+        `コマンドを起動できません (Windows の PATH 上に見つかりません): ${command}`
+      );
+    }
   }
 
   return { command, args, shell: false, detached };
