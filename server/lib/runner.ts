@@ -69,6 +69,8 @@ export interface ProjectFacts {
   hasFresh?: boolean;
   denoTask?: "dev" | "start";
   denoTaskCommand?: string;
+  hasHugo?: boolean;
+  hasJekyll?: boolean;
 }
 
 const STATIC_SERVER_PATH = fileURLToPath(
@@ -411,6 +413,41 @@ export function detectRunnerFromFacts(
   // package.json に起動可能な Node FW/script が無い場合も Deno task へフォールバックする。
   if (facts.hasDenoConfig && facts.denoTask) {
     return denoPlan("Deno");
+  }
+  if (facts.hasHugo) {
+    return {
+      framework: "Hugo",
+      command: "hugo",
+      args: [
+        "server",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--baseURL",
+        `http://127.0.0.1:${port}/`,
+        "--appendPort=false",
+      ],
+      knownPort: true,
+    };
+  }
+  if (facts.hasJekyll) {
+    return {
+      framework: "Jekyll",
+      command: "bundle",
+      args: [
+        "exec",
+        "jekyll",
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--baseurl",
+        "",
+      ],
+      knownPort: true,
+    };
   }
 
   // 静的サイト (index.html → 同梱 read-only server)
@@ -937,6 +974,7 @@ export function readFacts(root: string): ProjectFacts {
   const mix = readProjectText(root, "mix.exs");
   const cargoToml = readProjectText(root, "Cargo.toml");
   const deno = readDenoConfig(root);
+  const gemfile = readProjectText(root, "Gemfile");
   const managePy = readProjectText(root, "manage.py");
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
@@ -1025,6 +1063,27 @@ export function readFacts(root: string): ProjectFacts {
     hasFresh: deno.hasFresh,
     denoTask: deno.denoTask,
     denoTaskCommand: deno.denoTaskCommand,
+    hasHugo:
+      hasAnyConfig(root, [
+        "hugo.toml",
+        "hugo.yaml",
+        "hugo.yml",
+        "hugo.json",
+        "config/_default/hugo.toml",
+        "config/_default/hugo.yaml",
+        "config/_default/hugo.yml",
+        "config/_default/hugo.json",
+        "config/_default/config.toml",
+        "config/_default/config.yaml",
+        "config/_default/config.yml",
+      ]) ||
+      (hasAnyConfig(root, ["config.toml", "config.yaml", "config.yml"]) &&
+        (existsSync(join(root, "archetypes")) ||
+          (existsSync(join(root, "layouts")) && existsSync(join(root, "content"))))),
+    hasJekyll:
+      Boolean(gemfile) &&
+      hasAnyConfig(root, ["_config.yml", "_config.yaml"]) &&
+      /^\s*gem\s+["'](?:jekyll|github-pages)["']/m.test(gemfile),
   };
 }
 

@@ -73,7 +73,7 @@ jobs:
           - os: ubuntu-latest
             runtimes: ruby,elixir
           - os: ubuntu-latest
-            runtimes: rust,node-extra,deno
+            runtimes: rust,node-extra,deno,hugo
           - os: windows-latest
             runtimes: python,php,go,java,dotnet
           - os: macos-latest
@@ -153,6 +153,10 @@ jobs:
         if: contains(matrix.runtimes, 'deno')
         with:
           deno-version: v2.x
+      - uses: peaceiris/actions-hugo@v3
+        if: contains(matrix.runtimes, 'hugo')
+        with:
+          hugo-version: 'latest'
       - run: npm ci
       - name: Run target processes and record evidence
         shell: bash
