@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { App } from "./App";
 import { api } from "./lib/api";
 import { GitPanel } from "./components/GitPanel";
@@ -19,7 +19,7 @@ vi.mock("./components/StatusPanel.tsx", () => ({ StatusPanel: () => null }));
 afterEach(cleanup);
 
 describe("layout resilience", () => {
-  it("lets the side panel scroll, keeps Chat a minimum height and gives the root a minimum width", async () => {
+  it("lets the side panel scroll, keeps Chat a minimum height and gives desktop root a minimum width", async () => {
     vi.mocked(api.status).mockResolvedValue({ info: null, hasKey: true, logs: [] });
     const { container } = render(<App />);
     const root = container.firstElementChild as HTMLElement;
@@ -28,6 +28,22 @@ describe("layout resilience", () => {
     expect(aside.className).toContain("overflow-y-auto");
     const chatWrap = screen.getByTestId("chat").parentElement as HTMLElement;
     expect(chatWrap.className).toMatch(/min-h-\[\d+px\]/);
+  });
+
+  it("supports responsive tab switching and viewport preset selection", async () => {
+    vi.mocked(api.status).mockResolvedValue({ info: null, hasKey: true, logs: [] });
+    render(<App />);
+    const beforeTab = screen.getByRole("button", { name: "編集前" });
+    fireEvent.click(beforeTab);
+    expect(beforeTab.getAttribute("aria-pressed")).toBe("true");
+
+    const viewportSelect = screen.getByLabelText("ビューポートサイズ") as HTMLSelectElement;
+    fireEvent.change(viewportSelect, { target: { value: "mobile-lg" } });
+    expect(viewportSelect.value).toBe("mobile-lg");
+    expect(screen.getByText("390×844px")).not.toBeNull();
+
+    fireEvent.click(screen.getByTitle("縦横を回転"));
+    expect(screen.getByText("844×390px")).not.toBeNull();
   });
 
   it("wraps long error text and titles truncated git paths", async () => {

@@ -21,7 +21,7 @@
 | 実プロセス検証済み(CI) | Next.js、Nuxt、React Router、Remix、SvelteKit、Astro、Eleventy、Docusaurus、Angular、Vue CLI、Create React App、Vite + React、静的 HTML、汎用 Node `dev` script、Deno | Ubuntu / Windows / macOS の runtime matrix で毎 push 実行（Eleventy / Docusaurus / Deno は Ubuntu で実行） |
 | 実プロセス検証済み(CI) | Django、FastAPI、Flask、Laravel、Symfony、PHP (`index.php`)、Go、Rust Web、Spring Boot (Maven/Gradle)、ASP.NET Core、Hugo | Ubuntu / Windows / macOS の runtime matrix で毎 push 実行（Rust / Hugo は Ubuntu で実行） |
 | 実プロセス検証済み(CI) | Rails、Sinatra、Jekyll、Phoenix | Ubuntu の runtime matrix(Ruby 3.4 / Elixir 1.18)で毎 push 実行。Windows では未実行 |
-| 自動検出(単体検証済み) | SolidStart、Qwik、Gatsby、Fresh、Trunk、Quarkus (Maven/Gradle)、Rack | `runner.test.ts` / `runner-selftest.mjs` で検出・起動プランを検証 |
+| 自動検出(単体検証済み) | SolidStart、Qwik、Gatsby、Fresh、Trunk、Quarkus (Maven/Gradle)、Rack、Tauri (Web UI)、Electron (Renderer)、Capacitor、Ionic、Expo (Web)、Flutter (Web) | `runner.test.ts` / `runner-selftest.mjs` で検出・起動プランを検証 |
 | 手動コマンド | 任意エントリの Python/Rust/Java 構成、独自サーバ、複数アプリの monorepo | 「起動設定」でコマンドを指定。`PORT` 環境変数が渡される |
 
 自動判定は誤起動を避けるため、強いマーカーがある構成に限定しています。Go はルートの `package main` と `func main`、PHP は `index.php`、Django は標準的な `manage.py` を確認します。monorepo でルートに起動 script がない場合は、対象アプリのディレクトリをローカルパスとして開いてください。

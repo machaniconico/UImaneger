@@ -22,6 +22,7 @@ UImaneger は、信頼できるコードをローカルで扱う単一ユーザ�
 自動判定:
 
 - Node / Deno: Next.js、Nuxt、React Router、Remix、SvelteKit、Astro、SolidStart、Qwik、Docusaurus、Eleventy、Gatsby、Vite、Angular、Vue CLI、Create React App、`dev`/`start` script、Deno / Fresh
+- Desktop / Mobile (Web ベース): Tauri (Web UI)、Electron (Renderer)、Capacitor、Ionic、Expo (Web)、Flutter (Web)
 - Backend: Rails、Django、FastAPI、Flask、Laravel、Symfony、PHP、Go、Rust Web / Trunk、Spring Boot Maven/Gradle、Quarkus Maven/Gradle、ASP.NET Core、Phoenix、Sinatra / Rack
 - Static Site Generators & Static: Hugo、Jekyll、同梱の read-only HTTP server
 

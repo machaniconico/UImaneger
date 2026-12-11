@@ -704,3 +704,66 @@ describe("ripgrep child process options", () => {
     }
   });
 });
+
+describe("multi-platform UI descriptor & source resolution", () => {
+  it("extracts accessibilityId and widgetType in buildTerms", () => {
+    const terms = buildTerms(
+      mkD({
+        tag: "button",
+        adapter: "flutter",
+        accessibilityId: "checkout_submit_btn",
+        widgetType: "CheckoutPrimaryButton",
+        textSnippet: "購入を確定する",
+      })
+    );
+    expect(terms).toContainEqual({ term: "checkout_submit_btn", kind: "id" });
+    expect(terms).toContainEqual({ term: "CheckoutPrimaryButton", kind: "component" });
+    expect(terms).toContainEqual({ term: "購入を確定する", kind: "textFull" });
+  });
+
+  it("resolves Flutter .dart and WPF/MAUI .xaml authoring files via nodeGrep", async () => {
+    const root = await mkdtemp(join(tmpdir(), "uim-multiplatform-resolver-"));
+    __resolverTestHooks.forceRgUsable(false);
+    try {
+      await mkdir(join(root, "lib"), { recursive: true });
+      await mkdir(join(root, "views"), { recursive: true });
+      const dartFile = join(root, "lib", "home_page.dart");
+      await writeFile(
+        dartFile,
+        'class HomePage extends StatelessWidget {\n  Widget build(ctx) => ElevatedButton(key: Key("flutter_cta_btn"), child: Text("今すぐ開始"));\n}\n'
+      );
+      const xamlFile = join(root, "views", "MainWindow.xaml");
+      await writeFile(
+        xamlFile,
+        '<Window><Button x:Name="DesktopSaveButton" Content="設定を保存" /></Window>\n'
+      );
+
+      const dartRes = await resolveSource(
+        root,
+        mkD({
+          tag: "button",
+          adapter: "flutter",
+          accessibilityId: "flutter_cta_btn",
+          textSnippet: "今すぐ開始",
+        })
+      );
+      expect(dartRes.file).toBe(dartFile);
+      expect(dartRes.confidence).not.toBe("low");
+
+      const xamlRes = await resolveSource(
+        root,
+        mkD({
+          tag: "Button",
+          adapter: "a11y",
+          accessibilityId: "DesktopSaveButton",
+          textSnippet: "設定を保存",
+        })
+      );
+      expect(xamlRes.file).toBe(xamlFile);
+      expect(xamlRes.confidence).not.toBe("low");
+    } finally {
+      __resolverTestHooks.forceRgUsable(null);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

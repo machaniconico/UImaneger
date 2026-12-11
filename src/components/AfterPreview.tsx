@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import type { ProjectInfo } from "../lib/types.ts";
+import {
+  DEFAULT_VIEWPORT,
+  resolveViewportDimensions,
+  type ViewportState,
+} from "../lib/viewport.ts";
 import { PreviewOverlay } from "./PreviewOverlay.tsx";
 import { usePreviewBridge } from "./usePreviewBridge.ts";
 
@@ -9,10 +14,16 @@ interface Props {
   info: ProjectInfo | null;
   /** 編集適用のたびに変えると iframe を強制リロードする */
   reloadKey?: number;
+  viewport?: ViewportState;
 }
 
 /** 右ペイン: 変更後(作業ツリー)。閲覧専用のライブプレビュー。 */
-export function AfterPreview({ info, reloadKey = 0 }: Props) {
+export function AfterPreview({
+  info,
+  reloadKey = 0,
+  viewport = DEFAULT_VIEWPORT,
+}: Props) {
+  const dims = resolveViewportDimensions(viewport);
   const [manualReload, setManualReload] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -82,20 +93,47 @@ export function AfterPreview({ info, reloadKey = 0 }: Props) {
           </button>
         )}
       </div>
-      <div className="relative min-h-0 flex-1">
+      <div
+        className={`relative min-h-0 flex-1 ${
+          dims ? "overflow-auto bg-neutral-950 p-4" : ""
+        }`}
+      >
         {url ? (
-          <iframe
-            key={`${reloadKey}-${manualReload}`}
-            ref={iframeRef}
-            src={url}
-            title="変更後プレビュー"
-            onLoad={() => {
-              clearLoadTimeout();
-              setLoaded(true);
-              setLoadFailed(false);
-            }}
-            className="h-full w-full border-0"
-          />
+          dims ? (
+            <div className="flex min-h-full items-start justify-center">
+              <div
+                data-testid="after-device-frame"
+                style={{ width: `${dims.width}px`, height: `${dims.height}px` }}
+                className="shrink-0 overflow-hidden rounded-2xl border-4 border-neutral-700 bg-white shadow-2xl shadow-black/50"
+              >
+                <iframe
+                  key={`${reloadKey}-${manualReload}`}
+                  ref={iframeRef}
+                  src={url}
+                  title="変更後プレビュー"
+                  onLoad={() => {
+                    clearLoadTimeout();
+                    setLoaded(true);
+                    setLoadFailed(false);
+                  }}
+                  className="h-full w-full border-0"
+                />
+              </div>
+            </div>
+          ) : (
+            <iframe
+              key={`${reloadKey}-${manualReload}`}
+              ref={iframeRef}
+              src={url}
+              title="変更後プレビュー"
+              onLoad={() => {
+                clearLoadTimeout();
+                setLoaded(true);
+                setLoadFailed(false);
+              }}
+              className="h-full w-full border-0"
+            />
+          )
         ) : (
           <div className="flex h-full items-center justify-center bg-neutral-950 p-6">
             <div className="flex max-w-xs flex-col items-center rounded-xl border border-neutral-800 bg-neutral-900/80 px-8 py-7 text-center shadow-xl shadow-black/20">

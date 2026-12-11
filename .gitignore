@@ -9,3 +9,4 @@ dist/
 /workspaces/
 /test-results/
 acceptance-report.json
+desktop/src-tauri/target/

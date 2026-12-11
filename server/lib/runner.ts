@@ -12,6 +12,7 @@ import {
   prepareCommandInvocation,
   type PackageManagerName,
 } from "./package-manager.ts";
+import type { TargetPlatform } from "./types.ts";
 
 export interface RunnerPlan {
   framework: string;
@@ -21,6 +22,10 @@ export interface RunnerPlan {
   knownPort: boolean;
   env?: Record<string, string>;
   shell?: boolean;
+  /** 対象アプリのプラットフォーム種別 (未指定時は "web") */
+  platform?: TargetPlatform;
+  /** プレビュー制約・ヒント */
+  previewNote?: string;
 }
 
 /**
@@ -77,6 +82,12 @@ export interface ProjectFacts {
   hasSinatra?: boolean;
   hasRackup?: boolean;
   rackServer?: "rackup" | "puma";
+  hasTauriConfig?: boolean;
+  hasElectronDep?: boolean;
+  hasCapacitorConfig?: boolean;
+  hasIonicConfig?: boolean;
+  hasExpoDep?: boolean;
+  hasFlutterWeb?: boolean;
 }
 
 const STATIC_SERVER_PATH = fileURLToPath(
@@ -309,6 +320,25 @@ export function detectRunnerFromFacts(
   if (facts.hasFresh && facts.denoTask) {
     return denoPlan("Fresh");
   }
+  if (facts.hasFlutterWeb) {
+    return {
+      framework: "Flutter (Web)",
+      command: "flutter",
+      args: [
+        "run",
+        "-d",
+        "web-server",
+        "--web-hostname",
+        "127.0.0.1",
+        "--web-port",
+        String(port),
+      ],
+      knownPort: true,
+      platform: "mobile",
+      previewNote:
+        "Flutter Web の CanvasKit 描画では DOM 要素選択が制限されます。HTML レンダラまたは候補検索をご利用ください。",
+    };
+  }
 
   if (facts.hasPackageJson) {
     const deps: Record<string, string> = {
@@ -330,6 +360,60 @@ export function detectRunnerFromFacts(
       env: { PORT: String(port) },
     });
 
+    if (facts.hasExpoDep || deps.expo) {
+      return {
+        framework: "Expo (Web)",
+        ...binaryPlan("expo", ["start", "--web", "--port", String(port)]),
+        knownPort: true,
+        platform: "mobile",
+      };
+    }
+
+    const annotateHybrid = (base: RunnerPlan): RunnerPlan => {
+      if (facts.hasTauriConfig || deps["@tauri-apps/api"] || deps["@tauri-apps/cli"]) {
+        return {
+          ...base,
+          framework: "Tauri (Web UI)",
+          platform: "desktop",
+          previewNote:
+            "Tauri のフロントエンド UI を Web プレビューしています。Rust コマンド (invoke) はブラウザ上では動作しない場合があります。",
+        };
+      }
+      if (facts.hasElectronDep || deps.electron || deps["electron-vite"]) {
+        return {
+          ...base,
+          framework: "Electron (Renderer)",
+          platform: "desktop",
+          previewNote:
+            "Electron のレンダラー UI を Web プレビューしています。Main プロセス専用 API はブラウザ上では動作しない場合があります。",
+        };
+      }
+      if (facts.hasCapacitorConfig || deps["@capacitor/core"] || deps["@capacitor/cli"]) {
+        return {
+          ...base,
+          framework: "Capacitor",
+          platform: "mobile",
+          previewNote:
+            "Capacitor の Web UI をモバイルプレビューしています。ネイティブプラグインはブラウザ上では制限される場合があります。",
+        };
+      }
+      if (
+        facts.hasIonicConfig ||
+        deps["@ionic/core"] ||
+        deps["@ionic/react"] ||
+        deps["@ionic/vue"] ||
+        deps["@ionic/angular"]
+      ) {
+        return {
+          ...base,
+          framework: "Ionic",
+          platform: "mobile",
+        };
+      }
+      return base;
+    };
+
+    const detectNodeWebPlan = (): RunnerPlan | null => {
     // --- Node.js 系 FW (依存パッケージを最優先) ---
     if (
       deps.next ||
@@ -467,6 +551,11 @@ export function detectRunnerFromFacts(
         facts.pkgName ? `node (${facts.pkgName})` : "node"
       );
     }
+    return null;
+    };
+
+    const nodePlan = detectNodeWebPlan();
+    if (nodePlan) return annotateHybrid(nodePlan);
   }
 
   // package.json に起動可能な Node FW/script が無い場合も Deno task へフォールバックする。
@@ -1198,6 +1287,35 @@ export function readFacts(root: string): ProjectFacts {
       Boolean(rackServer) &&
       /^\s*gem\s+["'](?:rack|rackup)["']/m.test(gemfile),
     rackServer,
+    hasTauriConfig: hasAnyConfig(root, [
+      "src-tauri/tauri.conf.json",
+      "tauri.conf.json",
+    ]),
+    hasElectronDep: Boolean(
+      deps.electron ||
+        devDeps.electron ||
+        deps["electron-vite"] ||
+        devDeps["electron-vite"]
+    ),
+    hasCapacitorConfig: hasAnyConfig(root, [
+      "capacitor.config.ts",
+      "capacitor.config.js",
+      "capacitor.config.json",
+    ]),
+    hasIonicConfig: existsSync(join(root, "ionic.config.json")),
+    hasExpoDep: Boolean(deps.expo || devDeps.expo),
+    hasFlutterWeb: (() => {
+      const pubspecPath = join(root, "pubspec.yaml");
+      if (!existsSync(pubspecPath) || !existsSync(join(root, "web"))) {
+        return false;
+      }
+      try {
+        const pubspec = readFileSync(pubspecPath, "utf8");
+        return /^\s*flutter\s*:/m.test(pubspec);
+      } catch {
+        return false;
+      }
+    })(),
   };
 }
 

@@ -1,3 +1,7 @@
+export type TargetPlatform = "web" | "desktop" | "mobile";
+export type PreviewMode = "iframe" | "stream";
+export type DescriptorAdapter = "dom" | "cdp" | "flutter" | "android" | "ios" | "a11y";
+
 export interface DomDescriptor {
   tag: string;
   id?: string;
@@ -21,7 +25,12 @@ export interface DomDescriptor {
     };
   };
   hints?: Record<string, string>;
+  adapter?: DescriptorAdapter;
+  widgetType?: string;
+  accessibilityId?: string;
 }
+
+export type UiDescriptor = DomDescriptor;
 
 export type GitMode = "worktree" | "snapshot" | "none";
 
@@ -39,6 +48,9 @@ export interface ProjectInfo {
   targetPortAfter: number | null;
   gitMode: GitMode | null;
   beforeError?: string | null;
+  platform?: TargetPlatform;
+  previewMode?: PreviewMode;
+  previewNote?: string | null;
 }
 
 export interface Candidate {

@@ -1,3 +1,7 @@
+export type TargetPlatform = "web" | "desktop" | "mobile";
+export type PreviewMode = "iframe" | "stream";
+export type DescriptorAdapter = "dom" | "cdp" | "flutter" | "android" | "ios" | "a11y";
+
 /** iframe 内 inspector が収集する要素の記述子 (言語非依存) */
 export interface DomDescriptor {
   tag: string;
@@ -26,7 +30,16 @@ export interface DomDescriptor {
   };
   /** data-testid など、ソース検索に使える安定属性。 */
   hints?: Record<string, string>;
+  /** 要素取得元。未指定時は "dom" 扱い (後方互換) */
+  adapter?: DescriptorAdapter;
+  /** ネイティブ/クロスプラットフォームのウィジェット型名 (例: "ElevatedButton") */
+  widgetType?: string;
+  /** アクセシビリティ識別子 (resource-id / accessibilityIdentifier / Semantics) */
+  accessibilityId?: string;
 }
+
+/** マルチプラットフォーム対応の UI 記述子 (DomDescriptor の上位互換エイリアス) */
+export type UiDescriptor = DomDescriptor;
 
 export interface ResolveResult {
   file: string;
@@ -60,4 +73,10 @@ export interface ProjectInfo {
   gitMode: GitMode | null; // before の配信モード
   /** before プレビュー起動失敗時のメッセージ(成功時は null)。未使用時は undefined。 */
   beforeError?: string | null;
+  /** 対象アプリのプラットフォーム種別 (未指定時は "web" 扱い) */
+  platform?: TargetPlatform;
+  /** プレビュー配信方式 (未指定時は "iframe" 扱い) */
+  previewMode?: PreviewMode;
+  /** プレビュー制約・ヒント (例: Flutter Web CanvasKit 時の DOM 選択制約) */
+  previewNote?: string | null;
 }

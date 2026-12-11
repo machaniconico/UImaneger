@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import type { DomDescriptor, ProjectInfo } from "../lib/types.ts";
+import {
+  DEFAULT_VIEWPORT,
+  resolveViewportDimensions,
+  type ViewportState,
+} from "../lib/viewport.ts";
 import { PreviewOverlay } from "./PreviewOverlay.tsx";
 import { LOAD_TIMEOUT_MS } from "./AfterPreview.tsx";
 import { usePreviewBridge } from "./usePreviewBridge.ts";
@@ -10,10 +15,18 @@ interface Props {
   onSelect: (d: DomDescriptor) => void;
   /** iframe 内で Esc により選択モードが取り消された */
   onCancel?: () => void;
+  viewport?: ViewportState;
 }
 
 /** 中央ペイン: 編集前(HEAD)。要素選択の基準はこちら。 */
-export function BeforePreview({ info, selectMode, onSelect, onCancel }: Props) {
+export function BeforePreview({
+  info,
+  selectMode,
+  onSelect,
+  onCancel,
+  viewport = DEFAULT_VIEWPORT,
+}: Props) {
+  const dims = resolveViewportDimensions(viewport);
   const [candidate, setCandidate] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [manualReload, setManualReload] = useState(0);
@@ -104,7 +117,19 @@ export function BeforePreview({ info, selectMode, onSelect, onCancel }: Props) {
         )}
         </div>
       </div>
-      <div className="relative min-h-0 flex-1">
+      {info?.previewNote && (
+        <div
+          role="note"
+          className="shrink-0 border-b border-amber-900/70 bg-amber-950/80 px-3 py-1.5 text-[11px] text-amber-200"
+        >
+          {info.previewNote}
+        </div>
+      )}
+      <div
+        className={`relative min-h-0 flex-1 ${
+          dims ? "overflow-auto bg-neutral-950 p-4" : ""
+        }`}
+      >
         {selectMode && (
           <div className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded-full bg-accent-600 px-3 py-1 text-xs text-white shadow-lg shadow-accent-950/20">
             選択モード: クリック、または 矢印キーで移動、Enter で選択、Esc で終了
@@ -114,19 +139,43 @@ export function BeforePreview({ info, selectMode, onSelect, onCancel }: Props) {
           {candidate}
         </div>
         {url ? (
-          <iframe
-            key={manualReload}
-            ref={iframeRef}
-            src={url}
-            title="編集前プレビュー"
-            onLoad={() => {
-              clearLoadTimeout();
-              setLoaded(true);
-              setLoadFailed(false);
-            }}
-            onError={() => setLoadFailed(true)}
-            className="h-full w-full border-0"
-          />
+          dims ? (
+            <div className="flex min-h-full items-start justify-center">
+              <div
+                data-testid="before-device-frame"
+                style={{ width: `${dims.width}px`, height: `${dims.height}px` }}
+                className="shrink-0 overflow-hidden rounded-2xl border-4 border-neutral-700 bg-white shadow-2xl shadow-black/50"
+              >
+                <iframe
+                  key={manualReload}
+                  ref={iframeRef}
+                  src={url}
+                  title="編集前プレビュー"
+                  onLoad={() => {
+                    clearLoadTimeout();
+                    setLoaded(true);
+                    setLoadFailed(false);
+                  }}
+                  onError={() => setLoadFailed(true)}
+                  className="h-full w-full border-0"
+                />
+              </div>
+            </div>
+          ) : (
+            <iframe
+              key={manualReload}
+              ref={iframeRef}
+              src={url}
+              title="編集前プレビュー"
+              onLoad={() => {
+                clearLoadTimeout();
+                setLoaded(true);
+                setLoadFailed(false);
+              }}
+              onError={() => setLoadFailed(true)}
+              className="h-full w-full border-0"
+            />
+          )
         ) : (
           <div className="flex h-full items-center justify-center bg-neutral-950 p-6">
             {errorMessage ? null : (

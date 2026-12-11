@@ -177,4 +177,19 @@ describe("BeforePreview", () => {
     });
     expect(container.querySelector('[aria-live="polite"]')!.textContent).toBe("");
   });
+
+  it("固定ビューポート指定時はデバイスフレームに寸法を反映し、previewNote を表示する", () => {
+    render(
+      <BeforePreview
+        info={{ ...runningInfo, previewNote: "CanvasKit 制約テスト" }}
+        selectMode={false}
+        onSelect={() => {}}
+        viewport={{ preset: "mobile-lg", orientation: "portrait" }}
+      />
+    );
+    expect(screen.getByRole("note").textContent).toContain("CanvasKit 制約テスト");
+    const frame = screen.getByTestId("before-device-frame");
+    expect(frame.style.width).toBe("390px");
+    expect(frame.style.height).toBe("844px");
+  });
 });

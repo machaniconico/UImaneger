@@ -14,11 +14,14 @@ import {
   type BeforeHandle,
   type GitMode,
 } from "./worktree.ts";
-import type { ProjectInfo } from "./types.ts";
+import type { PreviewMode, ProjectInfo, TargetPlatform } from "./types.ts";
 
 interface Session {
   root: string;
   framework: string;
+  platform: TargetPlatform;
+  previewMode: PreviewMode;
+  previewNote: string | null;
   runCommand: string;
   overrideCommand: string | null;
   /** before 配信ディレクトリ(worktree/snapshot/none) */
@@ -87,6 +90,9 @@ async function _openProject(
   session = {
     root,
     framework: plan.framework,
+    platform: plan.platform ?? "web",
+    previewMode: "iframe",
+    previewNote: plan.previewNote ?? null,
     runCommand: formatRunCommand(plan),
     overrideCommand: override?.command ?? null,
     before: null,
@@ -147,6 +153,8 @@ async function _startProject(): Promise<ProjectInfo> {
   session.targetAfter = targetAfter;
   session.target = targetAfter; // legacy alias
   session.framework = targetAfter.plan.framework;
+  session.platform = targetAfter.plan.platform ?? "web";
+  session.previewNote = targetAfter.plan.previewNote ?? null;
   if (!session.overrideCommand) {
     session.runCommand = formatRunCommand(targetAfter.plan);
   }
@@ -294,6 +302,9 @@ export function getInfo(): ProjectInfo | null {
     targetPortAfter: session.targetAfter?.port ?? null,
     gitMode: session.gitMode,
     beforeError: session.beforeError,
+    platform: session.platform,
+    previewMode: session.previewMode,
+    previewNote: session.previewNote,
   };
 }
 

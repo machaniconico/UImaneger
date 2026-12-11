@@ -1162,3 +1162,85 @@ describe("killGroup", () => {
     }
   });
 });
+
+describe("detectRunnerFromFacts — desktop & mobile hybrid frameworks", () => {
+  it("detects Tauri (Web UI) with Vite frontend as desktop platform", () => {
+    const plan = detectRunnerFromFacts(
+      nodeFacts({ vite: "^6.0.0", "@tauri-apps/api": "^2.0.0" }, {}, { hasTauriConfig: true }),
+      5180
+    );
+    expect(plan.framework).toBe("Tauri (Web UI)");
+    expect(plan.platform).toBe("desktop");
+    expect(plan.previewNote).toBeTruthy();
+    expect(plan.knownPort).toBe(true);
+    expect(plan.args).toContain("5180");
+  });
+
+  it("detects Electron (Renderer) with Vite frontend as desktop platform", () => {
+    const plan = detectRunnerFromFacts(
+      nodeFacts({ vite: "^6.0.0", electron: "^33.0.0" }, {}, { hasElectronDep: true }),
+      5181
+    );
+    expect(plan.framework).toBe("Electron (Renderer)");
+    expect(plan.platform).toBe("desktop");
+    expect(plan.previewNote).toBeTruthy();
+    expect(plan.knownPort).toBe(true);
+  });
+
+  it("detects Expo (Web) as mobile platform", () => {
+    const plan = detectRunnerFromFacts(
+      nodeFacts({ expo: "^52.0.0", "react-native": "0.76.0" }, {}, { hasExpoDep: true }),
+      5182
+    );
+    expect(plan.framework).toBe("Expo (Web)");
+    expect(plan.platform).toBe("mobile");
+    expect(plan.knownPort).toBe(true);
+    expect(plan.args).toContain("--web");
+    expect(plan.args).toContain("5182");
+  });
+
+  it("detects Capacitor and Ionic as mobile platform", () => {
+    const cap = detectRunnerFromFacts(
+      nodeFacts({ vite: "^6.0.0", "@capacitor/core": "^6.0.0" }, {}, { hasCapacitorConfig: true }),
+      5183
+    );
+    expect(cap.framework).toBe("Capacitor");
+    expect(cap.platform).toBe("mobile");
+    expect(cap.previewNote).toBeTruthy();
+
+    const ionic = detectRunnerFromFacts(
+      nodeFacts({ vite: "^6.0.0", "@ionic/react": "^8.0.0" }, {}, { hasIonicConfig: true }),
+      5184
+    );
+    expect(ionic.framework).toBe("Ionic");
+    expect(ionic.platform).toBe("mobile");
+  });
+
+  it("detects Flutter (Web) from pubspec.yaml + web/ directory", () => {
+    const root = mkdtempSync(join(tmpdir(), "uim-flutter-"));
+    try {
+      mkdirSync(join(root, "web"), { recursive: true });
+      writeFileSync(
+        join(root, "pubspec.yaml"),
+        "name: demo\nflutter:\n  uses-material-design: true\n"
+      );
+      const plan = detectRunner(root, 5185);
+      expect(plan.framework).toBe("Flutter (Web)");
+      expect(plan.platform).toBe("mobile");
+      expect(plan.command).toBe("flutter");
+      expect(plan.args).toEqual([
+        "run",
+        "-d",
+        "web-server",
+        "--web-hostname",
+        "127.0.0.1",
+        "--web-port",
+        "5185",
+      ]);
+      expect(plan.knownPort).toBe(true);
+      expect(plan.previewNote).toBeTruthy();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

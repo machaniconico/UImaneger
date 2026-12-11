@@ -468,4 +468,36 @@ export const api = {
       expectedRoot ? { expectedRoot } : {}
     ),
   editHistory: () => get<{ history: HistoryEntry[] }>("/api/edit/history"),
+  streamStatus: () =>
+    get<{ connected: boolean; kind?: "cdp" | "flutter" | "android"; label?: string }>(
+      "/api/preview/stream/status"
+    ),
+  streamConnect: (params: {
+    kind: "cdp" | "flutter" | "android";
+    endpoint?: string;
+    serial?: string;
+  }) =>
+    post<{
+      ok: boolean;
+      status?: { connected: boolean; kind?: "cdp" | "flutter" | "android"; label?: string };
+      error?: string;
+    }>("/api/preview/stream/connect", params),
+  streamDisconnect: () =>
+    post<{ ok: boolean }>("/api/preview/stream/disconnect", {}),
+  streamFrame: () =>
+    get<{
+      ok: boolean;
+      frame: {
+        mimeType: "image/png" | "image/jpeg";
+        dataBase64: string;
+        width: number;
+        height: number;
+        capturedAt: number;
+      };
+    }>("/api/preview/stream/frame"),
+  streamHitTest: (x: number, y: number) =>
+    post<{ ok: boolean; descriptor: DomDescriptor | null }>(
+      "/api/preview/stream/hit-test",
+      { x, y }
+    ),
 };

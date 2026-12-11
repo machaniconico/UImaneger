@@ -3,13 +3,22 @@ import type { DomDescriptor, ProjectInfo } from "./lib/types.ts";
 import { api, getErrorMessage, type StatusResp } from "./lib/api.ts";
 import { pruneInstructionDrafts } from "./lib/draft.ts";
 import { SERVER_UNREACHABLE_MESSAGE, isNetworkError } from "./lib/network.ts";
+import {
+  DEFAULT_VIEWPORT,
+  recommendedViewportForPlatform,
+  type ViewportState,
+} from "./lib/viewport.ts";
 import { ProjectBar } from "./components/ProjectBar.tsx";
 import { BeforePreview } from "./components/BeforePreview.tsx";
 import { AfterPreview } from "./components/AfterPreview.tsx";
+import { StreamPreview } from "./components/StreamPreview.tsx";
+import { ViewportToolbar, type StreamTargetInfo } from "./components/ViewportToolbar.tsx";
 import { Chat } from "./components/Chat.tsx";
 import { GitPanel } from "./components/GitPanel.tsx";
 import { StatusPanel } from "./components/StatusPanel.tsx";
 import { HistoryPanel } from "./components/HistoryPanel.tsx";
+
+type MobileTab = "controls" | "before" | "after";
 
 const STATUS_RETRY_DELAYS_MS = [500, 1000, 2000];
 const STATUS_POLL_MS = 3000;
@@ -26,6 +35,11 @@ const HMR_FRAMEWORKS = new Set([
   "Create React App",
   "Remix",
   "React Router",
+  "Tauri (Web UI)",
+  "Electron (Renderer)",
+  "Capacitor",
+  "Ionic",
+  "Expo (Web)",
 ]);
 
 /**
@@ -50,6 +64,9 @@ export function App() {
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<DomDescriptor | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const [viewport, setViewport] = useState<ViewportState>(DEFAULT_VIEWPORT);
+  const [mobileTab, setMobileTab] = useState<MobileTab>("controls");
+  const [streamStatus, setStreamStatus] = useState<StreamTargetInfo>({ connected: false });
   // ユーザ操作による明示的な停止ごとに進め、Chat の未送信入力をリセットする
   const [stopGen, setStopGen] = useState(0);
   // ステータス取得はここ 1 か所(StatusPanel は props で受ける)。取得失敗中は offline
@@ -150,7 +167,25 @@ export function App() {
     };
     // 初回取得は下の loadStatus(リトライ付き)が行うので、ここは 3 秒後から
     const t = setInterval(tick, STATUS_POLL_MS);
-    return () => {
+    async function handleConnectStream(params: {
+    kind: "cdp" | "flutter" | "android";
+    endpoint?: string;
+    serial?: string;
+  }) {
+    const res = await api.streamConnect(params);
+    if (!res.ok || !res.status?.connected) {
+      throw new Error(res.error || "ネイティブプレビューに接続できませんでした");
+    }
+    setStreamStatus(res.status);
+    setMobileTab("before");
+  }
+
+  async function handleDisconnectStream() {
+    await api.streamDisconnect().catch(() => {});
+    setStreamStatus({ connected: false });
+  }
+
+  return () => {
       alive = false;
       clearInterval(t);
     };
@@ -227,7 +262,25 @@ export function App() {
     }
 
     loadStatus();
-    return () => {
+    async function handleConnectStream(params: {
+    kind: "cdp" | "flutter" | "android";
+    endpoint?: string;
+    serial?: string;
+  }) {
+    const res = await api.streamConnect(params);
+    if (!res.ok || !res.status?.connected) {
+      throw new Error(res.error || "ネイティブプレビューに接続できませんでした");
+    }
+    setStreamStatus(res.status);
+    setMobileTab("before");
+  }
+
+  async function handleDisconnectStream() {
+    await api.streamDisconnect().catch(() => {});
+    setStreamStatus({ connected: false });
+  }
+
+  return () => {
       alive = false;
       if (retryTimer) clearTimeout(retryTimer);
     };
@@ -236,7 +289,12 @@ export function App() {
   useEffect(() => {
     setSelected(null);
     setSelectMode(false);
+    setViewport(recommendedViewportForPlatform(info?.platform));
   }, [info?.root]);
+
+  useEffect(() => {
+    if (selectMode) setMobileTab("before");
+  }, [selectMode]);
 
   // 編集適用・undo 時に右(After)を更新するための合図 (US-005 が dispatch)。
   // HMR のある dev server では iframe を作り直さず、既に接続済みの HMR に更新を任せる。
@@ -251,18 +309,87 @@ export function App() {
       setReloadKey((n) => n + 1);
     };
     window.addEventListener("uim:applied", onApplied);
-    return () => window.removeEventListener("uim:applied", onApplied);
+    async function handleConnectStream(params: {
+    kind: "cdp" | "flutter" | "android";
+    endpoint?: string;
+    serial?: string;
+  }) {
+    const res = await api.streamConnect(params);
+    if (!res.ok || !res.status?.connected) {
+      throw new Error(res.error || "ネイティブプレビューに接続できませんでした");
+    }
+    setStreamStatus(res.status);
+    setMobileTab("before");
+  }
+
+  async function handleDisconnectStream() {
+    await api.streamDisconnect().catch(() => {});
+    setStreamStatus({ connected: false });
+  }
+
+  return () => window.removeEventListener("uim:applied", onApplied);
   }, []);
 
   function onSelect(d: DomDescriptor) {
     setSelected(d);
     setSelectMode(false);
+    setMobileTab("controls");
+  }
+
+  async function handleConnectStream(params: {
+    kind: "cdp" | "flutter" | "android";
+    endpoint?: string;
+    serial?: string;
+  }) {
+    const res = await api.streamConnect(params);
+    if (!res.ok || !res.status?.connected) {
+      throw new Error(res.error || "ネイティブプレビューに接続できませんでした");
+    }
+    setStreamStatus(res.status);
+    setMobileTab("before");
+  }
+
+  async function handleDisconnectStream() {
+    await api.streamDisconnect().catch(() => {});
+    setStreamStatus({ connected: false });
   }
 
   return (
-    <div className="flex h-full min-w-[1000px] bg-base text-neutral-200">
+    <div className="flex h-full flex-col bg-base text-neutral-200 md:min-w-[1000px] md:flex-row">
+      {/* モバイル幅用タブ切替バー (md 以上では非表示) */}
+      <nav
+        aria-label="ペイン切替"
+        className="flex shrink-0 border-b border-neutral-800 bg-surface text-xs md:hidden"
+      >
+        {(
+          [
+            ["controls", "操作"],
+            ["before", "編集前"],
+            ["after", "変更後"],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={mobileTab === id}
+            onClick={() => setMobileTab(id)}
+            className={`flex-1 py-2 text-center font-medium transition-colors ${
+              mobileTab === id
+                ? "border-b-2 border-accent-500 text-white"
+                : "text-neutral-400 hover:text-neutral-200"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
+
       {/* 左: GUI 操作パネル */}
-      <aside className="flex w-[340px] shrink-0 flex-col overflow-y-auto border-r border-neutral-800 bg-surface">
+      <aside
+        className={`${
+          mobileTab === "controls" ? "flex" : "hidden"
+        } min-h-0 flex-1 flex-col overflow-y-auto border-r border-neutral-800 bg-surface md:flex md:w-[340px] md:flex-none md:shrink-0`}
+      >
         <ProjectBar
           info={info}
           hasKey={hasKey}
@@ -325,21 +452,63 @@ export function App() {
         <StatusPanel status={status} offline={offline} />
       </aside>
 
-      {/* 中央: 編集前 */}
-      <main className="min-w-0 flex-1 border-r border-neutral-800">
-        <BeforePreview
-          key={info?.root ?? "none"}
-          info={info}
-          selectMode={selectMode}
-          onSelect={onSelect}
-          onCancel={() => setSelectMode(false)}
+      {/* 右側プレビュー領域 (ツールバー + 編集前 / 変更後) */}
+      <div
+        className={`${
+          mobileTab === "controls" ? "hidden" : "flex"
+        } min-h-0 min-w-0 flex-1 flex-col md:flex`}
+      >
+        <ViewportToolbar
+          value={viewport}
+          onChange={setViewport}
+          platform={info?.platform}
+          streamStatus={streamStatus}
+          onConnectStream={handleConnectStream}
+          onDisconnectStream={handleDisconnectStream}
         />
-      </main>
+        {streamStatus.connected ? (
+          <div className="min-h-0 flex-1">
+            <StreamPreview
+              label={streamStatus.label ?? streamStatus.kind ?? "native"}
+              selectMode={selectMode}
+              onSelect={onSelect}
+              onDisconnect={handleDisconnectStream}
+            />
+          </div>
+        ) : (
+        <div className="flex min-h-0 flex-1">
+          {/* 中央: 編集前 */}
+          <main
+            className={`${
+              mobileTab === "before" ? "flex" : "hidden"
+            } min-w-0 flex-1 border-r border-neutral-800 md:flex`}
+          >
+            <BeforePreview
+              key={info?.root ?? "none"}
+              info={info}
+              selectMode={selectMode}
+              onSelect={onSelect}
+              onCancel={() => setSelectMode(false)}
+              viewport={viewport}
+            />
+          </main>
 
-      {/* 右: 変更後 */}
-      <section className="min-w-0 flex-1">
-        <AfterPreview key={info?.root ?? "none"} info={info} reloadKey={reloadKey} />
-      </section>
+          {/* 右: 変更後 */}
+          <section
+            className={`${
+              mobileTab === "after" ? "flex" : "hidden"
+            } min-w-0 flex-1 md:flex`}
+          >
+            <AfterPreview
+              key={info?.root ?? "none"}
+              info={info}
+              reloadKey={reloadKey}
+              viewport={viewport}
+            />
+          </section>
+        </div>
+        )}
+      </div>
     </div>
   );
 }
