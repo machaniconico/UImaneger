@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { probeExists, probeReadText } from "./project-probe.ts";
 
 export type PackageManagerName = "npm" | "pnpm" | "yarn" | "bun";
 
@@ -36,7 +37,7 @@ export function detectPackageManager(
   let declared = parsePackageManager(packageManagerField);
   if (!declared) {
     try {
-      const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+      const pkg = JSON.parse(probeReadText(join(root, "package.json")) ?? "");
       declared = parsePackageManager(pkg?.packageManager);
     } catch {
       // lockfile detection below remains available for malformed/missing package.json
@@ -44,11 +45,11 @@ export function detectPackageManager(
   }
   if (declared) return declared;
 
-  if (existsSync(join(root, "pnpm-lock.yaml"))) return { name: "pnpm" };
-  if (existsSync(join(root, "yarn.lock"))) return { name: "yarn" };
+  if (probeExists(join(root, "pnpm-lock.yaml"))) return { name: "pnpm" };
+  if (probeExists(join(root, "yarn.lock"))) return { name: "yarn" };
   if (
-    existsSync(join(root, "bun.lock")) ||
-    existsSync(join(root, "bun.lockb"))
+    probeExists(join(root, "bun.lock")) ||
+    probeExists(join(root, "bun.lockb"))
   ) {
     return { name: "bun" };
   }

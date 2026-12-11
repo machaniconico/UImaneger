@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -695,5 +695,199 @@ describe("inspector keyboard tree navigation", () => {
       tag: "main",
       text: "見出し",
     });
+  });
+});
+
+// ルート・スクロール同期。jsdom の location は差し替えられないので、最小の window を用意する
+function loadSyncInspector() {
+  const listeners: Record<string, ((e: any) => void)[]> = {};
+  const posted: PostedMessage[] = [];
+  const location = {
+    origin: "http://localhost:5175",
+    href: "http://localhost:5175/",
+    pathname: "/",
+    search: "",
+    hash: "",
+    assign: vi.fn(),
+  };
+  const setUrl = (next: string) => {
+    const url = new URL(next, location.href);
+    Object.assign(location, {
+      href: url.href,
+      pathname: url.pathname,
+      search: url.search,
+      hash: url.hash,
+    });
+  };
+  const parent = {
+    postMessage: (message: unknown, targetOrigin: string) => {
+      posted.push({ message, targetOrigin });
+    },
+  };
+  const win: any = {
+    parent,
+    location,
+    scrollX: 0,
+    scrollY: 0,
+    history: {
+      pushState: (_s: unknown, _t: string, url: string) => setUrl(url),
+      replaceState: (_s: unknown, _t: string, url: string) => setUrl(url),
+    },
+    scrollTo: vi.fn(({ left, top }: { left: number; top: number }) => {
+      win.scrollX = left;
+      win.scrollY = top;
+    }),
+    addEventListener: (type: string, fn: (e: any) => void) => {
+      (listeners[type] ??= []).push(fn);
+    },
+  };
+  const doc = {
+    addEventListener: () => {},
+    documentElement: { style: {} },
+    body: null,
+  };
+  const context = vm.createContext({
+    window: win,
+    document: doc,
+    URL,
+    setTimeout: (fn: () => void) => fn(),
+    requestAnimationFrame: (fn: () => void) => fn(),
+  });
+  vm.runInContext(inspectorSource, context);
+
+  const emit = (type: string, event: object = {}) =>
+    (listeners[type] ?? []).forEach((fn) => fn(event));
+  return {
+    win,
+    doc,
+    location,
+    setUrl,
+    posted,
+    emit,
+    fromParent: (data: unknown, origin = PARENT_ORIGINS[0], source: unknown = parent) =>
+      emit("message", { data, origin, source }),
+    ofType: (type: string) =>
+      posted.filter((p) => (p.message as { type: string }).type === type),
+  };
+}
+
+describe("inspector route / scroll sync", () => {
+  const handshake = { type: "uim:setEnabled", value: false };
+
+  it("親の origin が確定するまでルートもスクロールも通知しない", () => {
+    const t = loadSyncInspector();
+    t.win.history.pushState(null, "", "/a");
+    t.emit("scroll", { target: t.doc });
+    expect(t.posted).toEqual([]);
+  });
+
+  it("ハンドシェイク後に現在のルートを、信頼した親 origin にだけ送る", () => {
+    const t = loadSyncInspector();
+    t.fromParent(handshake);
+    t.fromParent(handshake);
+
+    expect(t.ofType("uim:route")).toEqual([
+      { message: { type: "uim:route", path: "/" }, targetOrigin: PARENT_ORIGINS[0] },
+    ]);
+    expect(t.posted.every((p) => p.targetOrigin === PARENT_ORIGINS[0])).toBe(true);
+  });
+
+  it.each(["pushState", "replaceState"])("%s によるルート変化を通知する", (method) => {
+    const t = loadSyncInspector();
+    t.fromParent(handshake);
+
+    t.win.history[method](null, "", "/settings?tab=1");
+
+    expect(t.ofType("uim:route").at(-1)?.message).toEqual({
+      type: "uim:route",
+      path: "/settings?tab=1",
+    });
+  });
+
+  it.each(["popstate", "hashchange"])("%s によるルート変化を通知する", (type) => {
+    const t = loadSyncInspector();
+    t.fromParent(handshake);
+
+    t.setUrl("/page#x");
+    t.emit(type);
+
+    expect(t.ofType("uim:route").at(-1)?.message).toEqual({
+      type: "uim:route",
+      path: "/page#x",
+    });
+  });
+
+  it("uim:navigate で同じ origin 内へ移動し、到着は 1 回だけ通知する", () => {
+    const t = loadSyncInspector();
+    t.fromParent(handshake);
+
+    t.fromParent({ type: "uim:navigate", path: "/settings" });
+    expect(t.location.assign).toHaveBeenCalledWith("http://localhost:5175/settings");
+
+    t.setUrl("/settings");
+    t.emit("popstate");
+    t.emit("hashchange");
+    t.fromParent(handshake);
+    expect(t.ofType("uim:route").map((p) => (p.message as { path: string }).path)).toEqual([
+      "/",
+      "/settings",
+    ]);
+  });
+
+  it("現在と同じパスへの uim:navigate は再読込しない", () => {
+    const t = loadSyncInspector();
+    t.fromParent({ type: "uim:navigate", path: "/" });
+    expect(t.location.assign).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "https://evil.test/",
+    "//evil.test/",
+    "/\\evil.test",
+    "/\t/evil.test",
+    "javascript:alert(1)",
+    "/..//evil.test",
+    "settings",
+    42,
+  ])("危険な移動先 %j は無視する", (path) => {
+    const t = loadSyncInspector();
+    t.fromParent({ type: "uim:navigate", path });
+    expect(t.location.assign).not.toHaveBeenCalled();
+  });
+
+  it("信頼していない origin や親以外からの指示は無視する", () => {
+    const t = loadSyncInspector();
+    t.fromParent({ type: "uim:navigate", path: "/x" }, "http://evil.test");
+    t.fromParent({ type: "uim:navigate", path: "/x" }, PARENT_ORIGINS[0], {});
+    t.fromParent({ type: "uim:scrollTo", x: 0, y: 10 }, "http://evil.test");
+    expect(t.location.assign).not.toHaveBeenCalled();
+    expect(t.win.scrollTo).not.toHaveBeenCalled();
+  });
+
+  it("文書のスクロールを通知し、要素内スクロールは通知しない", () => {
+    const t = loadSyncInspector();
+    t.fromParent(handshake);
+
+    t.win.scrollY = 120;
+    t.emit("scroll", { target: {} });
+    expect(t.ofType("uim:scroll")).toEqual([]);
+
+    t.emit("scroll", { target: t.doc });
+    expect(t.ofType("uim:scroll").map((p) => p.message)).toEqual([
+      { type: "uim:scroll", x: 0, y: 120 },
+    ]);
+  });
+
+  it("uim:scrollTo で適用した位置は親へ返さず、その後の操作は通知する", () => {
+    const t = loadSyncInspector();
+    t.fromParent({ type: "uim:scrollTo", x: 0, y: 300 });
+    expect(t.win.scrollTo).toHaveBeenCalledWith({ left: 0, top: 300, behavior: "instant" });
+
+    t.emit("scroll", { target: t.doc });
+    expect(t.ofType("uim:scroll")).toEqual([]);
+
+    t.win.scrollY = 350;
+    t.emit("scroll", { target: t.doc });
+    expect(t.ofType("uim:scroll")).toHaveLength(1);
   });
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import type { ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,8 @@ import {
   OUTPUT_LINE_MAX_CHARS,
   killGroup,
   readFacts,
+  detectMonorepoApps,
+  SUBAPPS_MAX,
   type ProjectFacts,
 } from "./runner.ts";
 
@@ -1243,4 +1245,173 @@ describe("detectRunnerFromFacts — desktop & mobile hybrid frameworks", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+describe("detectMonorepoApps", () => {
+  function withTree(run: (root: string, outside: string) => void) {
+    const base = mkdtempSync(join(tmpdir(), "uim-mono-"));
+    const root = join(base, "repo");
+    const outside = join(base, "outside");
+    mkdirSync(root);
+    mkdirSync(outside);
+    try {
+      run(root, outside);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }
+
+  const staticApp = (dir: string) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "index.html"), "<h1>app</h1>");
+  };
+
+  it("定番ディレクトリの 1 階層下から起動可能な候補だけを返す", () => {
+    withTree((root) => {
+      for (const group of ["apps", "packages", "services", "web", "frontend"]) {
+        staticApp(join(root, group, "site"));
+      }
+      mkdirSync(join(root, "apps", "viteapp"));
+      writeFileSync(
+        join(root, "apps", "viteapp", "package.json"),
+        JSON.stringify({ scripts: { dev: "vite" }, devDependencies: { vite: "8" } })
+      );
+      mkdirSync(join(root, "packages", "lib-only"));
+      writeFileSync(join(root, "apps", "README.md"), "file, not a directory");
+      staticApp(join(root, "apps", "group", "too-deep"));
+      staticApp(join(root, "other", "site"));
+
+      const apps = detectMonorepoApps(root);
+
+      expect(apps.map((a) => a.relPath)).toEqual([
+        "apps/site",
+        "apps/viteapp",
+        "packages/site",
+        "services/site",
+        "web/site",
+        "frontend/site",
+      ]);
+      expect(apps[1]).toEqual({
+        name: "viteapp",
+        relPath: "apps/viteapp",
+        path: join(root, "apps", "viteapp"),
+        framework: "Vite",
+      });
+    });
+  });
+
+  it(`候補は最大 ${SUBAPPS_MAX} 件`, () => {
+    withTree((root) => {
+      for (let i = 0; i < SUBAPPS_MAX + 4; i++) {
+        staticApp(join(root, "apps", `a${String(i).padStart(2, "0")}`));
+      }
+      expect(detectMonorepoApps(root)).toHaveLength(SUBAPPS_MAX);
+    });
+  });
+
+  it("隠しディレクトリと node_modules は候補にしない", () => {
+    withTree((root) => {
+      staticApp(join(root, "apps", ".hidden"));
+      staticApp(join(root, "apps", "node_modules"));
+      expect(detectMonorepoApps(root)).toEqual([]);
+    });
+  });
+
+  it("monorepo でなければ空配列", () => {
+    withTree((root) => {
+      staticApp(root);
+      expect(detectMonorepoApps(root)).toEqual([]);
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("root の外へ出る symlink は辿らない", () => {
+    withTree((root, outside) => {
+      staticApp(join(outside, "evil"));
+      mkdirSync(join(root, "apps"));
+      // サブアプリ自体の symlink と、定番ディレクトリごとの symlink
+      symlinkSync(join(outside, "evil"), join(root, "apps", "evil"));
+      symlinkSync(outside, join(root, "packages"));
+
+      expect(detectMonorepoApps(root)).toEqual([]);
+    });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "サブアプリ内のファイルが root の外への symlink なら、リンク先を読んで判定しない",
+    () => {
+      withTree((root, outside) => {
+        writeFileSync(
+          join(outside, "package.json"),
+          JSON.stringify({ scripts: { dev: "vite" }, devDependencies: { vite: "8" } })
+        );
+        writeFileSync(join(outside, "index.html"), "<h1>outside</h1>");
+        writeFileSync(join(outside, "main.go"), "package main\nfunc main() {}\n");
+        writeFileSync(join(outside, "go.mod"), "module x\n");
+        const link = (app: string, ...names: string[]) => {
+          mkdirSync(join(root, "apps", app), { recursive: true });
+          for (const name of names) {
+            symlinkSync(join(outside, name), join(root, "apps", app, name));
+          }
+        };
+        link("pkg", "package.json");
+        link("html", "index.html");
+        link("go", "go.mod", "main.go");
+
+        expect(detectMonorepoApps(root)).toEqual([]);
+      });
+    }
+  );
+
+  it.skipIf(process.platform === "win32")("root の内側を指す symlink は読んで判定する", () => {
+    withTree((root) => {
+      mkdirSync(join(root, "shared"));
+      writeFileSync(
+        join(root, "shared", "package.json"),
+        JSON.stringify({ scripts: { dev: "vite" }, devDependencies: { vite: "8" } })
+      );
+      mkdirSync(join(root, "apps", "linked"), { recursive: true });
+      symlinkSync(
+        join(root, "shared", "package.json"),
+        join(root, "apps", "linked", "package.json")
+      );
+
+      expect(detectMonorepoApps(root).map((a) => a.framework)).toEqual(["Vite"]);
+    });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "FIFO は読まずに飛ばし、書き手を待って止まらない",
+    () => {
+      withTree((root) => {
+        const fifos = ["package.json", "index.html", "deno.json", "requirements.txt", "Gemfile"].map(
+          (name, i) => {
+            const dir = join(root, "apps", `fifo${i}`);
+            mkdirSync(dir, { recursive: true });
+            expect(spawnSync("mkfifo", [join(dir, name)]).status).toBe(0);
+            return join(dir, name);
+          }
+        );
+        // FIFO を指す symlink も同じ扱い
+        mkdirSync(join(root, "apps", "fifolink"));
+        symlinkSync(fifos[0], join(root, "apps", "fifolink", "package.json"));
+        staticApp(join(root, "apps", "ok"));
+        // 修正が外れて読みに行った場合もテストが固まらないよう、3 秒後に書き手を用意する
+        const writer = spawn(
+          "sh",
+          ["-c", 'sleep 3; for f; do (while :; do echo "{}" > "$f"; sleep 0.1; done) & done; wait', "sh", ...fifos],
+          { detached: true, stdio: "ignore" }
+        );
+        try {
+          const started = Date.now();
+          const apps = detectMonorepoApps(root);
+
+          expect(Date.now() - started).toBeLessThan(2000);
+          expect(apps.map((a) => a.relPath)).toEqual(["apps/ok"]);
+        } finally {
+          process.kill(-writer.pid!, "SIGKILL");
+        }
+      });
+    },
+    20_000
+  );
 });

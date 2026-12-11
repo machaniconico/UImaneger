@@ -1,10 +1,12 @@
-import { useEffect, useRef } from "react";
-import type { DomDescriptor } from "../lib/types.ts";
+import { useCallback, useEffect, useRef } from "react";
+import type { DescriptorAdapter, DomDescriptor } from "../lib/types.ts";
+import { normalizePreviewPath } from "../lib/preview-path.ts";
+import type { ScrollPosition } from "../lib/preview-sync.ts";
 
 interface Options {
   /** プロキシURL (null ならプレビュー無し) */
   url: string;
-  /** 選択モードを有効にするか (after 側は false にして閲覧専用にできる) */
+  /** 選択モードを有効にするか */
   selectMode: boolean;
   /** 選択を受け取れるか (false なら uim:select を無視) */
   acceptSelect: boolean;
@@ -13,6 +15,160 @@ interface Options {
   onCancel?: () => void;
   /** キーボード移動で候補が変わった(スクリーンリーダー向けの短い説明用) */
   onCandidate?: (c: { tag: string; text: string }) => void;
+  /** 選択モード開始時にこの iframe へフォーカスを移すか(2 ペインのうち片方だけ true にする) */
+  focusOnSelect?: boolean;
+  /** iframe 内のルートが変わった */
+  onRoute?: (path: string) => void;
+  /** iframe 内の文書がスクロールした */
+  onScroll?: (position: ScrollPosition) => void;
+}
+
+/** プレビュー URL の origin。算出できなければ null(送受信しない) */
+function originOf(url: string): string | null {
+  try {
+    return url ? new URL(url, window.location.origin).origin : null;
+  } catch {
+    return null;
+  }
+}
+
+const isScrollValue = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0;
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const isString = (v: unknown): v is string => typeof v === "string";
+/** classes の要素数の上限(異常に大きい length での長時間ループを避ける) */
+const CLASSES_MAX = 1000;
+const ADAPTERS: readonly string[] = ["dom", "cdp", "flutter", "android", "ios", "a11y"];
+const isFiniteNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** getter・継承ではなく、自身のデータプロパティの値だけを返す(読むたびに値が変わらない) */
+function ownValue(o: Record<string, unknown>, key: string): unknown {
+  const desc = Object.getOwnPropertyDescriptor(o, key);
+  return desc && "value" in desc ? desc.value : undefined;
+}
+
+/** 文字列値だけの辞書。1 つでも文字列でなければ null */
+function toStringMap(v: unknown): Record<string, string> | null {
+  if (!isRecord(v)) return null;
+  const out: Record<string, string> = Object.create(null);
+  for (const key of Object.keys(v)) {
+    const value = ownValue(v, key);
+    if (!isString(value)) return null;
+    out[key] = value;
+  }
+  return out;
+}
+
+function toRect(v: unknown): DomDescriptor["rect"] {
+  if (!isRecord(v)) return undefined;
+  const [x, y, width, height] = ["x", "y", "width", "height"].map((k) => ownValue(v, k));
+  if (!isFiniteNumber(x) || !isFiniteNumber(y) || !isFiniteNumber(width) || !isFiniteNumber(height)) {
+    return undefined;
+  }
+  return { x, y, width, height };
+}
+
+function toSource(v: unknown): DomDescriptor["source"] {
+  if (!isRecord(v)) return undefined;
+  const fileName = ownValue(v, "fileName");
+  const lineNumber = ownValue(v, "lineNumber");
+  const columnNumber = ownValue(v, "columnNumber");
+  if (!isString(fileName) || !isFiniteNumber(lineNumber)) return undefined;
+  if (columnNumber !== undefined && !isFiniteNumber(columnNumber)) return undefined;
+  return columnNumber === undefined ? { fileName, lineNumber } : { fileName, lineNumber, columnNumber };
+}
+
+function toVue(v: unknown): DomDescriptor["vue"] {
+  if (!isRecord(v)) return undefined;
+  const framework = ownValue(v, "framework");
+  const name = ownValue(v, "name");
+  if (!isString(framework) || !isString(name)) return undefined;
+  const result: NonNullable<DomDescriptor["vue"]> = { framework, name };
+  const rawProps = ownValue(v, "props");
+  if (isRecord(rawProps)) {
+    const props: Record<string, string | number | boolean | null> = Object.create(null);
+    for (const key of Object.keys(rawProps)) {
+      const value = ownValue(rawProps, key);
+      if (value === null || ["string", "number", "boolean"].includes(typeof value)) {
+        props[key] = value as string | number | boolean | null;
+      }
+    }
+    result.props = props;
+  }
+  return result;
+}
+
+function toSvelte(v: unknown): DomDescriptor["svelte"] {
+  if (!isRecord(v)) return undefined;
+  const framework = ownValue(v, "framework");
+  if (!isString(framework)) return undefined;
+  const result: NonNullable<DomDescriptor["svelte"]> = { framework };
+  const rawSource = ownValue(v, "source");
+  if (isRecord(rawSource)) {
+    const source: NonNullable<NonNullable<DomDescriptor["svelte"]>["source"]> = {};
+    const fileName = ownValue(rawSource, "fileName");
+    const lineNumber = ownValue(rawSource, "lineNumber");
+    const columnNumber = ownValue(rawSource, "columnNumber");
+    if (isString(fileName)) source.fileName = fileName;
+    if (isFiniteNumber(lineNumber)) source.lineNumber = lineNumber;
+    if (isFiniteNumber(columnNumber)) source.columnNumber = columnNumber;
+    result.source = source;
+  }
+  return result;
+}
+
+const isOptionalString = (v: unknown) => v === undefined || isString(v);
+
+/**
+ * uim:select の payload を検証する。対象アプリのスクリプトも同じ origin から送れるので、
+ * 画面がそのまま描画する値の型が違えば受け付けない(描画時に例外になる)。
+ * source は補助情報で、Svelte では欠けた値が正規に届くため、不完全なら source だけを捨てる。
+ */
+function parseDescriptor(v: unknown): DomDescriptor | null {
+  if (!isRecord(v)) return null;
+  const { tag, classes: rawClasses, attrs: rawAttrs, domPath, id, textSnippet } = v;
+  if (!isString(tag) || !isString(domPath)) return null;
+  if (!Array.isArray(rawClasses) || !isRecord(rawAttrs)) return null;
+  if (!isOptionalString(id) || !isOptionalString(textSnippet)) return null;
+  // 受信した配列・オブジェクトは自身のプロパティでメソッドを潰せるので、検証しながら詰め替える
+  const length = rawClasses.length;
+  if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0 || length > CLASSES_MAX) {
+    return null;
+  }
+  const classes: string[] = [];
+  for (let i = 0; i < length; i++) {
+    const c: unknown = rawClasses[i];
+    if (!isString(c)) return null;
+    classes.push(c);
+  }
+  const attrs: Record<string, string> = Object.create(null);
+  for (const key of Object.keys(rawAttrs)) {
+    const value = rawAttrs[key];
+    if (!isString(value)) return null;
+    attrs[key] = value;
+  }
+  const descriptor: DomDescriptor = { tag, classes, attrs, domPath };
+  if (id !== undefined) descriptor.id = id as string;
+  if (textSnippet !== undefined) descriptor.textSnippet = textSnippet as string;
+  const rect = toRect(ownValue(v, "rect"));
+  if (rect) descriptor.rect = rect;
+  const source = toSource(ownValue(v, "source"));
+  if (source) descriptor.source = source;
+  const vue = toVue(ownValue(v, "vue"));
+  if (vue) descriptor.vue = vue;
+  const svelte = toSvelte(ownValue(v, "svelte"));
+  if (svelte) descriptor.svelte = svelte;
+  const hints = toStringMap(ownValue(v, "hints"));
+  if (hints) descriptor.hints = hints;
+  const adapter = ownValue(v, "adapter");
+  if (isString(adapter) && ADAPTERS.includes(adapter)) descriptor.adapter = adapter as DescriptorAdapter;
+  const widgetType = ownValue(v, "widgetType");
+  if (isString(widgetType)) descriptor.widgetType = widgetType;
+  const accessibilityId = ownValue(v, "accessibilityId");
+  if (isString(accessibilityId)) descriptor.accessibilityId = accessibilityId;
+  return descriptor;
 }
 
 /** 選択確定/取消後に Chat の指示入力欄へフォーカスを戻す。入力欄が有効になるのを短く待つ。 */
@@ -62,6 +218,8 @@ function stripUnsafeText(v: string): string {
  * iframe(対象プロキシ) との postMessage ブリッジ。
  * - uim:select を受信して onSelect に渡す
  * - 選択モードを iframe に通知 (HMR 再読込後も維持するため定期送信)
+ * - ルート・スクロールの通知を受け取り、同期の指示を送る
+ * 送信先 origin は常にプレビューの origin に固定する("*" は使わない)。
  */
 export function usePreviewBridge({
   url,
@@ -70,8 +228,17 @@ export function usePreviewBridge({
   onSelect,
   onCancel,
   onCandidate,
+  focusOnSelect = true,
+  onRoute,
+  onScroll,
 }: Options) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const urlRef = useRef(url);
+  urlRef.current = url;
+  const onRouteRef = useRef(onRoute);
+  onRouteRef.current = onRoute;
+  const onScrollRef = useRef(onScroll);
+  onScrollRef.current = onScroll;
 
   // 選択モードに入った瞬間にキーボード操作を続けられるよう iframe へフォーカスを移す
   const wasSelectMode = useRef(false);
@@ -94,22 +261,18 @@ export function usePreviewBridge({
       // 新しい選択開始: 前回の取消・確定に伴うフォーカス復帰を取り消す
       cancelRestoreRef.current?.();
       cancelRestoreRef.current = null;
-      const iframe = iframeRef.current;
-      iframe?.focus();
-      iframe?.contentWindow?.focus();
+      if (focusOnSelect) {
+        const iframe = iframeRef.current;
+        iframe?.focus();
+        iframe?.contentWindow?.focus();
+      }
     }
     wasSelectMode.current = selectMode;
   }, [selectMode]);
 
   useEffect(() => {
-    if (!acceptSelect) return;
     // プレビュー iframe の期待 origin(before/after プロキシの origin) を算出
-    let expectedOrigin: string | null = null;
-    try {
-      expectedOrigin = url ? new URL(url, window.location.origin).origin : null;
-    } catch {
-      expectedOrigin = null;
-    }
+    const expectedOrigin = originOf(url);
     function handler(e: MessageEvent) {
       // origin 不一致(および origin 不明)のメッセージは無視
       if (!expectedOrigin || e.origin !== expectedOrigin) return;
@@ -117,9 +280,25 @@ export function usePreviewBridge({
       const frameWindow = iframeRef.current?.contentWindow;
       if (!frameWindow || e.source !== frameWindow) return;
       const d = e.data || {};
+      if (d.type === "uim:route") {
+        // 対象アプリのスクリプトも同じ origin から送れるので、内容は必ず検証する
+        if (typeof d.path !== "string" || !d.path.startsWith("/")) return;
+        const route = normalizePreviewPath(d.path);
+        if (!route.error) onRouteRef.current?.(route.path);
+        return;
+      }
+      if (d.type === "uim:scroll") {
+        if (isScrollValue(d.x) && isScrollValue(d.y)) {
+          onScrollRef.current?.({ x: d.x, y: d.y });
+        }
+        return;
+      }
+      if (!acceptSelect) return;
       // 選択モードを抜けた後に遅れて届いた選択は確定しない
-      if (d.type === "uim:select" && d.payload && selectModeRef.current) {
-        onSelect?.(d.payload as DomDescriptor);
+      if (d.type === "uim:select" && selectModeRef.current) {
+        const descriptor = parseDescriptor(d.payload);
+        if (!descriptor) return;
+        onSelect?.(descriptor);
         startRestore();
       } else if (d.type === "uim:cancel" && selectModeRef.current) {
         onCancel?.();
@@ -141,12 +320,7 @@ export function usePreviewBridge({
   }, [acceptSelect, onSelect, onCancel, onCandidate, url]);
 
   useEffect(() => {
-    let targetOrigin: string | null = null;
-    try {
-      targetOrigin = url ? new URL(url, window.location.origin).origin : null;
-    } catch {
-      targetOrigin = null;
-    }
+    const targetOrigin = originOf(url);
     const send = () => {
       if (!targetOrigin) return;
       iframeRef.current?.contentWindow?.postMessage(
@@ -159,5 +333,22 @@ export function usePreviewBridge({
     return () => clearInterval(t);
   }, [selectMode, url]);
 
-  return { iframeRef };
+  const post = useCallback((message: Record<string, unknown>) => {
+    const targetOrigin = originOf(urlRef.current);
+    if (!targetOrigin) return;
+    iframeRef.current?.contentWindow?.postMessage(message, targetOrigin);
+  }, []);
+  const navigate = useCallback(
+    (path: string) => {
+      const route = normalizePreviewPath(path);
+      if (!route.error) post({ type: "uim:navigate", path: route.path });
+    },
+    [post]
+  );
+  const scrollTo = useCallback(
+    ({ x, y }: ScrollPosition) => post({ type: "uim:scrollTo", x, y }),
+    [post]
+  );
+
+  return { iframeRef, navigate, scrollTo };
 }

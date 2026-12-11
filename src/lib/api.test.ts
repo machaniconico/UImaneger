@@ -524,3 +524,28 @@ describe("api タイムアウト・中断", () => {
     await assertion;
   });
 });
+
+describe("api.clone", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const respond = (body: unknown) =>
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status: 500 }))
+    );
+
+  it("clone 先を含む失敗応答は error と cloneRoot を返す", async () => {
+    respond({ error: "起動できません", cloneRoot: "/ws/mono" });
+
+    const res = await api.clone("https://example.test/mono.git");
+
+    expect(res.cloneRoot).toBe("/ws/mono");
+    expect(res.error).toContain("起動できません");
+  });
+
+  it("clone 先の無い失敗応答は例外のまま", async () => {
+    respond({ error: "clone に失敗しました" });
+
+    await expect(api.clone("https://example.test/mono.git")).rejects.toThrow(ApiError);
+  });
+});

@@ -23,6 +23,8 @@ interface Msg {
 
 interface Props {
   selected: DomDescriptor | null;
+  /** 要素を選んだプレビューペイン */
+  selectedFrom?: "before" | "after" | null;
   hasKey: boolean;
   selectionModeActive?: boolean;
   onDeselect?: () => void;
@@ -50,6 +52,7 @@ function sameDescriptor(a: DomDescriptor, b: DomDescriptor) {
 
 export function Chat({
   selected,
+  selectedFrom,
   hasKey,
   selectionModeActive = false,
   onDeselect,
@@ -601,6 +604,11 @@ export function Chat({
                 {selected.source ? "層A" : "層B"}
               </span>
             </div>
+            {selectedFrom && (
+              <div className="text-[10px] font-medium text-accent-300">
+                {selectedFrom === "after" ? "変更後" : "編集前"}のプレビューから選択
+              </div>
+            )}
             {selected.textSnippet && (
               <div className="truncate text-neutral-400" title={selected.textSnippet}>
                 “{selected.textSnippet}”

@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, readdirSync, statSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,8 @@ import {
   prepareCommandInvocation,
   type PackageManagerName,
 } from "./package-manager.ts";
+import { isInsideRoot, isProtectedPath } from "./path-policy.ts";
+import { probeExists, probeReaddir, probeReadText, withProbeBoundary } from "./project-probe.ts";
 import type { TargetPlatform } from "./types.ts";
 
 export interface RunnerPlan {
@@ -614,10 +616,10 @@ export function detectRunnerFromFacts(
 }
 
 function readPkg(root: string): any | null {
-  const p = join(root, "package.json");
-  if (!existsSync(p)) return null;
+  const raw = probeReadText(join(root, "package.json"));
+  if (raw === null) return null;
   try {
-    return JSON.parse(readFileSync(p, "utf8"));
+    return JSON.parse(raw);
   } catch {
     return null;
   }
@@ -739,26 +741,17 @@ function readDenoConfig(root: string): {
 }
 
 function hasAnyConfig(root: string, names: string[]): boolean {
-  return names.some((n) => existsSync(join(root, n)));
+  return names.some((n) => probeExists(join(root, n)));
 }
 
 function readProjectText(root: string, name: string): string {
-  try {
-    return readFileSync(join(root, name), "utf8");
-  } catch {
-    return "";
-  }
+  return probeReadText(join(root, name)) ?? "";
 }
 
 function findAspNetProject(root: string): string | undefined {
-  let names: string[];
-  try {
-    names = readdirSync(root)
-      .filter((name) => name.toLowerCase().endsWith(".csproj"))
-      .sort();
-  } catch {
-    return undefined;
-  }
+  const names = probeReaddir(root)
+    .filter((name) => name.toLowerCase().endsWith(".csproj"))
+    .sort();
   const webProjects = names.filter((name) =>
     /Microsoft\.NET\.Sdk\.(?:Web|BlazorWebAssembly)/i.test(
       readProjectText(root, name)
@@ -768,14 +761,9 @@ function findAspNetProject(root: string): string | undefined {
 }
 
 function hasGoEntrypoint(root: string): boolean {
-  let names: string[];
-  try {
-    names = readdirSync(root).filter(
-      (name) => name.endsWith(".go") && !name.endsWith("_test.go")
-    );
-  } catch {
-    return false;
-  }
+  const names = probeReaddir(root).filter(
+    (name) => name.endsWith(".go") && !name.endsWith("_test.go")
+  );
   const source = names.map((name) => readProjectText(root, name)).join("\n");
   return /^\s*package\s+main\b/m.test(source) && /\bfunc\s+main\s*\(/m.test(source);
 }
@@ -897,20 +885,12 @@ function hasRustWebDependency(cargoToml: string): boolean {
 }
 
 function hasUnambiguousRustBin(root: string, cargoToml: string): boolean {
-  if (!existsSync(join(root, "src/main.rs"))) return false;
+  if (!probeExists(join(root, "src/main.rs"))) return false;
   // default-run が明示されていれば cargo run のターゲットは一意
   if (/^\s*default-run\s*=\s*["'][^"']+["']/m.test(cargoToml)) return true;
   // [[bin]] 宣言や src/bin/*.rs があると cargo run が曖昧で失敗するため除外
   if (/^\s*\[\[bin\]\]/m.test(cargoToml)) return false;
-  try {
-    const binDir = join(root, "src/bin");
-    if (existsSync(binDir) && readdirSync(binDir).some((n) => n.endsWith(".rs"))) {
-      return false;
-    }
-  } catch {
-    return false;
-  }
-  return true;
+  return !probeReaddir(join(root, "src/bin")).some((n) => n.endsWith(".rs"));
 }
 
 const PYTHON_DEP_PATTERNS = {
@@ -1078,8 +1058,8 @@ function isShadowedNamespacePackage(root: string, module: string): boolean {
   if (dot === -1) return false;
   const topPkg = module.slice(0, dot);
   return (
-    existsSync(join(root, `${topPkg}.py`)) &&
-    !existsSync(join(root, topPkg, "__init__.py"))
+    probeExists(join(root, `${topPkg}.py`)) &&
+    !probeExists(join(root, topPkg, "__init__.py"))
   );
 }
 
@@ -1150,8 +1130,8 @@ export function readFacts(root: string): ProjectFacts {
   const cargoToml = readProjectText(root, "Cargo.toml");
   const deno = readDenoConfig(root);
   const gemfile = readProjectText(root, "Gemfile");
-  const hasPublicIndexPhp = existsSync(join(root, "public/index.php"));
-  const hasConfigRu = existsSync(join(root, "config.ru"));
+  const hasPublicIndexPhp = probeExists(join(root, "public/index.php"));
+  const hasConfigRu = probeExists(join(root, "config.ru"));
   const managePy = readProjectText(root, "manage.py");
   const hasManagePy =
     /DJANGO_SETTINGS_MODULE/.test(managePy) &&
@@ -1188,21 +1168,21 @@ export function readFacts(root: string): ProjectFacts {
     devScript: scripts.dev ?? "",
     startScript: scripts.start ?? "",
     pkgName: pkg?.name,
-    hasGemfile: existsSync(join(root, "Gemfile")),
-    hasRailsBin: existsSync(join(root, "bin/rails")),
+    hasGemfile: probeExists(join(root, "Gemfile")),
+    hasRailsBin: probeExists(join(root, "bin/rails")),
     hasManagePy,
     djangoPython: hasManagePy ? pythonBin : undefined,
     pythonBin,
     fastApiTarget,
     flaskTarget,
-    hasGoMod: existsSync(join(root, "go.mod")),
+    hasGoMod: probeExists(join(root, "go.mod")),
     hasGoMain: hasGoEntrypoint(root),
-    hasComposerJson: existsSync(join(root, "composer.json")),
-    hasArtisan: existsSync(join(root, "artisan")),
+    hasComposerJson: probeExists(join(root, "composer.json")),
+    hasArtisan: probeExists(join(root, "artisan")),
     hasPublicIndexPhp,
-    hasIndexPhp: existsSync(join(root, "index.php")),
-    hasPublicDir: existsSync(join(root, "public")),
-    hasIndexHtml: existsSync(join(root, "index.html")),
+    hasIndexPhp: probeExists(join(root, "index.php")),
+    hasPublicDir: probeExists(join(root, "public")),
+    hasIndexHtml: probeExists(join(root, "index.html")),
     hasSvelteConfig: hasAnyConfig(root, [
       "svelte.config.js",
       "svelte.config.mjs",
@@ -1238,7 +1218,7 @@ export function readFacts(root: string): ProjectFacts {
     hasGradleWrapper: hasAnyConfig(root, ["gradlew", "gradlew.bat"]),
     aspNetProject: findAspNetProject(root),
     hasPhoenix: Boolean(mix) && /:phoenix\b/.test(mix),
-    hasTrunk: Boolean(cargoToml) && existsSync(join(root, "Trunk.toml")),
+    hasTrunk: Boolean(cargoToml) && probeExists(join(root, "Trunk.toml")),
     hasRustWeb:
       Boolean(cargoToml) &&
       hasUnambiguousRustBin(root, cargoToml) &&
@@ -1262,15 +1242,15 @@ export function readFacts(root: string): ProjectFacts {
         "config/_default/config.yml",
       ]) ||
       (hasAnyConfig(root, ["config.toml", "config.yaml", "config.yml"]) &&
-        (existsSync(join(root, "archetypes")) ||
-          (existsSync(join(root, "layouts")) && existsSync(join(root, "content"))))),
+        (probeExists(join(root, "archetypes")) ||
+          (probeExists(join(root, "layouts")) && probeExists(join(root, "content"))))),
     hasJekyll:
       Boolean(gemfile) &&
       hasAnyConfig(root, ["_config.yml", "_config.yaml"]) &&
       /^\s*gem\s+["'](?:jekyll|github-pages)["']/m.test(gemfile),
     hasSymfony:
       hasPublicIndexPhp &&
-      (existsSync(join(root, "symfony.lock")) ||
+      (probeExists(join(root, "symfony.lock")) ||
         hasComposerRequire(root, "symfony/framework-bundle")),
     hasQuarkusMaven:
       Boolean(pom) && /<artifactId>\s*quarkus-maven-plugin\s*<\/artifactId>/i.test(pom),
@@ -1302,19 +1282,12 @@ export function readFacts(root: string): ProjectFacts {
       "capacitor.config.js",
       "capacitor.config.json",
     ]),
-    hasIonicConfig: existsSync(join(root, "ionic.config.json")),
+    hasIonicConfig: probeExists(join(root, "ionic.config.json")),
     hasExpoDep: Boolean(deps.expo || devDeps.expo),
     hasFlutterWeb: (() => {
       const pubspecPath = join(root, "pubspec.yaml");
-      if (!existsSync(pubspecPath) || !existsSync(join(root, "web"))) {
-        return false;
-      }
-      try {
-        const pubspec = readFileSync(pubspecPath, "utf8");
-        return /^\s*flutter\s*:/m.test(pubspec);
-      } catch {
-        return false;
-      }
+      if (!probeExists(join(root, "web"))) return false;
+      return /^\s*flutter\s*:/m.test(probeReadText(pubspecPath) ?? "");
     })(),
   };
 }
@@ -1339,6 +1312,63 @@ export function detectRunner(
     };
   }
   return detectRunnerFromFacts(readFacts(root), port);
+}
+
+export interface SubApp {
+  /** ディレクトリ名 */
+  name: string;
+  /** root からの相対パス("/" 区切り) */
+  relPath: string;
+  /** 絶対パス */
+  path: string;
+  framework: string;
+}
+
+export const MONOREPO_APP_DIRS = ["apps", "packages", "services", "web", "frontend"] as const;
+export const SUBAPPS_MAX = 12;
+/** 検出はファイルを同期的に読むので、調べるディレクトリ数にも上限を置く */
+const SUBAPPS_SCAN_MAX = 200;
+
+/** root の内側にある(symlink で外へ出ない)、保護対象でないディレクトリか */
+function isDirectoryInsideProject(root: string, dir: string): boolean {
+  try {
+    return isInsideRoot(root, dir) && !isProtectedPath(root, dir) && statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * monorepo の定番ディレクトリ直下から、起動方法を自動検出できるサブアプリを探す。
+ */
+export function detectMonorepoApps(root: string): SubApp[] {
+  const base = resolve(root);
+  const found: SubApp[] = [];
+  let scanned = 0;
+  for (const group of MONOREPO_APP_DIRS) {
+    const groupDir = join(base, group);
+    if (!isDirectoryInsideProject(base, groupDir)) continue;
+    let names: string[];
+    try {
+      names = readdirSync(groupDir).sort();
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (found.length >= SUBAPPS_MAX || scanned >= SUBAPPS_SCAN_MAX) return found;
+      const dir = join(groupDir, name);
+      if (!isDirectoryInsideProject(base, dir)) continue;
+      scanned++;
+      try {
+        // 中のファイルが root の外を指す symlink なら、リンク先を読まずに無いものとして扱う
+        const { framework } = withProbeBoundary(base, () => detectRunner(dir, 0));
+        found.push({ name, relPath: `${group}/${name}`, path: dir, framework });
+      } catch {
+        // 起動方法が分からないディレクトリ(ライブラリ等)は候補にしない
+      }
+    }
+  }
+  return found;
 }
 
 export interface RunningTarget {

@@ -4,6 +4,7 @@ import type {
   EditProposal,
   HistoryEntry,
   ProjectInfo,
+  SubApp,
 } from "./types.ts";
 import { SERVER_UNREACHABLE_MESSAGE, isNetworkError } from "./network.ts";
 
@@ -176,6 +177,23 @@ async function post<T>(
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+export interface CloneResp {
+  info?: ProjectInfo;
+  error?: string;
+  warning?: string;
+  cloneRoot?: string;
+}
+
+/** エラー応答の本文にある clone 先。無ければ null */
+function cloneRootOf(bodyText: string): string | null {
+  try {
+    const body = JSON.parse(bodyText);
+    return typeof body?.cloneRoot === "string" && body.cloneRoot ? body.cloneRoot : null;
+  } catch {
+    return null;
   }
 }
 
@@ -384,11 +402,21 @@ export const api = {
       path,
       runCommand,
     }),
-  clone: (repo: string, runCommand?: string) =>
-    post<{ info?: ProjectInfo; error?: string; warning?: string }>("/api/project/clone", {
-      repo,
-      runCommand,
-    }),
+  /** clone 後の起動だけが失敗した場合は、例外にせず error と clone 先(cloneRoot)を返す */
+  clone: async (repo: string, runCommand?: string): Promise<CloneResp> => {
+    try {
+      return await post<CloneResp>("/api/project/clone", { repo, runCommand });
+    } catch (e) {
+      const cloneRoot = e instanceof ApiError ? cloneRootOf(e.bodyText) : null;
+      if (!cloneRoot) throw e;
+      return { error: getErrorMessage(e), cloneRoot };
+    }
+  },
+  subApps: (root: string) =>
+    get<{ root: string; apps: SubApp[] }>(
+      `/api/project/subapps?root=${encodeURIComponent(root)}`,
+      STATUS_TIMEOUT_MS
+    ),
   start: () => post<{ info?: ProjectInfo; error?: string }>("/api/project/start", {}),
   stop: () => post<{ info: ProjectInfo | null }>("/api/project/stop", {}),
 

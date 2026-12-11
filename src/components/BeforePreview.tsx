@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import type { DomDescriptor, ProjectInfo } from "../lib/types.ts";
 import {
   DEFAULT_VIEWPORT,
@@ -8,6 +8,12 @@ import {
 import { PreviewOverlay } from "./PreviewOverlay.tsx";
 import { LOAD_TIMEOUT_MS } from "./AfterPreview.tsx";
 import { usePreviewBridge } from "./usePreviewBridge.ts";
+import {
+  INITIAL_NAVIGATION,
+  useFramePath,
+  type PreviewNavigation,
+} from "./useFramePath.ts";
+import type { PreviewPeer, ScrollPosition } from "../lib/preview-sync.ts";
 
 interface Props {
   info: ProjectInfo | null;
@@ -16,15 +22,31 @@ interface Props {
   /** iframe 内で Esc により選択モードが取り消された */
   onCancel?: () => void;
   viewport?: ViewportState;
+  /** 選択モード開始時にこのペインへフォーカスを移すか */
+  focusOnSelect?: boolean;
+  /** このペインにフォーカスを置いて選択モードを始める */
+  onRequestSelect?: () => void;
+  /** パスバーからの移動要求 */
+  navigation?: PreviewNavigation;
+  onRouteChange?: (path: string) => void;
+  onScrollChange?: (position: ScrollPosition) => void;
+  /** 同期の指示を受け取る口 */
+  peerRef?: Ref<PreviewPeer>;
 }
 
-/** 中央ペイン: 編集前(HEAD)。要素選択の基準はこちら。 */
+/** 中央ペイン: 編集前(HEAD)。 */
 export function BeforePreview({
   info,
   selectMode,
   onSelect,
   onCancel,
   viewport = DEFAULT_VIEWPORT,
+  focusOnSelect = true,
+  onRequestSelect,
+  navigation = INITIAL_NAVIGATION,
+  onRouteChange,
+  onScrollChange,
+  peerRef,
 }: Props) {
   const dims = resolveViewportDimensions(viewport);
   const [candidate, setCandidate] = useState("");
@@ -36,6 +58,11 @@ export function BeforePreview({
       ? `http://localhost:${info.beforeProxyPort}/`
       : "";
   const [loadFailed, setLoadFailed] = useState(false);
+  const { frameKey, framePath, trackPath } = useFramePath(
+    navigation,
+    `${manualReload}-${dims ? "framed" : "full"}`
+  );
+  const src = url ? new URL(framePath, url).href : "";
   const beforeError = info?.beforeError || null;
   const errorMessage = beforeError
     ? beforeError
@@ -43,14 +70,25 @@ export function BeforePreview({
     ? "対象アプリに接続できません — 起動ログを確認してください"
     : null;
   const idleStopped = info?.running === false && !errorMessage;
-  const { iframeRef } = usePreviewBridge({
+  const { iframeRef, navigate, scrollTo } = usePreviewBridge({
     url,
     selectMode,
     acceptSelect: true,
     onSelect,
     onCancel,
-    onCandidate: (c) => setCandidate(c.text ? `${c.tag} "${c.text}"` : c.tag),
+    onCandidate: (c) => {
+      // 選択モード開始時は両ペインが初期候補を通知する。二重の読み上げを避けて操作中の側だけ出す
+      if (!focusOnSelect && document.activeElement !== iframeRef.current) return;
+      setCandidate(c.text ? `${c.tag} "${c.text}"` : c.tag);
+    },
+    focusOnSelect,
+    onRoute: (path) => {
+      trackPath(path);
+      onRouteChange?.(path);
+    },
+    onScroll: onScrollChange,
   });
+  useImperativeHandle(peerRef, () => ({ navigate, scrollTo }), [navigate, scrollTo]);
 
   useEffect(() => {
     if (!selectMode) setCandidate("");
@@ -77,7 +115,7 @@ export function BeforePreview({
     }, LOAD_TIMEOUT_MS);
 
     return clearLoadTimeout;
-  }, [url, manualReload, info?.running]);
+  }, [url, manualReload, navigation.nonce, info?.running]);
 
   return (
     <div className="relative flex h-full w-full flex-col bg-white">
@@ -94,6 +132,16 @@ export function BeforePreview({
           <span>編集前 (HEAD)</span>
         </div>
         <div className="flex items-center gap-2">
+        {url && info?.running && !selectMode && onRequestSelect && (
+          <button
+            type="button"
+            onClick={onRequestSelect}
+            aria-label="ここから選択(編集前)"
+            className="rounded-md px-2 py-1 text-[10px] text-neutral-400 hover:bg-raised hover:text-neutral-200"
+          >
+            ここから選択
+          </button>
+        )}
         {url && (
           <button
             onClick={() => {
@@ -132,7 +180,10 @@ export function BeforePreview({
       >
         {selectMode && (
           <div className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded-full bg-accent-600 px-3 py-1 text-xs text-white shadow-lg shadow-accent-950/20">
-            選択モード: クリック、または 矢印キーで移動、Enter で選択、Esc で終了
+            {/* キー操作の案内はフォーカスを置く側だけに出す */}
+            {focusOnSelect
+              ? "選択モード: クリック、または 矢印キーで移動、Enter で選択、Esc で終了"
+              : "選択モード: こちらもクリックで選択できます"}
           </div>
         )}
         <div aria-live="polite" className="sr-only">
@@ -147,9 +198,9 @@ export function BeforePreview({
                 className="shrink-0 overflow-hidden rounded-2xl border-4 border-neutral-700 bg-white shadow-2xl shadow-black/50"
               >
                 <iframe
-                  key={manualReload}
+                  key={frameKey}
                   ref={iframeRef}
-                  src={url}
+                  src={src}
                   title="編集前プレビュー"
                   onLoad={() => {
                     clearLoadTimeout();
@@ -163,9 +214,9 @@ export function BeforePreview({
             </div>
           ) : (
             <iframe
-              key={manualReload}
+              key={frameKey}
               ref={iframeRef}
-              src={url}
+              src={src}
               title="編集前プレビュー"
               onLoad={() => {
                 clearLoadTimeout();

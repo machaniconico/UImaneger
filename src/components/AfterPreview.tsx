@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import type { ProjectInfo } from "../lib/types.ts";
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
+import type { DomDescriptor, ProjectInfo } from "../lib/types.ts";
 import {
   DEFAULT_VIEWPORT,
   resolveViewportDimensions,
@@ -7,6 +7,12 @@ import {
 } from "../lib/viewport.ts";
 import { PreviewOverlay } from "./PreviewOverlay.tsx";
 import { usePreviewBridge } from "./usePreviewBridge.ts";
+import {
+  INITIAL_NAVIGATION,
+  useFramePath,
+  type PreviewNavigation,
+} from "./useFramePath.ts";
+import type { PreviewPeer, ScrollPosition } from "../lib/preview-sync.ts";
 
 export const LOAD_TIMEOUT_MS = 15000;
 
@@ -15,32 +21,79 @@ interface Props {
   /** 編集適用のたびに変えると iframe を強制リロードする */
   reloadKey?: number;
   viewport?: ViewportState;
+  selectMode?: boolean;
+  onSelect?: (d: DomDescriptor) => void;
+  /** iframe 内で Esc により選択モードが取り消された */
+  onCancel?: () => void;
+  /** 選択モード開始時にこのペインへフォーカスを移すか */
+  focusOnSelect?: boolean;
+  /** このペインにフォーカスを置いて選択モードを始める */
+  onRequestSelect?: () => void;
+  /** パスバーからの移動要求 */
+  navigation?: PreviewNavigation;
+  onRouteChange?: (path: string) => void;
+  onScrollChange?: (position: ScrollPosition) => void;
+  /** 同期の指示を受け取る口 */
+  peerRef?: Ref<PreviewPeer>;
 }
 
-/** 右ペイン: 変更後(作業ツリー)。閲覧専用のライブプレビュー。 */
+/** 右ペイン: 変更後(作業ツリー)のライブプレビュー。ここからも要素を選択して続けて編集できる。 */
 export function AfterPreview({
   info,
   reloadKey = 0,
   viewport = DEFAULT_VIEWPORT,
+  selectMode = false,
+  onSelect,
+  onCancel,
+  focusOnSelect = false,
+  onRequestSelect,
+  navigation = INITIAL_NAVIGATION,
+  onRouteChange,
+  onScrollChange,
+  peerRef,
 }: Props) {
   const dims = resolveViewportDimensions(viewport);
   const [manualReload, setManualReload] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [candidate, setCandidate] = useState("");
   const loadTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const url =
     info?.afterProxyPort != null
       ? `http://localhost:${info.afterProxyPort}/`
       : "";
+  const { frameKey, framePath, trackPath } = useFramePath(
+    navigation,
+    `${reloadKey}-${manualReload}-${dims ? "framed" : "full"}`
+  );
+  const src = url ? new URL(framePath, url).href : "";
   const errorMessage = loadFailed
     ? "対象アプリに接続できません — 起動ログを確認してください"
     : null;
   const idleStopped = info?.running === false && !errorMessage;
-  const { iframeRef } = usePreviewBridge({
+  const { iframeRef, navigate, scrollTo } = usePreviewBridge({
     url,
-    selectMode: false,
-    acceptSelect: false,
+    selectMode,
+    acceptSelect: true,
+    onSelect,
+    onCancel,
+    onCandidate: (c) => {
+      // 選択モード開始時は両ペインが初期候補を通知する。二重の読み上げを避けて操作中の側だけ出す
+      if (!focusOnSelect && document.activeElement !== iframeRef.current) return;
+      setCandidate(c.text ? `${c.tag} "${c.text}"` : c.tag);
+    },
+    focusOnSelect,
+    onRoute: (path) => {
+      trackPath(path);
+      onRouteChange?.(path);
+    },
+    onScroll: onScrollChange,
   });
+  useImperativeHandle(peerRef, () => ({ navigate, scrollTo }), [navigate, scrollTo]);
+
+  useEffect(() => {
+    if (!selectMode) setCandidate("");
+  }, [selectMode]);
 
   const clearLoadTimeout = () => {
     if (loadTimeoutRef.current != null) {
@@ -64,7 +117,7 @@ export function AfterPreview({
     }, LOAD_TIMEOUT_MS);
 
     return clearLoadTimeout;
-  }, [url, reloadKey, manualReload, info?.running]);
+  }, [url, reloadKey, manualReload, navigation.nonce, info?.running]);
 
   return (
     <div className="relative flex h-full w-full flex-col bg-white">
@@ -80,6 +133,17 @@ export function AfterPreview({
           {info?.running && <span className="sr-only">稼働中</span>}
           <span>変更後 (ライブ)</span>
         </div>
+        <div className="flex items-center gap-2">
+        {url && info?.running && !selectMode && onRequestSelect && (
+          <button
+            type="button"
+            onClick={onRequestSelect}
+            aria-label="ここから選択(変更後)"
+            className="rounded-md px-2 py-1 text-[10px] text-neutral-400 hover:bg-raised hover:text-neutral-200"
+          >
+            ここから選択
+          </button>
+        )}
         {url && (
           <button
             onClick={() => {
@@ -92,12 +156,24 @@ export function AfterPreview({
             再読込
           </button>
         )}
+        </div>
       </div>
       <div
         className={`relative min-h-0 flex-1 ${
           dims ? "overflow-auto bg-neutral-950 p-4" : ""
         }`}
       >
+        {selectMode && (
+          <div className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded-full bg-accent-600 px-3 py-1 text-xs text-white shadow-lg shadow-accent-950/20">
+            {/* キー操作の案内はフォーカスを置く側だけに出す */}
+            {focusOnSelect
+              ? "選択モード: クリック、または 矢印キーで移動、Enter で選択、Esc で終了"
+              : "選択モード: こちらもクリックで選択できます"}
+          </div>
+        )}
+        <div aria-live="polite" className="sr-only">
+          {candidate}
+        </div>
         {url ? (
           dims ? (
             <div className="flex min-h-full items-start justify-center">
@@ -107,9 +183,9 @@ export function AfterPreview({
                 className="shrink-0 overflow-hidden rounded-2xl border-4 border-neutral-700 bg-white shadow-2xl shadow-black/50"
               >
                 <iframe
-                  key={`${reloadKey}-${manualReload}`}
+                  key={frameKey}
                   ref={iframeRef}
-                  src={url}
+                  src={src}
                   title="変更後プレビュー"
                   onLoad={() => {
                     clearLoadTimeout();
@@ -122,9 +198,9 @@ export function AfterPreview({
             </div>
           ) : (
             <iframe
-              key={`${reloadKey}-${manualReload}`}
+              key={frameKey}
               ref={iframeRef}
-              src={url}
+              src={src}
               title="変更後プレビュー"
               onLoad={() => {
                 clearLoadTimeout();

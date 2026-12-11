@@ -6,6 +6,8 @@
    - payload は後方互換(tag,id,classes,attrs,textSnippet,domPath,source?)を維持し、
      追加情報は vue/svelte/hints の任意フィールドで拡張
    - 親からの CSS プレビュー注入(層C)/選択モード切替を受ける
+   - ルート変化・スクロールを親へ通知し、親からの移動・スクロール指示を適用する
+     (Before/After 同期。送受信は信頼済みの親 origin に限る)
 */
 (function () {
   if (window.__uimInspectorLoaded) return;
@@ -19,6 +21,11 @@
   var resizeObs = null;
   var trustedParentOrigin = null;
   var readySent = false;
+  var lastRoute = null;
+  var scrollReportPending = false;
+  // 親の指示で移動した先の位置。この位置の scroll イベントは親へ返さない(往復防止)
+  var appliedScroll = null;
+  var ROUTE_MAX_CHARS = 2048;
 
   // プレビューを埋め込める親(UI)の origin。プロキシが配信時に JSON 配列で埋め込む
   // (埋め込まれていなければ空 = どの親も信頼しない)。
@@ -37,6 +44,103 @@
   function sendReady() {
     if (readySent) return;
     if (postToParent({ type: "uim:ready" })) readySent = true;
+  }
+
+  function currentRoute() {
+    var l = window.location;
+    return l ? "" + l.pathname + l.search + l.hash : "";
+  }
+
+  // 直前に通知したパスと同じなら送らない(about:blank などパスでないものも除く)
+  function reportRoute() {
+    var path = currentRoute();
+    if (path.charAt(0) !== "/" || path === lastRoute) return;
+    if (postToParent({ type: "uim:route", path: path })) lastRoute = path;
+  }
+
+  function scheduleRouteReport() {
+    setTimeout(reportRoute, 0);
+  }
+
+  function hookHistory(name) {
+    var history = window.history;
+    var original = history && history[name];
+    if (typeof original !== "function") return;
+    history[name] = function () {
+      var result = original.apply(this, arguments);
+      scheduleRouteReport();
+      return result;
+    };
+  }
+
+  // 同じ origin 内のパスだけを受け付ける。`\` と制御文字は URL 解釈で
+  // protocol-relative URL に化けるので拒否する
+  function isSafeRoutePath(path) {
+    return (
+      typeof path === "string" &&
+      path.length <= ROUTE_MAX_CHARS &&
+      path.charAt(0) === "/" &&
+      path.charAt(1) !== "/" &&
+      !/[\u0000-\u001F\u007F\\]/.test(path)
+    );
+  }
+
+  function navigateTo(path) {
+    if (!isSafeRoutePath(path)) return;
+    var url;
+    try {
+      url = new URL(path, window.location.href);
+    } catch (e) {
+      return;
+    }
+    if (url.origin !== window.location.origin) return;
+    var next = url.pathname + url.search + url.hash;
+    // 現在地と同じなら何もしない(往復防止)。到着の通知は親側が受けて止める
+    if (next.charAt(1) === "/" || next === currentRoute()) return;
+    window.location.assign(url.href);
+  }
+
+  function isDocumentScrollTarget(target) {
+    return (
+      !target ||
+      target === window ||
+      target === document ||
+      target === document.documentElement ||
+      target === document.body
+    );
+  }
+
+  // rAF で間引いて、文書全体のスクロール位置だけを通知する
+  function onDocumentScroll(e) {
+    if (!isDocumentScrollTarget(e && e.target) || scrollReportPending) return;
+    scrollReportPending = true;
+    requestAnimationFrame(function () {
+      scrollReportPending = false;
+      var x = Math.max(0, window.scrollX || 0);
+      var y = Math.max(0, window.scrollY || 0);
+      if (appliedScroll) {
+        if (Math.abs(x - appliedScroll.x) <= 1 && Math.abs(y - appliedScroll.y) <= 1) {
+          return;
+        }
+        appliedScroll = null;
+      }
+      postToParent({ type: "uim:scroll", x: x, y: y });
+    });
+  }
+
+  function applyScroll(x, y) {
+    if (typeof x !== "number" || typeof y !== "number") return;
+    if (!isFinite(x) || !isFinite(y)) return;
+    var beforeX = window.scrollX || 0;
+    var beforeY = window.scrollY || 0;
+    // CSS の scroll-behavior: smooth があると途中位置が通知されるので instant を指定する
+    window.scrollTo({ left: x, top: y, behavior: "instant" });
+    var afterX = window.scrollX || 0;
+    var afterY = window.scrollY || 0;
+    // 位置が動かなければ scroll イベントは来ないので記録しない
+    if (afterX !== beforeX || afterY !== beforeY) {
+      appliedScroll = { x: afterX, y: afterY };
+    }
   }
 
   function ensureOverlay() {
@@ -818,6 +922,11 @@
   document.addEventListener("keydown", onKeyDown, true);
   window.addEventListener("scroll", scheduleOverlayFollow, true);
   window.addEventListener("resize", scheduleOverlayFollow);
+  window.addEventListener("scroll", onDocumentScroll, true);
+  window.addEventListener("popstate", scheduleRouteReport);
+  window.addEventListener("hashchange", scheduleRouteReport);
+  hookHistory("pushState");
+  hookHistory("replaceState");
 
   window.addEventListener("message", function (e) {
     if (e.source !== window.parent) return;
@@ -825,9 +934,13 @@
     if (trustedParentOrigin && e.origin !== trustedParentOrigin) return;
     trustedParentOrigin = e.origin;
     sendReady();
+    // 読込直後の現在地を伝える(history を経由しない変化もここで拾う)
+    reportRoute();
     var d = e.data || {};
     if (d.type === "uim:setEnabled") setEnabled(!!d.value);
     else if (d.type === "uim:previewCss") applyPreviewCss(d.css);
+    else if (d.type === "uim:navigate") navigateTo(d.path);
+    else if (d.type === "uim:scrollTo") applyScroll(d.x, d.y);
     else if (d.type === "uim:ping")
       postToParent({ type: "uim:pong" });
   });

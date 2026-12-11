@@ -53,6 +53,14 @@ export interface ProjectInfo {
   previewNote?: string | null;
 }
 
+/** monorepo 内の起動可能なサブアプリ候補 */
+export interface SubApp {
+  name: string;
+  relPath: string;
+  path: string;
+  framework: string;
+}
+
 export interface Candidate {
   file: string;
   line: number;

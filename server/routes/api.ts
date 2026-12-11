@@ -30,7 +30,7 @@ import { resolve, join, relative, isAbsolute, basename, dirname, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { env } from "../lib/env.ts";
 import { buildChildEnv } from "../lib/child-env.ts";
-import { execManaged } from "../lib/runner.ts";
+import { detectMonorepoApps, execManaged } from "../lib/runner.ts";
 import {
   EDIT_MODELS,
   isAllowedEditModel,
@@ -1137,6 +1137,34 @@ api.post("/project/open", async (c) => {
   }
 });
 
+/**
+ * monorepo のサブアプリ候補。ルートに起動 script が無い場合は open が失敗して
+ * セッションが残らないため、現在のプロジェクトではなく指定されたディレクトリを調べる。
+ * 返すのは root の内側の候補だけ(path-policy で検証する)。
+ */
+api.get("/project/subapps", (c) => {
+  const root = c.req.query("root");
+  if (!root?.trim() || root.includes("\0")) {
+    return c.json({ error: "root は空でない文字列である必要があります" }, 400);
+  }
+  const projectRoot = resolve(root);
+  try {
+    if (
+      realpathOrNearest(projectRoot) === null ||
+      !statSync(projectRoot).isDirectory()
+    ) {
+      return c.json({ error: `ディレクトリではありません: ${root}` }, 400);
+    }
+  } catch {
+    return c.json({ error: `パスが存在しません: ${root}` }, 400);
+  }
+  try {
+    return c.json({ root: projectRoot, apps: detectMonorepoApps(projectRoot) });
+  } catch (e) {
+    return serverError(c, e);
+  }
+});
+
 api.post("/project/clone", async (c) => {
   const body = await readJsonBody<{
     repo: string;
@@ -1160,6 +1188,8 @@ api.post("/project/clone", async (c) => {
     return c.json({ error: "対応していないリポジトリURL形式です" }, 400);
   let installError: string | null = null;
   let lockedDest: string | null = null;
+  /** clone(または既存 clone の確認)まで成功した場合の clone 先 */
+  let clonedRoot: string | null = null;
   try {
     const wsDir = resolve(env.workspacesDir);
     await mkdir(wsDir, { recursive: true });
@@ -1243,6 +1273,7 @@ api.post("/project/clone", async (c) => {
         throw new Error(`Clone先のoriginが要求URLと一致しません: workspaces/${basename(dest)}`);
       }
     }
+    clonedRoot = dest;
     // packageManager/lockfileを尊重し、cloneしたコードのlifecycle scriptは実行しない。
     if (existsSync(join(dest, "package.json"))) {
       const packageManager = detectPackageManager(dest);
@@ -1279,17 +1310,21 @@ api.post("/project/clone", async (c) => {
         : { info }
     );
   } catch (e) {
+    // clone 後の起動失敗は、monorepo のサブアプリを選べるように clone 先も返す
+    const cloned = clonedRoot ? { cloneRoot: clonedRoot } : {};
     if (installError) {
       return c.json(
         {
           error: `依存関係のインストールに失敗した可能性があります:\n${installError}\n---\n起動エラー: ${String(
             (e as Error)?.message ?? e
           )}`,
+          ...cloned,
         },
         500
       );
     }
-    return serverError(c, e);
+    if (e instanceof WriteTargetRejectedError) return serverError(c, e);
+    return c.json({ ...serverErrorPayload(c, e), ...cloned }, 500);
   } finally {
     if (lockedDest) cloneLocks.delete(lockedDest);
   }

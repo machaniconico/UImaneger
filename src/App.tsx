@@ -17,6 +17,8 @@ import { Chat } from "./components/Chat.tsx";
 import { GitPanel } from "./components/GitPanel.tsx";
 import { StatusPanel } from "./components/StatusPanel.tsx";
 import { HistoryPanel } from "./components/HistoryPanel.tsx";
+import { INITIAL_NAVIGATION } from "./components/useFramePath.ts";
+import { createPreviewSync, type PaneId, type PreviewPeer } from "./lib/preview-sync.ts";
 
 type MobileTab = "controls" | "before" | "after";
 
@@ -62,7 +64,34 @@ export function App() {
   const startupFailedRef = useRef(false);
   const [loadNonce, setLoadNonce] = useState(0);
   const [selectMode, setSelectMode] = useState(false);
-  const [selected, setSelected] = useState<DomDescriptor | null>(null);
+  // 選択中の要素と、どちらのペインから選んだか(ネイティブ接続からの選択は pane が null)
+  const [selection, setSelection] = useState<{
+    descriptor: DomDescriptor;
+    pane: PaneId | null;
+  } | null>(null);
+  const selected = selection?.descriptor ?? null;
+  // 選択モード開始時にキーボードフォーカスを置くペイン
+  const [selectFocusPane, setSelectFocusPane] = useState<PaneId>("before");
+  // パスバーの状態はプロジェクト(root)ごと。root が変われば "/" に戻る
+  const [route, setRoute] = useState({
+    root: undefined as string | undefined,
+    navigation: INITIAL_NAVIGATION,
+    currentPath: "/",
+  });
+  const activeRoute =
+    route.root === info?.root
+      ? route
+      : { root: info?.root, navigation: INITIAL_NAVIGATION, currentPath: "/" };
+  const [syncEnabled, setSyncEnabled] = useState(true);
+  const syncEnabledRef = useRef(syncEnabled);
+  syncEnabledRef.current = syncEnabled;
+  const beforePeerRef = useRef<PreviewPeer>(null);
+  const afterPeerRef = useRef<PreviewPeer>(null);
+  const [previewSync] = useState(() =>
+    createPreviewSync((pane) =>
+      pane === "before" ? beforePeerRef.current : afterPeerRef.current
+    )
+  );
   const [reloadKey, setReloadKey] = useState(0);
   const [viewport, setViewport] = useState<ViewportState>(DEFAULT_VIEWPORT);
   const [mobileTab, setMobileTab] = useState<MobileTab>("controls");
@@ -287,13 +316,15 @@ export function App() {
   }, [loadNonce]);
 
   useEffect(() => {
-    setSelected(null);
+    setSelection(null);
     setSelectMode(false);
+    setSelectFocusPane("before");
+    previewSync.reset();
     setViewport(recommendedViewportForPlatform(info?.platform));
   }, [info?.root]);
 
   useEffect(() => {
-    if (selectMode) setMobileTab("before");
+    if (selectMode) setMobileTab(selectFocusPane);
   }, [selectMode]);
 
   // 編集適用・undo 時に右(After)を更新するための合図 (US-005 が dispatch)。
@@ -330,10 +361,40 @@ export function App() {
   return () => window.removeEventListener("uim:applied", onApplied);
   }, []);
 
-  function onSelect(d: DomDescriptor) {
-    setSelected(d);
+  function onSelect(d: DomDescriptor, pane: PaneId | null) {
+    setSelection({ descriptor: d, pane });
     setSelectMode(false);
     setMobileTab("controls");
+  }
+
+  function startSelect(pane: PaneId) {
+    setSelectFocusPane(pane);
+    setSelectMode(true);
+  }
+
+  function handleSetSelectMode(next: boolean) {
+    // 続けて編集するときは、直前に選んだペインから始める
+    if (next) startSelect(selection?.pane ?? "before");
+    else setSelectMode(false);
+  }
+
+  function handleNavigate(path: string) {
+    previewSync.expect(path);
+    setRoute({
+      root: info?.root,
+      navigation: { path, nonce: activeRoute.navigation.nonce + 1 },
+      currentPath: path,
+    });
+  }
+
+  function handleRouteChange(pane: PaneId, path: string) {
+    previewSync.route(pane, path, syncEnabledRef.current);
+    const root = info?.root;
+    setRoute((prev) =>
+      prev.root === root
+        ? { ...prev, currentPath: path }
+        : { root, navigation: INITIAL_NAVIGATION, currentPath: path }
+    );
   }
 
   async function handleConnectStream(params: {
@@ -400,7 +461,7 @@ export function App() {
           onError={handleProjectError}
           onWarning={setWarning}
           selectMode={selectMode}
-          setSelectMode={setSelectMode}
+          setSelectMode={handleSetSelectMode}
         />
         {error && (
           <div
@@ -439,10 +500,11 @@ export function App() {
             clearDraftNonce={stopGen}
             projectBusy={busy}
             selected={selected}
+            selectedFrom={selection?.pane}
             hasKey={hasKey}
             selectionModeActive={selectMode}
             onDeselect={() => {
-              setSelected(null);
+              setSelection(null);
               setSelectMode(false);
             }}
           />
@@ -465,13 +527,18 @@ export function App() {
           streamStatus={streamStatus}
           onConnectStream={handleConnectStream}
           onDisconnectStream={handleDisconnectStream}
+          path={activeRoute.currentPath}
+          onNavigate={handleNavigate}
+          navigationDisabled={info?.afterProxyPort == null && info?.beforeProxyPort == null}
+          syncEnabled={syncEnabled}
+          onSyncChange={setSyncEnabled}
         />
         {streamStatus.connected ? (
           <div className="min-h-0 flex-1">
             <StreamPreview
               label={streamStatus.label ?? streamStatus.kind ?? "native"}
               selectMode={selectMode}
-              onSelect={onSelect}
+              onSelect={(d) => onSelect(d, null)}
               onDisconnect={handleDisconnectStream}
             />
           </div>
@@ -487,9 +554,17 @@ export function App() {
               key={info?.root ?? "none"}
               info={info}
               selectMode={selectMode}
-              onSelect={onSelect}
+              onSelect={(d) => onSelect(d, "before")}
               onCancel={() => setSelectMode(false)}
               viewport={viewport}
+              focusOnSelect={selectFocusPane === "before"}
+              onRequestSelect={() => startSelect("before")}
+              navigation={activeRoute.navigation}
+              onRouteChange={(path) => handleRouteChange("before", path)}
+              onScrollChange={(pos) =>
+                previewSync.scroll("before", pos, syncEnabledRef.current)
+              }
+              peerRef={beforePeerRef}
             />
           </main>
 
@@ -504,6 +579,17 @@ export function App() {
               info={info}
               reloadKey={reloadKey}
               viewport={viewport}
+              selectMode={selectMode}
+              onSelect={(d) => onSelect(d, "after")}
+              onCancel={() => setSelectMode(false)}
+              focusOnSelect={selectFocusPane === "after"}
+              onRequestSelect={() => startSelect("after")}
+              navigation={activeRoute.navigation}
+              onRouteChange={(path) => handleRouteChange("after", path)}
+              onScrollChange={(pos) =>
+                previewSync.scroll("after", pos, syncEnabledRef.current)
+              }
+              peerRef={afterPeerRef}
             />
           </section>
         </div>

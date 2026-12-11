@@ -46,6 +46,7 @@ describe.skipIf(process.platform === "win32")("POST /api/project/clone resources
       `#!/bin/sh
 for a in "$@"; do dest="$a"; done
 mkdir -p "$dest/.git"
+[ -n "$FAKE_GIT_MONOREPO" ] && mkdir -p "$dest/apps/web" && echo "<h1>web</h1>" > "$dest/apps/web/index.html"
 sleep \${FAKE_GIT_SLEEP:-0}
 [ -n "$FAKE_GIT_OK" ] && exit 0
 echo "fatal: simulated failure" >&2
@@ -62,6 +63,7 @@ exit 128
     rmSync(bin, { recursive: true, force: true });
     delete process.env.FAKE_GIT_SLEEP;
     delete process.env.FAKE_GIT_OK;
+    delete process.env.FAKE_GIT_MONOREPO;
   });
 
   const post = () =>
@@ -84,6 +86,29 @@ exit 128
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatch(/^repo-[0-9a-f]{10}$/);
     expect(existsSync(join(ws, entries[0], ".git"))).toBe(true);
+  });
+
+  it("clone 後の起動失敗は clone 先を返し、そこからサブアプリ候補を取得できる", async () => {
+    process.env.FAKE_GIT_OK = "1";
+    process.env.FAKE_GIT_MONOREPO = "1";
+
+    const res = await post();
+
+    expect(res.status).toBe(500);
+    const body = (await res.json()) as { error: string; cloneRoot: string };
+    expect(body.error).toBeTruthy();
+    expect(body.cloneRoot).toBe(join(ws, readdirSync(ws)[0]));
+    const subApps = await app.request(
+      `/api/project/subapps?root=${encodeURIComponent(body.cloneRoot)}`
+    );
+    expect(
+      ((await subApps.json()) as { apps: { relPath: string }[] }).apps.map((a) => a.relPath)
+    ).toEqual(["apps/web"]);
+  });
+
+  it("clone 自体の失敗では clone 先を返さない", async () => {
+    const res = await post();
+    expect(await res.json()).not.toHaveProperty("cloneRoot");
   });
 
   it("同じ dest への並行 clone は片方が 409", async () => {

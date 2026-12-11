@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   VIEWPORT_PRESETS,
   resolveViewportDimensions,
@@ -6,6 +6,7 @@ import {
   type ViewportState,
 } from "../lib/viewport.ts";
 import type { TargetPlatform } from "../lib/types.ts";
+import { normalizePreviewPath } from "../lib/preview-path.ts";
 
 export interface StreamTargetInfo {
   connected: boolean;
@@ -24,6 +25,14 @@ interface Props {
     serial?: string;
   }) => Promise<void>;
   onDisconnectStream?: () => Promise<void>;
+  /** プレビューの現在のパス */
+  path?: string;
+  /** パスバーから移動する。未指定ならパスバーを出さない */
+  onNavigate?: (path: string) => void;
+  /** プレビューが無い間はパスバーを無効化する */
+  navigationDisabled?: boolean;
+  syncEnabled?: boolean;
+  onSyncChange?: (next: boolean) => void;
 }
 
 const PLATFORM_BADGE: Record<TargetPlatform, { label: string; className: string }> = {
@@ -40,6 +49,11 @@ export function ViewportToolbar({
   streamStatus,
   onConnectStream,
   onDisconnectStream,
+  path = "/",
+  onNavigate,
+  navigationDisabled = false,
+  syncEnabled = true,
+  onSyncChange,
 }: Props) {
   const dims = resolveViewportDimensions(value);
   const badge = platform ? PLATFORM_BADGE[platform] : null;
@@ -49,6 +63,30 @@ export function ViewportToolbar({
   const [serial, setSerial] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState("");
+
+  const [pathDraft, setPathDraft] = useState(path);
+  const [pathError, setPathError] = useState("");
+  const pathInputFocused = useRef(false);
+
+  // プレビュー内の移動を入力欄へ反映する。入力中は上書きしない
+  useEffect(() => {
+    if (pathInputFocused.current) return;
+    setPathDraft(path);
+    setPathError("");
+  }, [path]);
+
+  function handleNavigate(e: React.FormEvent) {
+    e.preventDefault();
+    if (!onNavigate || navigationDisabled) return;
+    const result = normalizePreviewPath(pathDraft);
+    if (result.error) {
+      setPathError(result.error);
+      return;
+    }
+    setPathError("");
+    setPathDraft(result.path);
+    onNavigate(result.path);
+  }
 
   async function handleConnect(e: React.FormEvent) {
     e.preventDefault();
@@ -154,6 +192,76 @@ export function ViewportToolbar({
           </div>
         )}
       </div>
+
+      {onNavigate && !streamStatus?.connected && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <form onSubmit={handleNavigate} className="flex min-w-[200px] flex-1 items-center gap-1.5">
+            <label htmlFor="uim-preview-path" className="shrink-0 text-[10px] text-neutral-400">
+              ルートパス
+            </label>
+            <input
+              id="uim-preview-path"
+              type="text"
+              value={pathDraft}
+              onChange={(e) => {
+                setPathDraft(e.target.value);
+                setPathError("");
+              }}
+              onFocus={() => {
+                pathInputFocused.current = true;
+              }}
+              onBlur={() => {
+                pathInputFocused.current = false;
+              }}
+              onKeyDown={(e) => {
+                // IME 変換の確定 Enter では移動しない
+                if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) {
+                  e.preventDefault();
+                } else if (e.key === "Escape") {
+                  setPathDraft(path);
+                  setPathError("");
+                }
+              }}
+              disabled={navigationDisabled}
+              placeholder="例: /settings"
+              autoComplete="off"
+              spellCheck={false}
+              aria-invalid={pathError ? true : undefined}
+              aria-describedby={pathError ? "uim-preview-path-error" : undefined}
+              className="min-w-0 flex-1 rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 font-mono text-[11px] text-neutral-200 placeholder:text-neutral-500 focus:border-accent-500 focus:outline-none focus:ring-1 focus:ring-accent-500/40 disabled:opacity-50 aria-invalid:border-red-700"
+            />
+            <button
+              type="submit"
+              disabled={navigationDisabled}
+              className="shrink-0 rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-[10px] text-neutral-300 hover:bg-raised hover:text-white disabled:opacity-50"
+            >
+              移動
+            </button>
+          </form>
+          {onSyncChange && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={syncEnabled}
+              aria-label="Before↔After 同期"
+              title="移動とスクロールを編集前と変更後で揃えます"
+              onClick={() => onSyncChange(!syncEnabled)}
+              className={`shrink-0 rounded-md border px-2 py-0.5 text-[10px] ${
+                syncEnabled
+                  ? "border-accent-500 bg-accent-600 text-white hover:bg-accent-500"
+                  : "border-neutral-700 bg-neutral-900 text-neutral-400 hover:bg-raised hover:text-white"
+              }`}
+            >
+              Before↔After 同期 {syncEnabled ? "ON" : "OFF"}
+            </button>
+          )}
+          {pathError && (
+            <span id="uim-preview-path-error" role="alert" className="w-full text-[11px] text-red-400">
+              {pathError}
+            </span>
+          )}
+        </div>
+      )}
 
       {drawerOpen && !streamStatus?.connected && (
         <form
