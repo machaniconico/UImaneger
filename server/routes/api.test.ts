@@ -56,6 +56,7 @@ const claudeMock = vi.hoisted(() => {
 
 const fsPromisesMock = vi.hoisted(() => ({
   actual: null as any,
+  open: vi.fn(),
   readFile: vi.fn(),
   writeFile: vi.fn(),
   mkdir: vi.fn(),
@@ -79,6 +80,9 @@ vi.mock("../lib/claude.ts", async () => {
 vi.mock("node:fs/promises", async () => {
   const actual = await vi.importActual<any>("node:fs/promises");
   fsPromisesMock.actual = actual;
+  fsPromisesMock.open.mockImplementation((...args: any[]) =>
+    actual.open(...args)
+  );
   fsPromisesMock.readFile.mockImplementation((...args: any[]) =>
     actual.readFile(...args)
   );
@@ -96,6 +100,7 @@ vi.mock("node:fs/promises", async () => {
   );
   return {
     ...actual,
+    open: fsPromisesMock.open,
     readFile: fsPromisesMock.readFile,
     writeFile: fsPromisesMock.writeFile,
     mkdir: fsPromisesMock.mkdir,
@@ -251,11 +256,15 @@ async function requestProposal(proposed = editedContent): Promise<ProposalBody> 
 
 function resetFsPromiseMocks(): void {
   const actual = fsPromisesMock.actual;
+  fsPromisesMock.open.mockReset();
   fsPromisesMock.readFile.mockReset();
   fsPromisesMock.writeFile.mockReset();
   fsPromisesMock.mkdir.mockReset();
   fsPromisesMock.rename.mockReset();
   fsPromisesMock.unlink.mockReset();
+  fsPromisesMock.open.mockImplementation((...args: any[]) =>
+    actual.open(...args)
+  );
   fsPromisesMock.readFile.mockImplementation((...args: any[]) =>
     actual.readFile(...args)
   );
@@ -1856,15 +1865,16 @@ describe("edit proposal API", () => {
     const firstProposal = await requestProposal(firstContent);
     const secondProposal = await requestProposal(secondContent);
 
-    const actualReadFile = fsPromisesMock.actual.readFile;
+    const actualOpen = fsPromisesMock.actual.open;
     const actualWriteFile = fsPromisesMock.actual.writeFile;
     const firstWriteStarted = deferred();
     const releaseFirstWrite = deferred();
     let blockedWrite = false;
     let targetReads = 0;
-    fsPromisesMock.readFile.mockImplementation(async (...args: any[]) => {
+    // 適用時の読み込みは open(O_NONBLOCK) + fstat + fd 読みなので、open の回数で読み込みを数える
+    fsPromisesMock.open.mockImplementation(async (...args: any[]) => {
       if (String(args[0]) === filePath) targetReads++;
-      return actualReadFile(...args);
+      return actualOpen(...args);
     });
     fsPromisesMock.writeFile.mockImplementation(async (...args: any[]) => {
       if (
@@ -2029,19 +2039,29 @@ describe("edit proposal API", () => {
 
   it("aborts apply when the project changes after reading the file", async () => {
     const proposal = await requestProposal();
-    const actualReadFile = fsPromisesMock.actual.readFile;
+    const actualOpen = fsPromisesMock.actual.open;
     const readStarted = deferred();
     const releaseRead = deferred();
     let delayed = false;
-    fsPromisesMock.readFile.mockImplementation(async (...args: any[]) => {
+    // 読み込み(open した fd)を済ませた直後で止め、その間にプロジェクトを切り替える
+    fsPromisesMock.open.mockImplementation(async (...args: any[]) => {
       if (!delayed && String(args[0]) === filePath) {
         delayed = true;
-        const result = await actualReadFile(...args);
-        readStarted.resolve();
-        await releaseRead.promise;
-        return result;
+        const handle = await actualOpen(...args);
+        const actualRead = handle.read.bind(handle);
+        let reading = false;
+        handle.read = async (...readArgs: any[]) => {
+          const result = await actualRead(...readArgs);
+          if (!reading && result.bytesRead === 0) {
+            reading = true;
+            readStarted.resolve();
+            await releaseRead.promise;
+          }
+          return result;
+        };
+        return handle;
       }
-      return actualReadFile(...args);
+      return actualOpen(...args);
     });
 
     const oldRoot = root;
@@ -2225,19 +2245,29 @@ describe("edit proposal API", () => {
   it("aborts undo when the project changes after reading the file", async () => {
     const proposal = await requestProposal();
     await postJson("/api/edit/apply", { proposalId: proposal.proposalId });
-    const actualReadFile = fsPromisesMock.actual.readFile;
+    const actualOpen = fsPromisesMock.actual.open;
     const readStarted = deferred();
     const releaseRead = deferred();
     let delayed = false;
-    fsPromisesMock.readFile.mockImplementation(async (...args: any[]) => {
+    // 読み込み(open した fd)を済ませた直後で止め、その間にプロジェクトを切り替える
+    fsPromisesMock.open.mockImplementation(async (...args: any[]) => {
       if (!delayed && String(args[0]) === filePath) {
         delayed = true;
-        const result = await actualReadFile(...args);
-        readStarted.resolve();
-        await releaseRead.promise;
-        return result;
+        const handle = await actualOpen(...args);
+        const actualRead = handle.read.bind(handle);
+        let reading = false;
+        handle.read = async (...readArgs: any[]) => {
+          const result = await actualRead(...readArgs);
+          if (!reading && result.bytesRead === 0) {
+            reading = true;
+            readStarted.resolve();
+            await releaseRead.promise;
+          }
+          return result;
+        };
+        return handle;
       }
-      return actualReadFile(...args);
+      return actualOpen(...args);
     });
 
     const oldRoot = root;
@@ -2409,9 +2439,18 @@ describe("edit proposal API", () => {
     process.env.ANTHROPIC_API_KEY = "sk-ant-test-secret";
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      // ディレクトリを候補にすると読み込みで EISDIR になり、500 とエラーログ 1 行になる。
+      // 読み込みが EISDIR で失敗すると(open した fd の read が失敗する想定)、500 とエラーログ 1 行になる。
+      fsPromisesMock.open.mockImplementation(async (...args: any[]) => {
+        if (String(args[0]) === filePath) {
+          throw Object.assign(
+            new Error(`EISDIR: illegal operation on a directory, read '${filePath}'`),
+            { code: "EISDIR", errno: -21, syscall: "read", path: filePath }
+          );
+        }
+        return fsPromisesMock.actual.open(...args);
+      });
       const { res, body } = await postJson<{ error: string }>("/api/edit/candidate", {
-        file: dirname(filePath),
+        file: filePath,
         instruction: "Change the button label.",
       });
 
@@ -2859,10 +2898,10 @@ describe("internal error details", () => {
   it.each(["/api/edit", "/api/edit/stream"] as const)(
     "%s returns a classified message instead of the absolute path on EACCES",
     async (route) => {
-      fsPromisesMock.readFile.mockImplementation(async (...args: any[]) => {
-        // 提案生成のバイト読み (encoding 指定なし) だけを失敗させる。resolver の utf8 読みは通す
-        if (String(args[0]) === filePath && args.length === 1) throw eacces(filePath);
-        return fsPromisesMock.actual.readFile(...args);
+      fsPromisesMock.open.mockImplementation(async (...args: any[]) => {
+        // 提案生成のバイト読み (open + fstat + fd 読み) だけを失敗させる。resolver の utf8 読みは通す
+        if (String(args[0]) === filePath) throw eacces(filePath);
+        return fsPromisesMock.actual.open(...args);
       });
       const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       try {

@@ -17,6 +17,12 @@ export function hasKey(): boolean {
   return Boolean(env.anthropicKey);
 }
 
+/** Vision 入力として添付できる画像(base64 本文のみ。`data:` 接頭辞は含めない)。 */
+export interface ImageAttachment {
+  mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  data: string;
+}
+
 export interface CompleteOpts {
   model?: string;
   system?: string;
@@ -24,6 +30,38 @@ export interface CompleteOpts {
   allowTruncated?: boolean;
   /** 中断シグナル。発火したら SDK のストリームを abort する。 */
   signal?: AbortSignal;
+  /** 参考画像・スクリーンショット。ある場合は image ブロック + text ブロックで送る。 */
+  images?: ImageAttachment[];
+}
+
+/**
+ * user メッセージの content を組む。画像が無ければ従来どおり文字列、
+ * あれば image ブロック(添付順)の後ろに text ブロックを置く。
+ */
+export function buildUserContent(
+  prompt: string,
+  images?: ImageAttachment[]
+):
+  | string
+  | Array<
+      | {
+          type: "image";
+          source: { type: "base64"; media_type: ImageAttachment["mediaType"]; data: string };
+        }
+      | { type: "text"; text: string }
+    > {
+  if (!images || images.length === 0) return prompt;
+  return [
+    ...images.map((image) => ({
+      type: "image" as const,
+      source: {
+        type: "base64" as const,
+        media_type: image.mediaType,
+        data: image.data,
+      },
+    })),
+    { type: "text" as const, text: prompt },
+  ];
 }
 
 const TRUNCATED_MESSAGE =
@@ -66,7 +104,7 @@ export async function complete(
       model: opts.model || env.editModel,
       max_tokens: opts.maxTokens ?? 8000,
       system: opts.system,
-      messages: [{ role: "user", content: prompt }],
+      messages: [{ role: "user", content: buildUserContent(prompt, opts.images) }],
     },
     ...(signal ? [{ signal }] : [])
   );
@@ -87,7 +125,7 @@ export async function streamComplete(
       model: opts.model || env.editModel,
       max_tokens: opts.maxTokens ?? 64000,
       system: opts.system,
-      messages: [{ role: "user", content: prompt }],
+      messages: [{ role: "user", content: buildUserContent(prompt, opts.images) }],
       ...(opts.adaptive ? { thinking: { type: "adaptive" as const } } : {}),
     },
     ...(signal ? [{ signal }] : [])

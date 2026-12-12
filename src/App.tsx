@@ -503,6 +503,7 @@ export function App() {
             selectedFrom={selection?.pane}
             hasKey={hasKey}
             selectionModeActive={selectMode}
+            streamConnected={streamStatus.connected}
             onDeselect={() => {
               setSelection(null);
               setSelectMode(false);

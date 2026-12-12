@@ -3,6 +3,7 @@ import type {
   DomDescriptor,
   EditProposal,
   HistoryEntry,
+  ImageAttachment,
   ProjectInfo,
   SubApp,
 } from "./types.ts";
@@ -207,11 +208,22 @@ export interface StatusResp {
 }
 
 export interface EditStreamBody {
-  descriptor: DomDescriptor;
+  /** 要素選択モード。targetFiles とは同時に指定できない */
+  descriptor?: DomDescriptor;
+  /** ファイル直接指定モード(project root 相対・1〜5 件) */
+  targetFiles?: string[];
+  images?: ImageAttachment[];
   instruction: string;
   previousProposalId?: string;
   model?: string;
   expectedRoot?: string;
+}
+
+export interface ProjectFilesResp {
+  ok: boolean;
+  files: string[];
+  /** 上限(500 件)で打ち切った */
+  truncated: boolean;
 }
 
 export interface EditModel {
@@ -435,7 +447,8 @@ export const api = {
     instruction: string,
     model?: string,
     signal?: AbortSignal,
-    expectedRoot?: string
+    expectedRoot?: string,
+    images?: ImageAttachment[]
   ) =>
     post<EditProposal>(
       "/api/edit/candidate",
@@ -446,15 +459,28 @@ export const api = {
         instruction,
         ...(model ? { model } : {}),
         ...(expectedRoot ? { expectedRoot } : {}),
+        ...(images?.length ? { images } : {}),
       },
       { signal, timeoutMs: STREAM_IDLE_TIMEOUT_MS }
     ),
+  /** 直接ファイル指定ピッカー用: 編集可能ファイルの相対パス一覧(query は部分一致で絞り込み)。 */
+  projectFiles: (query = "", expectedRoot?: string): Promise<ProjectFilesResp> => {
+    const params = new URLSearchParams();
+    if (query) params.set("q", query);
+    if (expectedRoot) params.set("expectedRoot", expectedRoot);
+    const qs = params.toString();
+    return get<ProjectFilesResp>(
+      `/api/project/files${qs ? `?${qs}` : ""}`,
+      STATUS_TIMEOUT_MS
+    );
+  },
   /** 提案を適用(実書き込み)。 */
   applyEdit: (proposalId: string, expectedRoot?: string) =>
     post<{
       ok: boolean;
       file?: string;
       relFile?: string;
+      relFiles?: string[];
       error?: string;
       undoDepth?: number;
     }>("/api/edit/apply", {
@@ -470,6 +496,7 @@ export const api = {
     post<{
       ok: boolean;
       relFile?: string;
+      relFiles?: string[];
       error?: string;
       undoDepth?: number;
       redoDepth?: number;
@@ -488,6 +515,7 @@ export const api = {
     post<{
       ok: boolean;
       relFile?: string;
+      relFiles?: string[];
       error?: string;
       undoDepth?: number;
       redoDepth?: number;

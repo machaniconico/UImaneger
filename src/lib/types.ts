@@ -67,6 +67,18 @@ export interface Candidate {
   preview: string;
 }
 
+/** Vision 入力として送る画像(base64 本文のみ。`data:` 接頭辞なし)。 */
+export interface ImageAttachment {
+  mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  data: string;
+}
+
+/** 複数ファイル提案の 1 ファイル分(file は project root 相対パス)。 */
+export interface EditProposalFile {
+  file: string;
+  diff: string;
+}
+
 /** /api/edit が返す提案 (適用はまだ) */
 export interface EditProposal {
   ok: boolean;
@@ -76,9 +88,12 @@ export interface EditProposal {
   relFile?: string;
   line?: number;
   confidence?: "high" | "medium" | "low";
+  /** 複数ファイル提案では全ファイルの diff を連結したもの(代表互換フィールド) */
   diff?: string;
   summary?: string;
   candidates?: Candidate[];
+  /** 複数ファイル(targetFiles 2〜5 件)の提案のときだけ付く */
+  files?: EditProposalFile[];
 }
 
 export interface HistoryEntry {
@@ -86,6 +101,8 @@ export interface HistoryEntry {
   relFile: string;
   summary?: string;
   instruction?: string;
+  /** 複数ファイル適用のときの全ファイル(relFile は「先頭 ほかN件」) */
+  relFiles?: string[];
   appliedAt: string;
   kind: "apply" | "undo" | "redo";
 }

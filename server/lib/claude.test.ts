@@ -1,6 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { env } from "./env.ts";
 import {
+  buildUserContent,
   complete,
   getClient,
   hasKey,
@@ -372,5 +373,97 @@ describe("complete abort", () => {
     controller.abort();
     await expect(complete("p", { signal: controller.signal })).rejects.toThrow();
     expect(anthropicMock.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("Vision(画像添付)", () => {
+  const png = { mediaType: "image/png" as const, data: "iVBORw0KGgo=" };
+  const jpeg = { mediaType: "image/jpeg" as const, data: "/9j/4AAQ" };
+
+  function mockStream(): void {
+    const on = vi.fn();
+    const finalMessage = vi.fn(async () =>
+      message([{ type: "text", text: "ok" }], "end_turn")
+    );
+    anthropicMock.stream.mockReturnValue({ on, finalMessage });
+  }
+
+  it("buildUserContent は画像なしなら文字列のまま返す", () => {
+    expect(buildUserContent("prompt")).toBe("prompt");
+    expect(buildUserContent("prompt", [])).toBe("prompt");
+  });
+
+  it("buildUserContent は image ブロック(添付順)の後ろに text ブロックを置く", () => {
+    expect(buildUserContent("prompt", [png, jpeg])).toEqual([
+      {
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: png.data },
+      },
+      {
+        type: "image",
+        source: { type: "base64", media_type: "image/jpeg", data: jpeg.data },
+      },
+      { type: "text", text: "prompt" },
+    ]);
+  });
+
+  it("complete は画像を image + text ブロックとして messages.create へ送る", async () => {
+    anthropicMock.create.mockResolvedValue(
+      message([{ type: "text", text: "ok" }], "end_turn")
+    );
+
+    await complete("prompt", { images: [png] });
+
+    expect(anthropicMock.create).toHaveBeenCalledWith({
+      model: env.editModel,
+      max_tokens: 8000,
+      system: undefined,
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: png.data },
+            },
+            { type: "text", text: "prompt" },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("streamComplete も画像を image + text ブロックとして送る", async () => {
+    mockStream();
+
+    await streamComplete("prompt", { images: [jpeg, png] });
+
+    const request = anthropicMock.stream.mock.calls[0][0];
+    expect(request.messages).toEqual([
+      {
+        role: "user",
+        content: [
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/jpeg", data: jpeg.data },
+          },
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/png", data: png.data },
+          },
+          { type: "text", text: "prompt" },
+        ],
+      },
+    ]);
+  });
+
+  it("images が空配列でも従来どおり文字列 content で送る", async () => {
+    mockStream();
+
+    await streamComplete("prompt", { images: [] });
+
+    expect(anthropicMock.stream.mock.calls[0][0].messages).toEqual([
+      { role: "user", content: "prompt" },
+    ]);
   });
 });

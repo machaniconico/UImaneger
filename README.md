@@ -8,6 +8,8 @@
 - 左に操作、中央に編集前、右に変更後を表示
 - 要素選択からソース候補を検索し、Claude API で変更案を生成
 - 差分の承認、却下、undo
+- 参考画像・スクリーンショットの添付(最大 3 枚・各 1 MiB・合計 1.5 MiB、PNG / JPEG / WebP / GIF。ファイル選択・ペースト・ドロップ、ストリームプレビュー接続中は現在画面の取得も可)
+- 要素を選ばずにファイルを直接指定して編集(最大 5 ファイル)。複数ファイルの変更はタブで確認し、一括で承認・却下・undo・redo
 - npm、pnpm、Yarn、Bun のプロジェクト宣言または lockfile を尊重
 - IPv4/IPv6 ループバック、WebSocket/HMR、UTF-8 HTML ストリーミングに対応
 
@@ -83,7 +85,7 @@ Clone URL は HTTPS、SSH URL、scp-like `git@host:path` のみ受け付けま�
 - Clone したプロジェクトの install では lifecycle script と pnpm の `.pnpmfile.cjs` を無効化します。ただし Yarn 2 以降の `yarnPath`・plugin は install 時に読み込まれ、clone 後は検出した開発サーバも自動起動するため、そのプロジェクトのコードが現在ユーザー権限で実行されます。信頼できるリポジトリだけを開いてください。
 - `.git`・`node_modules`・隠しファイル(先頭が `.` の名前。`.env` を含む)は編集の対象外です(symlink 経由も含め 403)。Static モードの配信でも返しません。
 - プレビューを iframe に埋め込めるのは UI の origin だけです(開発時は `UIM_CLIENT_PORT`、本番は `UIM_SERVER_PORT`)。
-- 編集時は対象ファイル全体、指示、DOM の補助情報が Anthropic API へ送信されます。秘密、個人情報、契約上送信できないコードを対象にしないでください。
+- 編集時は対象ファイル全体、指示、DOM の補助情報、添付した画像が Anthropic API へ送信されます。秘密、個人情報、契約上送信できないコードを対象にしないでください。
 - 想定する脅威、対策、受容したリスクは [THREAT_MODEL.md](./compliance/THREAT_MODEL.md) にまとめています。脆弱性の報告方法は [SECURITY.md](./SECURITY.md) を参照してください。
 - `UIM_HOST` による LAN 公開はサポート対象外です。ループバック以外(`0.0.0.0` など)を指定すると、`UIM_ALLOW_REMOTE=1` を併せて設定しない限り起動を拒否します。許可した場合も認証なしの API がネットワークに出るため、認証やTLSなしで外部公開しないでください。
 
