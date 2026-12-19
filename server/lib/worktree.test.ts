@@ -988,3 +988,61 @@ describe("prepareBefore / cleanup", () => {
     }
   });
 });
+
+it.each([
+  ["AC-3A-46 resync_rolls_back_to_previous_head_when_checkout_fails", false],
+  ["resync returns BEFORE_UNAVAILABLE if the Before top disappears", true],
+] as const)("%s", async (_, missingTop) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "uim-source-")));
+  const dir = mkdtempSync(join(tmpdir(), "uim-before-"));
+  const previous = "a".repeat(40);
+  const next = "b".repeat(40);
+  const execFile = vi.fn((
+    cmd: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; timeout: number; windowsHide: boolean },
+    callback: (err: Error | null, stdout: string, stderr: string) => void
+  ) => {
+    if (args[0] === "checkout" && args.includes(next)) return callback(new Error("failed"), "", "");
+    if (missingTop && options.cwd === dir && args.includes("--show-toplevel")) {
+      return callback(null, join(dir, "missing"), "");
+    }
+    const out = args.includes("--absolute-git-dir") ? root : args.includes("--show-toplevel") ? options.cwd :
+      args[0] === "rev-parse" ? options.cwd === dir ? previous : next : "";
+    callback(null, out, "");
+  });
+  try {
+    writeFileSync(join(dir, ".uim-worktree-source"), root);
+    writeFileSync(join(dir, ".git"), "gitdir: " + root);
+    writeFileSync(join(root, "gitdir"), join(dir, ".git"));
+    vi.resetModules();
+    vi.doMock("node:child_process", async importOriginal => ({
+      ...await importOriginal<typeof import("node:child_process")>(), execFile,
+    }));
+    const { resyncBeforeWorktree } = await import("./worktree.ts");
+    const result = resyncBeforeWorktree({
+      mode: "worktree", worktreeAdded: true, root, worktreeRoot: dir, dir,
+    });
+    if (missingTop) {
+      await expect(result).rejects.toMatchObject({ status: 409, code: "BEFORE_UNAVAILABLE" });
+      expect(execFile.mock.calls.some(([, args]) => args[0] === "checkout")).toBe(false);
+      return;
+    }
+    await expect(result).rejects.toThrow("checkout failed");
+    expect(execFile.mock.calls.find(([, args]) => args[0] === "ls-files")?.[1])
+      .toEqual(expect.arrayContaining(["--others", "--exclude-standard", "-z"]));
+    const checkouts = execFile.mock.calls.filter(([, args]) => args[0] === "checkout");
+    expect(checkouts.map(([, args, opts]) => [opts.cwd, args])).toEqual(
+      [next, previous].map(sha => [dir, ["checkout", "--detach", "--force", sha]])
+    );
+    for (const [cmd, , opts] of execFile.mock.calls) {
+      expect(cmd).toBe("git");
+      expect(opts.env.GIT_TERMINAL_PROMPT).toBe("0");
+      expect(opts.timeout).toBeGreaterThan(0);
+      expect(opts.windowsHide).toBe(true);
+    }
+  } finally {
+    vi.doUnmock("node:child_process");
+    vi.resetModules();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});

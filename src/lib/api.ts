@@ -1,5 +1,6 @@
 import type {
   Candidate,
+  GitEntry, GitDiff, GitResyncResult,
   DomDescriptor,
   EditProposal,
   HistoryEntry,
@@ -403,6 +404,9 @@ async function readEditStream(
 
 export interface GitStatusResp {
   changes: string[];
+  entries?: GitEntry[];
+  head?: string | null;
+  beforeHead?: string | null;
 }
 
 export const api = {
@@ -506,6 +510,14 @@ export const api = {
     ),
   gitStatus: (): Promise<GitStatusResp> =>
     get<GitStatusResp>("/api/git/status"),
+  gitDiff: (file: string, expectedRoot: string) =>
+    get<GitDiff>(`/api/git/diff?${new URLSearchParams({ file, expectedRoot })}`),
+  gitDiscard: (file: string, expectedRoot: string) =>
+    post<{ ok: true; file: string; action: "deleted" | "restored" }>(
+      "/api/git/discard", { file, expectedRoot, confirm: true }
+    ),
+  gitResyncBefore: (expectedRoot: string) =>
+    post<GitResyncResult>("/api/git/resync-before", { expectedRoot }),
   gitCommit: (message: string, expectedRoot?: string) =>
     post<{ ok: boolean }>("/api/git/commit", {
       message,

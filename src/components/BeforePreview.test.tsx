@@ -24,6 +24,17 @@ describe("BeforePreview", () => {
     vi.useRealTimers();
   });
 
+  it("AC-3A-58 before_preview_remounts_iframe_when_reload_key_changes", () => {
+    const props = { info: runningInfo, selectMode: false, onSelect: vi.fn() };
+    const { rerender } = render(<BeforePreview {...props} reloadKey={1} />);
+    const frame = screen.getByTitle("編集前プレビュー");
+    fireEvent.load(frame);
+    expect(screen.queryByText("起動中...")).toBeNull();
+    rerender(<BeforePreview {...props} reloadKey={2} />);
+    expect(screen.getByTitle("編集前プレビュー")).not.toBe(frame);
+    expect(screen.getByRole("status").textContent).toContain("起動中...");
+  });
+
   it("iframe の load まで起動中 overlay を表示する", () => {
     render(
       <BeforePreview info={runningInfo} selectMode={false} onSelect={() => {}} />

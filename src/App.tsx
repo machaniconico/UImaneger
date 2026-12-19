@@ -92,6 +92,7 @@ export function App() {
       pane === "before" ? beforePeerRef.current : afterPeerRef.current
     )
   );
+  const [beforeReloadKey, setBeforeReloadKey] = useState(0);
   const [reloadKey, setReloadKey] = useState(0);
   const [viewport, setViewport] = useState<ViewportState>(DEFAULT_VIEWPORT);
   const [mobileTab, setMobileTab] = useState<MobileTab>("controls");
@@ -510,7 +511,15 @@ export function App() {
             }}
           />
         </div>
-        <GitPanel info={info} projectBusy={busy} />
+        <GitPanel
+          info={info}
+          projectBusy={busy}
+          onBeforeResynced={(next) => {
+            if (busyRef.current || next.root !== info?.root) return;
+            setBeforeReloadKey((key) => key + 1);
+            if (JSON.stringify(next) !== JSON.stringify(info)) handleInfo(next);
+          }}
+        />
         <HistoryPanel root={info?.root} />
         <StatusPanel status={status} offline={offline} />
       </aside>
@@ -552,6 +561,7 @@ export function App() {
             } min-w-0 flex-1 border-r border-neutral-800 md:flex`}
           >
             <BeforePreview
+              reloadKey={beforeReloadKey}
               key={info?.root ?? "none"}
               info={info}
               selectMode={selectMode}

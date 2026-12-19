@@ -109,3 +109,25 @@ export interface HistoryEntry {
 
 /** 後方互換: 旧 EditResult を EditProposal の別名に */
 export type EditResult = EditProposal;
+
+export interface GitEntry {
+  code: string;
+  path: string;
+  origPath?: string;
+  protected: boolean;
+}
+
+export interface GitDiff {
+  ok: true;
+  file: string;
+  kind: "modified" | "added" | "deleted" | "untracked" | "unchanged";
+  binary: boolean;
+  tooLarge: boolean;
+  truncated: boolean;
+  diff: string;
+}
+
+export type GitResyncResult = { ok: true; info: ProjectInfo } & (
+  | { mode: "worktree"; resynced: true; changed: boolean; head: string; previousHead: string }
+  | { mode: "snapshot" | "none"; resynced: false; reason: "unsupported-mode" }
+);

@@ -1,7 +1,7 @@
 import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
-interface Props {
+type Props = {
   diff: string;
   relFile?: string;
   /** 複数ファイル提案。2 件以上ならファイルごとのタブで表示し、承認/却下は全ファイル一括。 */
@@ -10,9 +10,10 @@ interface Props {
   busy?: boolean;
   expanded?: boolean;
   onExpand?: () => void;
-  onApply: () => void;
-  onReject: () => void;
-}
+} & (
+  | { readOnly: true; onApply?: never; onReject?: never }
+  | { readOnly?: boolean; onApply: () => void; onReject: () => void }
+);
 
 export const DIFF_LINE_LIMIT = 400;
 
@@ -58,6 +59,7 @@ export const DiffView = memo(function DiffView({
   busy,
   expanded,
   onExpand,
+  readOnly = false,
   onApply,
   onReject,
 }: Props) {
@@ -167,6 +169,7 @@ export const DiffView = memo(function DiffView({
           )}
           <button
             type="button"
+            disabled={readOnly && busy}
             onClick={copyDiff}
             className="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-0.5 text-neutral-300 transition-colors duration-150 hover:border-neutral-600 hover:bg-neutral-700"
           >
@@ -266,18 +269,19 @@ export const DiffView = memo(function DiffView({
         <>
           <button
             type="button"
+            disabled={readOnly && busy}
             onClick={handleExpand}
             className="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs text-neutral-300 hover:border-neutral-600 hover:bg-neutral-700"
           >
             残り {hidden} 行を表示
           </button>
-          <p id={hiddenNoticeId} className="text-[11px] text-amber-300">
+          {!readOnly && <p id={hiddenNoticeId} className="text-[11px] text-amber-300">
             未表示の {hidden} 行を含め、全 {totalLines} 行の差分が適用されます。
-          </p>
+          </p>}
         </>
       )}
 
-      <div className="flex gap-2">
+      {!readOnly && <div className="flex gap-2">
         <button
           onClick={onApply}
           disabled={busy}
@@ -297,7 +301,7 @@ export const DiffView = memo(function DiffView({
         >
           {isMulti ? "すべて却下" : "却下"}
         </button>
-      </div>
+      </div>}
     </div>
   );
 });

@@ -20,6 +20,8 @@ import {
   lstatSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
+  renameSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -27,7 +29,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve, relative, isAbsolute, sep } from "node:path";
+import { dirname, basename, join, resolve, relative, isAbsolute, sep } from "node:path";
+import { GitRequestError } from "./git-error.ts";
 import { buildChildEnv } from "./child-env.ts";
 
 export type GitMode = "worktree" | "snapshot" | "none";
@@ -163,7 +166,7 @@ function runGitAsync(
           if (child) activeGitChildren.delete(child);
           resolveResult({
             ok: !error,
-            out: (stdout ?? "").trim(),
+            out: args.includes("-z") ? stdout : (stdout ?? "").trim(),
             err: (stderr ?? (error ? error.message : "")).trim(),
           });
         }
@@ -607,3 +610,105 @@ export function sweepStaleBeforeDirs(): void {
 
 /** 受入基準が要求する短名エイリアス。cleanupBefore と等価。 */
 export const cleanup = cleanupBefore;
+
+/** checkout --force が無視対象外の未追跡ファイルを上書きする場合は中止する。 */
+async function checkCheckoutCollisions(dir: string, sha: string, links: Map<string, string>) {
+  const others = await runGitAsync(dir, ["ls-files", "--others", "--exclude-standard", "-z"]);
+  if (!others.ok) throw new Error("Cannot list Before files");
+  if (!others.out) return;
+  const tree = await runGitAsync(dir, ["ls-tree", "-r", "-z", "--name-only", sha]);
+  if (!tree.ok) throw new Error("Cannot read target tree");
+  const tracked = new Set(tree.out.split("\0").filter(Boolean));
+  const parents = new Set<string>();
+  function ancestors(path: string) {
+    const parts = path.split("/");
+    return parts.slice(1).map((_, i) => parts.slice(0, i + 1).join("/"));
+  }
+  for (const path of tracked) for (const parent of ancestors(path)) parents.add(parent);
+  for (const path of others.out.split("\0")) {
+    if (links.has(join(dir, path))) continue;
+    if (tracked.has(path) || parents.has(path) || ancestors(path).some(p => tracked.has(p))) {
+      throw new GitRequestError(409, "BEFORE_UNAVAILABLE", "編集前の未追跡ファイルと競合します。");
+    }
+  }
+}
+
+export async function resyncBeforeWorktree(handle: BeforeHandle) {
+  const { root, worktreeRoot: dir } = handle;
+  const unavailable = new GitRequestError(409, "BEFORE_UNAVAILABLE", "編集前の作業ツリーを確認できません。");
+  // 検査中や checkout 後に Before が消えた場合も、Git コマンドの失敗と区別する。
+  function inspect<T>(read: () => T): T {
+    try {
+      return read();
+    } catch {
+      throw unavailable;
+    }
+  }
+  const real = (path: string) => inspect(() => realpathSync.native(path));
+  const statAt = (path: string) => inspect(() => lstatSync(path, { throwIfNoEntry: false }));
+  const linkTarget = (path: string) => inspect(() => resolve(dirname(path), readlinkSync(path)));
+  if (!dir || dirname(dir) !== resolve(tmpdir()) || !basename(dir).startsWith("uim-before-") ||
+      !statAt(dir)?.isDirectory() ||
+      !statAt(join(dir, WORKTREE_SOURCE_MARKER))?.isFile() ||
+      !statAt(join(dir, ".git"))?.isFile()) throw unavailable;
+  const top = await runGitAsync(root, ["rev-parse", "--show-toplevel"]);
+  if (!top.ok) throw new GitRequestError(409, "NOT_GIT_REPO", "Git 管理外です。");
+  const source = resolve(top.out);
+  const offset = relative(real(source), real(root));
+  if (readWorktreeSourceMarker(dir) !== source || join(dir, offset) !== handle.dir) throw unavailable;
+  const beforeTop = await runGitAsync(dir, ["rev-parse", "--show-toplevel"]);
+  if (!beforeTop.ok || real(beforeTop.out) !== real(dir)) throw unavailable;
+  // .git が元リポジトリ本体や別の worktree を指す場合には書き込まない。
+  const admin = await runGitAsync(dir, ["rev-parse", "--absolute-git-dir"]);
+  if (!admin.ok) throw unavailable;
+  const backlink = inspect(() => readFileSync(join(admin.out, "gitdir"), "utf8").trimEnd());
+  if (real(backlink) !== real(join(dir, ".git"))) throw unavailable;
+  const previous = await runGitAsync(dir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (!previous.ok) throw unavailable;
+  const next = await runGitAsync(root, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (!next.ok) throw new GitRequestError(409, "NO_HEAD", "HEAD がありません。");
+  const head = next.out;
+  const previousHead = previous.out;
+  if (offset) {
+    const tree = await runGitAsync(root, ["cat-file", "-t", head + ":" + offset.split(sep).join("/")]);
+    if (!tree.ok || tree.out !== "tree") {
+      throw new GitRequestError(409, "BEFORE_PATH_MISSING", "HEAD にプロジェクトのディレクトリがありません。");
+    }
+  }
+  const links = new Map<string, string>();
+  for (const [src, dst] of [[source, dir], [root, handle.dir]]) {
+    for (const name of LINKED_DEPENDENCY_DIRS) {
+      const path = join(dst, name);
+      if (statAt(path)?.isSymbolicLink() &&
+          linkTarget(path) === join(src, name)) links.set(path, join(src, name));
+    }
+  }
+  await checkCheckoutCollisions(dir, head, links);
+  // 新たに tracked になった依存ディレクトリは checkout がリンクを置換する。
+  // Before に展開されたコピーだけを退避し、共有元には書き込まない。
+  const restoreLinks = () => {
+    if (real(handle.dir) !== join(real(dir), offset) ||
+        !statAt(handle.dir)?.isDirectory()) throw unavailable;
+    for (const [path, target] of links) {
+      const stat = statAt(path);
+      if (!stat || stat.isSymbolicLink() && linkTarget(path) === target) continue;
+      const temp = mkdtempSync(join(dir, ".uim-deps-"));
+      renameSync(path, join(temp, "checkout"));
+      rmSync(temp, { recursive: true, force: true });
+    }
+    linkDependencyDirs(source, dir);
+    if (offset) linkDependencyDirs(root, handle.dir);
+    for (const [path, target] of links) {
+      if (!statAt(path)?.isSymbolicLink() || linkTarget(path) !== target) throw unavailable;
+    }
+  };
+  const checkout = (sha: string) => runGitAsync(dir, ["checkout", "--detach", "--force", sha]);
+  try {
+    if (!(await checkout(head)).ok) throw new Error("Before checkout failed");
+    restoreLinks();
+  } catch (error) {
+    if ((await checkout(previousHead)).ok) restoreLinks();
+    throw error;
+  }
+  return { head, previousHead, changed: previousHead !== head };
+}

@@ -1,4 +1,5 @@
-import { basename } from "node:path";
+import { GitRequestError } from "./git-error.ts";
+import { basename, resolve } from "node:path";
 import {
   startTarget,
   findFreePort,
@@ -10,6 +11,7 @@ import {
 import { startProxy, type ProxyHandle } from "./proxy.ts";
 import {
   prepareBefore,
+  resyncBeforeWorktree,
   cleanupBefore,
   type BeforeHandle,
   type GitMode,
@@ -26,6 +28,8 @@ interface Session {
   overrideCommand: string | null;
   /** before 配信ディレクトリ(worktree/snapshot/none) */
   before: BeforeHandle | null;
+  /** 再同期専用。初回起動を取り消してもプロジェクト自体は再起動できる。 */
+  resyncState: "pending" | "cancelled" | "initialized";
   /** 編集前スナップショット配信 dev server */
   targetBefore: RunningTarget | null;
   /** 変更後(実作業ツリー)配信 dev server */
@@ -96,6 +100,7 @@ async function _openProject(
     runCommand: formatRunCommand(plan),
     overrideCommand: override?.command ?? null,
     before: null,
+    resyncState: "pending",
     targetBefore: null,
     targetAfter: null,
     proxyBefore: null,
@@ -137,6 +142,7 @@ async function _startProject(): Promise<ProjectInfo> {
     };
   }
   session.before = before;
+  session.resyncState = "initialized";
   session.gitMode = before.mode;
   const beforeDir = before.dir;
   const sameDirAsAfter = beforeDir === session.root;
@@ -272,6 +278,7 @@ async function _stopProject(): Promise<void> {
     session.before = null;
     await cleanupBefore(before);
   }
+  if (session.resyncState === "pending") session.resyncState = "cancelled";
   session.gitMode = null;
   session.beforeError = null;
 }
@@ -352,4 +359,22 @@ export function openAndStart(
 
 export function getLogs(): string[] {
   return session?.targetAfter?.logs ?? [];
+}
+
+export function resyncBefore(expectedRoot: string) {
+  return withLock(async () => {
+    if (!session || session.resyncState === "cancelled") {
+      throw new GitRequestError(400, "PROJECT_NOT_OPEN", "プロジェクト未オープン");
+    }
+    if (resolve(session.root) !== resolve(expectedRoot)) {
+      throw new GitRequestError(409, "ROOT_MISMATCH", "プロジェクトが切り替わっています。");
+    }
+    const before = session.before;
+    if (!before) throw new GitRequestError(409, "BEFORE_NOT_RUNNING", "編集前プレビューが起動していません。");
+    if (before.mode !== "worktree") {
+      return { ok: true, mode: before.mode, resynced: false, reason: "unsupported-mode", info: getInfo()! };
+    }
+    const result = await resyncBeforeWorktree(before);
+    return { ok: true, mode: before.mode, resynced: true, ...result, info: getInfo()! };
+  });
 }

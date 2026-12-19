@@ -91,6 +91,13 @@ React の `_debugSource`、Vue/Svelte の private runtime property は存在す�
 - file 単位 lock と proposal 単位 in-flight guard で二重適用を防ぐ。
 - atomic rename 後に undo entry を最大 50 件保持する。
 
+## Git パネル
+
+- `GET /api/git/status` は従来の `changes` に加え、プロジェクト相対の `entries`（XY、パス、リネーム元、保護フラグ）、`head`、`beforeHead` を返す。
+- `GET /api/git/diff?file=...` は HEAD と作業ツリーの unified diff を返す。`expectedRoot` は任意。バイナリ、不正 UTF-8、片側が 2 MiB を超える場合は内容を返さない。出力は 512 KiB までで、行単位で切り詰める。
+- `POST /api/git/discard` は `file`、`expectedRoot`、`confirm: true` を必須とする。履歴ロック内で 1 ファイルだけを HEAD に復元し、HEAD にない新規ファイルなら index からも作業ツリーからも削除する。履歴への記録と undo は行わない。マージなどの進行中は 409 を返す。
+- `POST /api/git/resync-before` は `expectedRoot` を必須とする。ライフサイクルロック内で一時 worktree を detached HEAD に更新し、編集前の iframe だけを再生成する。snapshot と none では変更せず `resynced: false` を返す。
+
 ## Clone And Dependencies
 
 許可する remote は HTTPS、SSH、scp-like `git@host:path` です。平文の Git protocol、`file:`、Git ext transport、option-like input は拒否します。Clone は depth 1、非対話、120 秒 timeout で実行し、URL fingerprint を directory 名へ含めます。既存 directory は `.git` と origin 一致を確認します。

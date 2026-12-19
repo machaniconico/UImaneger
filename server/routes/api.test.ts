@@ -34,6 +34,7 @@ import {
   withFileLock,
   decodeGitStatusLine,
 } from "./api.ts";
+import * as pathPolicy from "../lib/path-policy.ts";
 import * as state from "../lib/state.ts";
 import { openProject, stopProject } from "../lib/state.ts";
 import { env } from "../lib/env.ts";
@@ -377,6 +378,13 @@ describe("project security helpers", () => {
     expect(isSafeGitRepoUrl("file::/tmp/repo")).toBe(false);
     expect(isSafeGitRepoUrl("-c protocol.ext.allow=always")).toBe(false);
     expect(isSafeGitRepoUrl("")).toBe(false);
+  });
+
+  it("requires an explicit Host for runCommand and ignores the command alias", async () => {
+    const missingHost = await postJson("/api/project/open", { path: "", runCommand: "echo test" });
+    expect(missingHost.res.status).toBe(403);
+    const alias = await postJson("/api/project/open", { path: "", command: "echo test" });
+    expect(alias.res.status).toBe(400);
   });
 
   it("accepts runCommand only from local Host values", () => {
@@ -2224,6 +2232,32 @@ describe("edit proposal API", () => {
       ]);
   });
 
+  it("§9-U3 rejects stale undo after Git discard and preserves HEAD", async () => {
+    filePath = join(root, "a.txt");
+    writeFileSync(filePath, "committed");
+    expect(initGitRepo(root)).toBe(true);
+
+    // 適用前の未コミット内容と HEAD を区別し、誤った書き戻しも検出する。
+    writeFileSync(filePath, originalContent);
+    const { proposalId } = await requestProposal();
+    const applied = await postJson("/api/edit/apply", { proposalId });
+    expect(applied.res.status).toBe(200);
+    expect(readFileSync(filePath, "utf8")).toBe(editedContent);
+
+    const discarded = await postJson("/api/git/discard", {
+      file: "a.txt",
+      expectedRoot: root,
+      confirm: true,
+    });
+    expect(discarded.res.status).toBe(200);
+    expect(readFileSync(filePath, "utf8")).toBe("committed");
+
+    const undo = await postJson("/api/edit/undo", {});
+    expect(undo.res.status).toBe(409);
+    expect(undo.body.error).toBe("適用後にファイルが変更されているため取り消せません。");
+    expect(readFileSync(filePath, "utf8")).toBe("committed");
+  });
+
   it("refuses to undo while the same proposal is already in flight", async () => {
     const proposal = await requestProposal();
     await postJson("/api/edit/apply", { proposalId: proposal.proposalId });
@@ -2723,6 +2757,54 @@ describe("git API", () => {
     );
     expect(String(runGit(["status", "--porcelain"]).stdout).trim()).toBe("");
   }, 15_000);
+
+  it.each([
+    ["が.txt", "か\u3099.txt"],
+    ["Case.txt", "case.txt"],
+  ])("accepts a realpath spelling variant of %s for diff and discard", async (file, diskName) => {
+    expect(initGitRepo(root)).toBe(true);
+    const path = join(root, file);
+    writeFileSync(path, "new content\n");
+    // Linux でも macOS / Windows の実体パス表記を再現する。
+    const original = pathPolicy.realpathOrNearest;
+    const spy = vi.spyOn(pathPolicy, "realpathOrNearest").mockImplementation(
+      abs => abs === path ? join(root, diskName) : original(abs)
+    );
+    try {
+      const diff = await getJson("/api/git/diff?" + new URLSearchParams({ file }));
+      expect(diff.res.status).toBe(200);
+      expect(diff.body.diff).toContain("+new content");
+      const discard = await postJson("/api/git/discard", { file, expectedRoot: root, confirm: true });
+      expect(discard.res.status).toBe(200);
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("rejects protected paths before trying to resolve an invalid descendant", async () => {
+    writeFileSync(join(root, ".hidden"), "file");
+    const result = await getJson("/api/git/diff?file=.hidden/child");
+    expect(result.res.status).toBe(403);
+    expect(result.body.code).toBe("PROTECTED_PATH");
+  });
+
+  it("keeps changes when expanded untracked entries exceed maxBuffer", async () => {
+    expect(initGitRepo(root)).toBe(true);
+    mkdirSync(join(root, "generated"));
+    for (let i = 0; i < 40; i++) writeFileSync(join(root, "generated", i + ".txt"), "");
+    const limit = __limits.gitMaxBuffer;
+    try {
+      __limits.gitMaxBuffer = 256;
+      const result = await getJson("/api/git/status");
+      expect(result.res.status).toBe(200);
+      expect(result.body.changes).toContain("?? generated/");
+      expect(result.body.head).toMatch(/^[a-f0-9]{40}$/);
+      expect(result.body.entries).toBeUndefined();
+    } finally {
+      __limits.gitMaxBuffer = limit;
+    }
+  });
 
   it("returns non-ASCII filenames without octal escaping in /api/git/status", async (ctx) => {
     if (!gitAvailable() || !initGitRepo(root)) {

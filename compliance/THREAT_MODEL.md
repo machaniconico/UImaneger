@@ -39,6 +39,8 @@ UImaneger は **ローカル単一ユーザー** 向けのツールです。利�
 | T13 | プレビュー内のスクリプトが source ヒントを偽装し、`.git`・`.env`・`node_modules` の内容を Claude に送らせる、または書き換えさせる(`.git` への書き込みは、このツール自身が実行する git によってコード実行に昇格する) | `server/lib/path-policy.ts` が root 相対パスを字面と realpath の両方で見て、`.git`・`node_modules`・先頭ドットのセグメントを大小文字無視で拒否する(403)。edit 系(candidate・source ヒント)の全経路と、apply・undo・redo の実行時に判定する。任意パス読み書き API は削除した(404、証跡 AC-6-1〜3)。root 内の非保護ファイルの読み取りは編集機能として残る: candidate はその内容を Claude に送り、提案差分には元の行が含まれる。層 A は保護パスを指すヒントを無視して層 B に進む | `tests/acceptance/protected-paths.test.ts`、`tests/acceptance/files-api-removed.test.ts` |
 | T14 | 親リポジトリのサブディレクトリを開いた時に、範囲外の変更やステージ済みの変更までコミットする | root がリポジトリのサブディレクトリなら、git の status・add・ステージ判定・commit すべてに pathspec `-- .`(cwd=root)を付ける。root がリポジトリ直下なら pathspec を付けない(マージ完了コミットを妨げないため)。サブディレクトリでマージ・cherry-pick・revert・rebase の途中なら、`git add` より前に 409 で止める | `tests/acceptance/git-scope.test.ts` |
 | T15 | 別ポートの localhost ページがプレビューを iframe に埋め込み、inspector の選択結果を受け取る | CSP `frame-ancestors` を `'self'` と UI の origin(dev は clientPort、production は serverPort)だけにする。inspector は配信時に埋め込まれた同じ origin の一覧と完全一致した親だけを信頼し、最初に信頼した origin に固定する。`/__uim/inspector.js` は `cache-control: no-store` | `tests/acceptance/preview-parent-origin.test.ts`、`server/inspector-client.test.ts` |
+| T16 | パス指定やプロジェクト切替の競合で別ファイルを読み取り、破棄する | diff と discard は root 相対の通常ファイルに限定し、保護パスと symlink を拒否する。Git にはリテラルの pathspec を渡す。discard は確認と expectedRoot を必須とし、履歴ロック内で再検証する。削除直前にも実体を照合する | `tests/acceptance/git-phase3a.test.ts` |
+| T17 | 編集前の最新化で作業ツリーやキャッシュを上書きする | 一時ディレクトリ、マーカーと Git ルートを確認し、未追跡ファイルとの衝突を検出する。checkout は Before 側に限定し、共有依存リンクを復元する | `tests/acceptance/git-phase3a.test.ts`、`server/lib/worktree.test.ts` |
 
 ## 受容したリスク(非目標)
 

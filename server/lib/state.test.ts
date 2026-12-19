@@ -224,6 +224,15 @@ describe("S3 — ライフサイクル直列化 (promise-chain mutex)", () => {
     expect(getInfo()?.afterProxyPort).toBeNull();
   });
 
+  it("起動前に stopProject しても同じプロジェクトを起動できる", async () => {
+    await openProject(root);
+    await stopProject();
+    expect(getRoot()).toBe(root);
+    expect(getInfo()?.running).toBe(false);
+    expect((await startProject()).running).toBe(true);
+    expect(startTargetMock).toHaveBeenCalledTimes(1);
+  });
+
   it("2並行 startProject は直列化され target/proxy は単一セット(2本目は短絡)", async () => {
     await openProject(root);
     expect(startTargetMock).not.toHaveBeenCalled();

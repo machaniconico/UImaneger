@@ -16,6 +16,7 @@ import {
 import type { PreviewPeer, ScrollPosition } from "../lib/preview-sync.ts";
 
 interface Props {
+  reloadKey?: number;
   info: ProjectInfo | null;
   selectMode: boolean;
   onSelect: (d: DomDescriptor) => void;
@@ -37,6 +38,7 @@ interface Props {
 /** 中央ペイン: 編集前(HEAD)。 */
 export function BeforePreview({
   info,
+  reloadKey = 0,
   selectMode,
   onSelect,
   onCancel,
@@ -60,7 +62,7 @@ export function BeforePreview({
   const [loadFailed, setLoadFailed] = useState(false);
   const { frameKey, framePath, trackPath } = useFramePath(
     navigation,
-    `${manualReload}-${dims ? "framed" : "full"}`
+    `${reloadKey}-${manualReload}-${dims ? "framed" : "full"}`
   );
   const src = url ? new URL(framePath, url).href : "";
   const beforeError = info?.beforeError || null;
@@ -115,7 +117,7 @@ export function BeforePreview({
     }, LOAD_TIMEOUT_MS);
 
     return clearLoadTimeout;
-  }, [url, manualReload, navigation.nonce, info?.running]);
+  }, [url, reloadKey, manualReload, navigation.nonce, info?.running]);
 
   return (
     <div className="relative flex h-full w-full flex-col bg-white">

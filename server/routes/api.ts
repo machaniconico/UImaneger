@@ -1,4 +1,5 @@
 import { isLoopbackBindHost } from "../lib/bind-host.ts";
+import { GitRequestError } from "../lib/git-error.ts";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -29,7 +30,7 @@ import {
   type Dir,
   type Dirent,
 } from "node:fs";
-import { resolve, join, relative, isAbsolute, basename, dirname, sep } from "node:path";
+import { resolve, join, relative, isAbsolute, basename, dirname, sep, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { env } from "../lib/env.ts";
 import { buildChildEnv } from "../lib/child-env.ts";
@@ -74,6 +75,7 @@ import {
   getRoot,
   getLogs,
   getBefore,
+  resyncBefore,
   openAndStart,
   startProject,
   stopProject,
@@ -301,7 +303,7 @@ const HISTORY_MAX = 100;
 // メモリ上ストア(proposal・undo/redo・history)の合計バイト上限。超えたら古いものから捨てる。
 const STORE_MAX_BYTES = 64 * 1024 * 1024;
 // テスト用に上限を差し替えられるようにする(本番は既定値のまま)。
-export const __limits = { storeMaxBytes: STORE_MAX_BYTES };
+export const __limits = { storeMaxBytes: STORE_MAX_BYTES, gitDiffMaxOutputBytes: 512 * 1024, gitMaxBuffer: 8 * 1024 * 1024 };
 
 const proposalStore = new Map<string, ProposalEntry>();
 const undoStack: UndoEntry[] = [];
@@ -316,11 +318,11 @@ const fileLocks = new Map<string, Promise<void>>();
 let historyLock = Promise.resolve();
 // テスト/検証用途にストアを公開 (本番はプロセス内メモリ)
 export const __stores = {
-  proposalStore,
-  undoStack,
-  redoStack,
-  inFlight,
-  historyLog,
+  get proposalStore() { ensureStoresForCurrentRoot(); return proposalStore; },
+  get undoStack() { ensureStoresForCurrentRoot(); return undoStack; },
+  get redoStack() { ensureStoresForCurrentRoot(); return redoStack; },
+  get inFlight() { ensureStoresForCurrentRoot(); return inFlight; },
+  get historyLog() { ensureStoresForCurrentRoot(); return historyLog; },
 };
 let storesRoot: string | null = null;
 let projectEpoch = 0;
@@ -412,7 +414,11 @@ export function redactLocalPaths(
   });
 }
 
-function serverError(c: Context, e: unknown, relFile?: string) {
+function serverError(c: Context, e: unknown, relFile?: string, code?: "INTERNAL") {
+  if (code) {
+    serverErrorPayload(c, e, relFile);
+    return c.json({ code, error: "Git 操作に失敗しました。" }, 500);
+  }
   if (e instanceof WriteTargetRejectedError) return c.json({ error: e.message }, 403);
   return c.json(serverErrorPayload(c, e, relFile), 500);
 }
@@ -1389,7 +1395,7 @@ async function switchProject(path: string, command: string | undefined) {
  */
 function rejectDuringSwitch(c: Context): Response | null {
   if (pendingSwitches === 0) return null;
-  return c.json({ error: "プロジェクトを切り替え中です。切替の完了後にやり直してください。" }, 409);
+  return c.json({ code: "SWITCHING", error: "プロジェクトを切り替え中です。切替の完了後にやり直してください。" }, 409);
 }
 
 api.post("/project/open", async (c) => {
@@ -3571,6 +3577,233 @@ function parseGitStatusLines(stdout: Buffer): string[] {
   return changes;
 }
 
+async function gitBytes(root: string, ...args: string[]) {
+  const { stdout } = await pExecFile("git", ["--no-optional-locks", "--literal-pathspecs", ...args], {
+    cwd: root, env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
+    timeout: GIT_OPERATION_TIMEOUT_MS, windowsHide: true,
+    encoding: "buffer", maxBuffer: __limits.gitMaxBuffer,
+  });
+  return stdout;
+}
+
+async function gitHead(root: string) {
+  try {
+    return (await gitBytes(root, "rev-parse", "--verify", "HEAD^{commit}")).toString().trim();
+  } catch {
+    return null;
+  }
+}
+
+async function gitEntries(root: string, pathspec: readonly string[]) {
+  const top = (await gitBytes(root, "rev-parse", "--show-toplevel")).toString().replace(/\r?\n$/, "");
+  const data = await gitBytes(root, "status", "--porcelain=v1", "-z", "-uall", ...pathspec);
+  const records = data.toString("latin1").split("\0");
+  const base = realpathSync.native(root);
+  // 不正 UTF-8 を置換文字に変換すると別の実在ファイルを指し得る。
+  const relativePath = (raw: string) => {
+    const bytes = Buffer.from(raw, "latin1");
+    const path = bytes.toString();
+    return bytes.equals(Buffer.from(path)) ? portableRelative(base, resolve(top, path)) : null;
+  };
+  const entries = [];
+  for (let i = 0; i < records.length && records[i]; i++) {
+    const code = records[i].slice(0, 2);
+    const path = relativePath(records[i].slice(3));
+    const origPath = /[RC]/.test(code) ? relativePath(records[++i]) ?? undefined : undefined;
+    if (!path || path.startsWith("../") || isAbsolute(path)) continue;
+    entries.push({ code, path, origPath, protected: isProtectedPath(root, resolve(root, path)) });
+  }
+  return entries;
+}
+
+function validateGitFile(file: unknown): asserts file is string {
+  if (typeof file !== "string" || !file || file.length > 4096 || /[\0\r\n]/.test(file) ||
+      isAbsolute(file) || /^(?:[a-z]:|\\\\)/i.test(file) || normalize(file) === "." || normalize(file) === "." + sep) {
+    throw new GitRequestError(400, "INVALID_FILE", "相対ファイル名を指定してください。");
+  }
+}
+
+function validateGitRoot(expected: unknown): asserts expected is string {
+  if (typeof expected !== "string" || !expected.trim()) {
+    throw new GitRequestError(400, "INVALID_EXPECTED_ROOT", "プロジェクトのルートを指定してください。");
+  }
+}
+
+function gitRoot(expected?: string, entryRoot?: string | null) {
+  const root = getRoot();
+  if (!root || !existsSync(root)) {
+    throw new GitRequestError(400, "PROJECT_NOT_OPEN", "プロジェクト未オープン");
+  }
+  if (checkExpectedRoot(root, expected, entryRoot) || (entryRoot !== undefined && entryRoot !== root)) {
+    throw new GitRequestError(409, "ROOT_MISMATCH", EXPECTED_ROOT_MISMATCH_ERROR);
+  }
+  return root;
+}
+
+function gitTarget(root: string, file: string) {
+  const abs = resolve(root, file);
+  const rel = portableRelative(root, abs);
+  const outside = new GitRequestError(403, "OUT_OF_ROOT", "プロジェクト外のパスです。");
+  if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) throw outside;
+  if (isProtectedPath(root, abs)) throw new GitRequestError(403, "PROTECTED_PATH", PROTECTED_PATH_ERROR);
+  const real = realpathOrNearest(abs);
+  if (!real) throw outside;
+  const base = realpathSync.native(root);
+  const actual = portableRelative(base, real);
+  if (actual === ".." || actual.startsWith("../") || isAbsolute(actual)) throw outside;
+  // realpath は正規化や大小文字で表記が変わる。リンクは各要素自体で判定する。
+  let current = root;
+  let stat;
+  for (const part of rel.split("/")) {
+    current = join(current, part);
+    stat = lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) break; // 親ごと削除された tracked ファイル
+    if (stat.isSymbolicLink()) {
+      throw new GitRequestError(403, "SYMLINK_REJECTED", "シンボリックリンクは操作できません。");
+    }
+  }
+  return { abs, rel, real, stat };
+}
+
+async function classifyGitFile(root: string, file: string, discard: boolean) {
+  const target = gitTarget(root, file);
+  const { rel, stat } = target;
+  const head = await gitHead(root);
+  if (!head) {
+    if (!(await gitBytes(root, "rev-parse", "--is-inside-work-tree").catch(() => null))) {
+      throw new GitRequestError(409, "NOT_GIT_REPO", "Git 管理外です。");
+    }
+    throw new GitRequestError(409, "NO_HEAD", "HEAD がありません。");
+  }
+  if (discard && await gitOperationInProgress(root)) {
+    throw new GitRequestError(409, "GIT_OPERATION_IN_PROGRESS", "マージなどの Git 操作を完了してください。");
+  }
+  const pathspec = ["--", "./" + rel];
+  const nonRegular = new GitRequestError(400, "NOT_REGULAR_FILE", NOT_REGULAR_FILE_ERROR);
+  if (stat && !stat.isFile()) throw nonRegular;
+  const tree = (await gitBytes(root, "ls-tree", "-lz", head, ...pathspec)).toString();
+  const blob = /^100(?:644|755) blob ([a-f0-9]+) +(\d+)\t/.exec(tree);
+  if (tree && !blob) throw nonRegular;
+  const index = (await gitBytes(root, "ls-files", "-z", ...pathspec)).toString();
+  // ディレクトリの一括復元や index からの一括削除を防止する。
+  if (index && index.split("\0").some(path => path && path !== rel)) throw nonRegular;
+  // tracked の差分には status を使わず、内容の取得前にサイズを判定する。
+  const needsStatus = discard || (!blob && !index);
+  const changed = needsStatus &&
+    (await gitBytes(root, "status", "--porcelain=v1", "-z", "-uall", ...pathspec)).length > 0;
+  if (!blob && !index && (!stat || (!changed && !discard))) {
+    throw new GitRequestError(404, "FILE_NOT_FOUND", "ファイルが見つかりません。");
+  }
+  if (discard && !changed) throw new GitRequestError(409, "NO_CHANGES", "破棄できる変更がありません。");
+  return { ...target, head, blob, index, pathspec };
+}
+
+async function gitDiff(root: string, file: string) {
+  const { abs, rel, stat, blob, index } = await classifyGitFile(root, file, false);
+  const kind = blob ? (stat ? "modified" : "deleted") : index ? "added" : "untracked";
+  const result = { ok: true, file: rel, kind, binary: false, tooLarge: false, truncated: false, diff: "" };
+  if ((stat?.size ?? 0) > MAX_EDIT_FILE_BYTES || (blob && Number(blob[2]) > MAX_EDIT_FILE_BYTES)) {
+    return { ...result, tooLarge: true };
+  }
+  const original = blob ? await gitBytes(root, "cat-file", "blob", blob[1]) : Buffer.alloc(0);
+  const current = stat ? await readRegularFileBounded(abs, MAX_EDIT_FILE_BYTES, root) : Buffer.alloc(0);
+  if (blob && stat && original.equals(current) &&
+      Boolean(stat.mode & 0o100) === blob[0].startsWith("100755")) result.kind = "unchanged";
+  if ([original, current].some(buf => buf.subarray(0, 8000).includes(0))) return { ...result, binary: true };
+  let before, after;
+  try {
+    before = utf8FatalDecoder.decode(original);
+    after = utf8FatalDecoder.decode(current);
+  } catch {
+    return { ...result, binary: true };
+  }
+  if (before.replace(/\r\n?/g, "\n") === after.replace(/\r\n?/g, "\n")) return result;
+  const diff = Buffer.from(createUnifiedDiff(before, after, rel));
+  const limit = __limits.gitDiffMaxOutputBytes;
+  if (diff.length <= limit) return { ...result, diff: diff.toString() };
+  const prefix = diff.subarray(0, limit);
+  return { ...result, truncated: true, diff: prefix.toString("utf8", 0, prefix.lastIndexOf(10) + 1) };
+}
+
+async function discardGitFile(root: string, file: string) {
+  const { abs, rel, real, stat, head, blob, index, pathspec } = await classifyGitFile(root, file, true);
+  const assertTarget = () => {
+    const now = gitTarget(root, rel);
+    if (now.real !== real || now.stat?.ino !== stat?.ino || (now.stat && !now.stat.isFile())) {
+      throw new GitRequestError(403, "OUT_OF_ROOT", "対象ファイルが変わりました。");
+    }
+  };
+  assertTarget();
+  if (blob) {
+    await gitBytes(root, "restore", "--source=" + head, "--staged", "--worktree", ...pathspec);
+    return { ok: true, file: rel, action: "restored" };
+  }
+  if (index) await gitBytes(root, "rm", "--cached", "-f", ...pathspec);
+  if (stat) {
+    assertTarget();
+    await unlink(abs);
+  }
+  return { ok: true, file: rel, action: "deleted" };
+}
+
+async function gitBody(c: Context) {
+  const body = await readJsonBody<Record<string, unknown>>(c);
+  if (body instanceof Response && body.status === 400) {
+    throw new GitRequestError(400, "INVALID_BODY", "JSON オブジェクトを指定してください。");
+  }
+  return body;
+}
+
+function gitError(c: Context, error: unknown) {
+  if (error instanceof GitRequestError) return c.json({ error: error.message, code: error.code }, error.status);
+  return serverError(c, error, undefined, "INTERNAL");
+}
+
+api.get("/git/diff", async c => {
+  try {
+    const file = c.req.query("file");
+    validateGitFile(file);
+    const switching = rejectDuringSwitch(c);
+    if (switching) return switching;
+    return c.json(await gitDiff(gitRoot(c.req.query("expectedRoot")), file));
+  } catch (error) {
+    return gitError(c, error);
+  }
+});
+
+api.post("/git/discard", async c => {
+  const entryRoot = getRoot();
+  try {
+    const body = await gitBody(c);
+    if (body instanceof Response) return body;
+    const { file, expectedRoot, confirm } = body;
+    validateGitFile(file);
+    validateGitRoot(expectedRoot);
+    if (confirm !== true) throw new GitRequestError(400, "CONFIRM_REQUIRED", "破棄の確認が必要です。");
+    const switching = rejectDuringSwitch(c);
+    if (switching) return switching;
+    return await withHistoryLock(async () => {
+      ensureStoresForCurrentRoot();
+      return c.json(await discardGitFile(gitRoot(expectedRoot, entryRoot), file));
+    });
+  } catch (error) {
+    return gitError(c, error);
+  }
+});
+
+api.post("/git/resync-before", async c => {
+  try {
+    const body = await gitBody(c);
+    if (body instanceof Response) return body;
+    validateGitRoot(body.expectedRoot);
+    const switching = rejectDuringSwitch(c);
+    if (switching) return switching;
+    return c.json(await resyncBefore(body.expectedRoot));
+  } catch (error) {
+    return gitError(c, error);
+  }
+});
+
 api.get("/git/status", async (c) => {
   const root = getRoot();
   if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
@@ -3587,7 +3820,14 @@ api.get("/git/status", async (c) => {
         encoding: "buffer",
       }
     );
-    return c.json({ changes: parseGitStatusLines(stdout) });
+    const before = getBefore();
+    const [entries, head, beforeHead] = await Promise.all([
+      // -uall が出力上限を超えても従来の changes は表示専用で返す。
+      gitEntries(root, pathspec).catch(() => undefined),
+      gitHead(root),
+      before?.mode === "worktree" && before.root === root ? gitHead(before.dir) : null,
+    ]);
+    return c.json({ changes: parseGitStatusLines(stdout), entries, head, beforeHead });
   } catch (e) {
     return serverError(c, e);
   }

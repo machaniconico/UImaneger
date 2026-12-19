@@ -83,6 +83,23 @@ describe("api client errors", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/git/status");
   });
 
+  it("encodes literal git paths and confirms discard with the expected root", async () => {
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    const file = "日本語 #&?.txt";
+    const expectedRoot = "/demo";
+    await api.gitDiff(file, expectedRoot);
+    await api.gitDiscard(file, expectedRoot);
+    await api.gitResyncBefore(expectedRoot);
+    expect(fetchMock).toHaveBeenCalledWith("/api/git/diff?" + new URLSearchParams({ file, expectedRoot }));
+    expect(fetchMock).toHaveBeenCalledWith("/api/git/discard", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ file, expectedRoot, confirm: true }),
+    }));
+    expect(fetchMock).toHaveBeenCalledWith("/api/git/resync-before", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ expectedRoot }),
+    }));
+  });
+
   it("posts git commit messages through the shared JSON client", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ ok: true }), {
