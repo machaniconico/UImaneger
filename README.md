@@ -6,7 +6,7 @@
 
 - ローカルパスまたは Git リポジトリ URL を開く
 - 左に操作、中央に編集前、右に変更後を表示
-- 要素選択からソース候補を検索し、Claude API で変更案を生成
+- 要素選択からソース候補を検索し、Anthropic / OpenAI / Gemini で変更案を生成
 - 差分の承認、却下、undo
 - 参考画像・スクリーンショットの添付(最大 3 枚・各 1 MiB・合計 1.5 MiB、PNG / JPEG / WebP / GIF。ファイル選択・ペースト・ドロップ、ストリームプレビュー接続中は現在画面の取得も可)
 - 要素を選ばずにファイルを直接指定して編集(最大 5 ファイル)。複数ファイルの変更はタブで確認し、一括で承認・却下・undo・redo
@@ -65,7 +65,19 @@ npm run dev
 先に `.env.example` を `.env` へ複製してください。`.env` はリポジトリ直下のものを読み込みます(起動した場所には依存しません)。PowerShell では
 `Copy-Item .env.example .env`、bash では `cp .env.example .env` を使えます。
 
-`.env` に `ANTHROPIC_API_KEY` を設定し(空のままだと未設定扱いで、編集機能は使えません)、ブラウザで [http://localhost:5173](http://localhost:5173) を開きます。同梱サンプルは次の絶対パスで開けます。
+ブラウザで [http://localhost:5173](http://localhost:5173) を開きます。左上の「LLM 設定を開く」でプロバイダを選び、API キーを入力します。「接続を検証」はモデル情報を取得します。生成は行わず、入力内容も保存しません。「保存」で全プロジェクトの次の編集から設定が反映されます。
+
+| プロバイダ | 既定モデル | キーの環境変数 |
+|---|---|---|
+| Anthropic（初期選択） | `UIM_EDIT_MODEL`（既定 `claude-opus-4-8`） | `ANTHROPIC_API_KEY` |
+| OpenAI | `gpt-5.4-mini` | `OPENAI_API_KEY` |
+| Gemini | `gemini-3.6-flash` | `GEMINI_API_KEY` |
+
+キーをファイルに保存したくない場合は環境変数や `.env` でも設定できます。保存済みキーが優先され、「キーを削除」で即座に環境変数に戻ります。キー欄を空のまま保存するとキーを維持し、モデル欄を空にすると既定モデルに戻ります。Gemini で画像を添付する場合は PNG、JPEG、WebP を使用してください。
+
+設定ファイルは平文です。Linux では `$XDG_CONFIG_HOME/uimaneger/llm-settings.json`（未指定時は `~/.config/uimaneger/llm-settings.json`）、macOS では `~/Library/Application Support/UImaneger/llm-settings.json`、Windows では `%APPDATA%\UImaneger\llm-settings.json` に保存します。`UIM_LLM_SETTINGS_PATH` で変更する場合はプロジェクト外の絶対パスを指定してください。POSIX では所有者だけが読み書き可能です。送信先は各社の公式 API に固定され、`ANTHROPIC_BASE_URL` などは無視されます。
+
+同梱サンプルは次の絶対パスで開けます。
 
 ```text
 <repository>/examples/sample-app
@@ -93,7 +105,7 @@ Clone URL は HTTPS、SSH URL、scp-like `git@host:path` のみ受け付けま�
 - Clone したプロジェクトの install では lifecycle script と pnpm の `.pnpmfile.cjs` を無効化します。ただし Yarn 2 以降の `yarnPath`・plugin は install 時に読み込まれ、clone 後は検出した開発サーバも自動起動するため、そのプロジェクトのコードが現在ユーザー権限で実行されます。信頼できるリポジトリだけを開いてください。
 - `.git`・`node_modules`・隠しファイル(先頭が `.` の名前。`.env` を含む)は編集の対象外です(symlink 経由も含め 403)。Static モードの配信でも返しません。
 - プレビューを iframe に埋め込めるのは UI の origin だけです(開発時は `UIM_CLIENT_PORT`、本番は `UIM_SERVER_PORT`)。
-- 編集時は対象ファイル全体、指示、DOM の補助情報、添付した画像が Anthropic API へ送信されます。秘密、個人情報、契約上送信できないコードを対象にしないでください。
+- 編集時は対象ファイル全体、指示、DOM の補助情報、添付した画像が選択したプロバイダの API へ送信されます。秘密、個人情報、契約上送信できないコードを対象にしないでください。
 - 想定する脅威、対策、受容したリスクは [THREAT_MODEL.md](./compliance/THREAT_MODEL.md) にまとめています。脆弱性の報告方法は [SECURITY.md](./SECURITY.md) を参照してください。
 - `UIM_HOST` による LAN 公開はサポート対象外です。ループバック以外(`0.0.0.0` など)を指定すると、`UIM_ALLOW_REMOTE=1` を併せて設定しない限り起動を拒否します。許可した場合も認証なしの API がネットワークに出るため、認証やTLSなしで外部公開しないでください。
 

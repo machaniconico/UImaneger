@@ -50,6 +50,17 @@ afterAll(() => {
   env.anthropicKey = originalAnthropicKey;
 });
 
+it("normalizes named Anthropic aborts for both completion modes", async () => {
+  const abort = Object.assign(new Error(), { name: "APIUserAbortError" });
+  anthropicMock.create.mockRejectedValueOnce(abort);
+  anthropicMock.stream.mockReturnValueOnce({
+    on: vi.fn(),
+    finalMessage: vi.fn().mockRejectedValueOnce(abort),
+  });
+  await expect(complete("prompt")).rejects.toMatchObject({ name: "AbortError" });
+  await expect(streamComplete("prompt")).rejects.toMatchObject({ name: "AbortError" });
+});
+
 describe("stripCodeFence", () => {
   it("extracts code from a fenced tsx block", () => {
     expect(stripCodeFence("```tsx\nconst x = <Button />;\n```")).toBe(

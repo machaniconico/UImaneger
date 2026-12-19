@@ -1,3 +1,6 @@
+import type { LlmProviderId } from "../../src/lib/types.ts";
+import { getLlmSettings, labels, parseVerify, redactSecrets, resolveActiveLlm, saveLlmSettings, SettingsError } from "../lib/llm-settings.ts";
+import { editError, LlmProviderError, verifyConnection } from "../lib/llm-provider.ts";
 import { isLoopbackBindHost } from "../lib/bind-host.ts";
 import { GitRequestError } from "../lib/git-error.ts";
 import { Hono } from "hono";
@@ -42,6 +45,7 @@ import {
 } from "../lib/models.ts";
 import {
   hasKey,
+  complete,
   streamComplete,
   stripCodeFence,
   TruncatedError,
@@ -329,12 +333,10 @@ let projectEpoch = 0;
 /** 履歴ロック待ち・実行中のプロジェクト切替の数 */
 let pendingSwitches = 0;
 
-function sanitizeForLog(value: unknown): string {
-  let s = String(value ?? "");
-  for (const secret of [env.anthropicKey, process.env.ANTHROPIC_API_KEY]) {
-    if (secret) s = s.split(secret).join("[REDACTED]");
-  }
-  return s.replace(/sk-ant-[A-Za-z0-9_-]+/g, "[REDACTED]");
+const sanitizeForLog = redactSecrets;
+
+function llmFailure(e: LlmProviderError) {
+  return { error: e.message, code: "LLM_" + e.code };
 }
 
 function serverErrorPayload(c: Context, e: unknown, relFile?: string) {
@@ -415,6 +417,9 @@ export function redactLocalPaths(
 }
 
 function serverError(c: Context, e: unknown, relFile?: string, code?: "INTERNAL") {
+  if (e instanceof LlmProviderError) {
+    return c.json(llmFailure(e), ["NO_KEY", "INVALID_MODEL", "IMAGE_UNSUPPORTED"].includes(e.code) ? 400 : 502);
+  }
   if (code) {
     serverErrorPayload(c, e, relFile);
     return c.json({ code, error: "Git 操作に失敗しました。" }, 500);
@@ -424,18 +429,20 @@ function serverError(c: Context, e: unknown, relFile?: string, code?: "INTERNAL"
 }
 
 async function readJsonBody<T extends Record<string, unknown>>(
-  c: Context
+  c: Context, limit?: number
 ): Promise<T | Response> {
-  const raw = await readJsonText(c);
+  const raw = await readJsonText(c, limit);
+  if (limit && raw instanceof Response && raw.status === 413)
+    return c.json({ error: "設定データが大きすぎます。", code: "BODY_TOO_LARGE" }, 413);
   if (raw instanceof Response) return raw;
   try {
     const body = JSON.parse(raw) as unknown;
     if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return c.json({ error: "JSON body はオブジェクトである必要があります" }, 400);
+      return c.json({ error: "JSON body はオブジェクトである必要があります", ...(limit && { code: "INVALID_BODY" }) }, 400);
     }
     return body as T;
   } catch {
-    return c.json({ error: "JSON body が不正です" }, 400);
+    return c.json({ error: "JSON body が不正です", ...(limit && { code: "INVALID_JSON" }) }, 400);
   }
 }
 
@@ -1342,11 +1349,36 @@ function normalizeDescriptor(d: DomDescriptor): DomDescriptor {
   };
 }
 
+api.get("/settings/llm", (c) => c.json(getLlmSettings()));
+let verifying = false;
+async function settingsRequest(c: Context, verify: boolean) {
+  const input = await readJsonBody(c, 16 * 1024);
+  if (input instanceof Response) return input;
+  try {
+    if (!verify) return c.json(saveLlmSettings(input));
+    const candidate = parseVerify(input);
+    if (verifying) return c.json({ error: "接続を検証中です。", code: "VERIFY_BUSY" }, 429);
+    verifying = true;
+    try {
+      return c.json(await verifyConnection({ ...candidate, signal: c.req.raw.signal }));
+    } finally {
+      verifying = false;
+    }
+  } catch (e) {
+    if (e instanceof SettingsError) return c.json({ error: e.message, code: e.code }, e.status);
+    return serverError(c, e);
+  }
+}
+api.put("/settings/llm", (c) => settingsRequest(c, false));
+api.post("/settings/llm/verify", (c) => settingsRequest(c, true));
+api.get("/health", (c) => c.json({ ok: true, hasKey: hasKey(), provider: resolveActiveLlm().provider }));
+
 api.get("/status", (c) => {
+  const { provider, model } = resolveActiveLlm();
   ensureStoresForCurrentRoot();
   return c.json({
     info: getInfo(),
-    hasKey: hasKey(),
+    provider, model, hasKey: hasKey(),
     logs: getLogs().slice(-50),
     undoDepth: undoStack.length,
     redoDepth: redoStack.length,
@@ -1355,6 +1387,9 @@ api.get("/status", (c) => {
 });
 
 api.get("/models", (c) => {
+  const { provider, model } = resolveActiveLlm();
+  const current = { id: model, label: model, note: labels[provider] };
+  if (provider !== "anthropic") return c.json({ models: [current], default: model });
   const models: Array<{ id: string; label: string; note: string }> = [
     ...EDIT_MODELS,
   ];
@@ -1365,7 +1400,8 @@ api.get("/models", (c) => {
       note: "UIM_EDIT_MODEL",
     });
   }
-  return c.json({ models, default: env.editModel });
+  if (!models.some(m => m.id === model)) models.push(current);
+  return c.json({ models, default: model });
 });
 
 /**
@@ -1752,6 +1788,7 @@ type EditRequestBody = {
   images?: unknown;
   /** 直接ファイル指定モード: project root からの相対パス(1〜5 件)。 */
   targetFiles?: unknown;
+  files?: unknown;
 };
 
 type EditExtras =
@@ -1762,11 +1799,14 @@ type EditExtras =
 function parseEditExtras(request: {
   images?: unknown;
   targetFiles?: unknown;
+  files?: unknown;
   descriptor?: unknown;
 }): EditExtras {
   const imageResult = validateImageAttachments(request.images);
   if (!imageResult.ok) return imageResult;
-  const { targetFiles } = request;
+  if (request.files !== undefined && request.targetFiles !== undefined)
+    return { ok: false, error: "files と targetFiles は同時に指定できません" };
+  const targetFiles = request.targetFiles === undefined ? request.files : request.targetFiles;
   if (targetFiles === undefined) {
     return { ok: true, images: imageResult.images };
   }
@@ -1905,16 +1945,17 @@ async function runEditFlow(
   if (!root)
     return { status: 400, body: { error: "プロジェクト未オープン" } };
   const epoch = projectEpoch;
+  const { provider, model } = resolveActiveLlm();
   if (!hasKey())
     return {
       status: 400,
-      body: { error: "ANTHROPIC_API_KEY 未設定。.env に設定してください。" },
+      body: llmFailure(new LlmProviderError(provider, "NO_KEY")),
     };
 
-  if (request.model !== undefined && !isAllowedEditModel(request.model)) {
+  if (request.model !== undefined && !isAllowedEditModel(request.model, provider, model)) {
     return { status: 400, body: { error: "許可されていないモデルです" } };
   }
-  const chosenModel = request.model || env.editModel;
+  const chosenModel = request.model || model;
 
   const { descriptor: rawDescriptor, previousProposalId } = request;
   const normalizedInstruction = normalizeInstruction(request.instruction);
@@ -1931,6 +1972,7 @@ async function runEditFlow(
       extras.targetFiles,
       instruction,
       images,
+      provider,
       chosenModel,
       previousProposalId,
       hooks
@@ -1945,6 +1987,7 @@ async function runEditFlow(
 
   hooks.onResolving?.();
   const resolved = await resolveSource(root, descriptor, {
+    llm: { provider, model },
     signal: hooks.signal,
   });
   if (!resolved.file) {
@@ -1988,6 +2031,7 @@ async function runEditFlow(
     {
       onProgress: hooks.onProgress,
       previousProposalId,
+      provider,
       model: chosenModel,
       projectEpoch: epoch,
       signal: hooks.signal,
@@ -2035,6 +2079,7 @@ async function runDirectFileFlow(
   paths: string[],
   instruction: string,
   images: ImageAttachment[],
+  provider: LlmProviderId,
   model: string,
   previousProposalId: string | undefined,
   hooks: EditFlowHooks
@@ -2047,6 +2092,7 @@ async function runDirectFileFlow(
   hooks.onGenerating?.(targets.map((t) => t.rel).join(", "));
   const options = {
     onProgress: hooks.onProgress,
+    provider,
     model,
     projectEpoch: epoch,
     signal: hooks.signal,
@@ -2144,7 +2190,7 @@ api.post("/edit/stream", async (c) => {
         ...(result.status === 200 ? result.body : { ok: false, ...result.body }),
       });
     } catch (e) {
-      send({ type: "result", ok: false, ...serverErrorPayload(c, e) });
+      send({ type: "result", ok: false, ...(e instanceof LlmProviderError ? llmFailure(e) : serverErrorPayload(c, e)) });
     } finally {
       release();
     }
@@ -2175,6 +2221,32 @@ type ProposalFailure = {
   error: string;
 };
 
+interface GenerationOptions {
+  provider: LlmProviderId;
+  model: string;
+  onProgress?: EditFlowHooks["onProgress"];
+  signal?: AbortSignal;
+  images?: ImageAttachment[];
+  projectEpoch?: number;
+}
+
+async function generateEdit(prompt: string, options: GenerationOptions) {
+  const { provider, model, signal, images, onProgress } = options;
+  const opts = {
+    provider, model, signal, maxTokens: 64000,
+    adaptive: supportsAdaptiveThinking(model),
+    ...(images?.length ? { images } : {}),
+  };
+  try {
+    // Anthropic の長い出力は従来どおり SDK のストリームで受け取る。
+    return provider === "anthropic" || onProgress
+      ? await streamComplete(prompt, opts, onProgress)
+      : await complete(prompt, opts);
+  } catch (e) {
+    throw editError(e);
+  }
+}
+
 type ProposalResult = ProposalSuccess | ProposalFailure;
 
 /**
@@ -2189,16 +2261,10 @@ async function buildProposalForFile(
   descriptor: DomDescriptor,
   instruction: string,
   confidence: Confidence,
-  options: {
-    onProgress?: (info: { chars: number; tail: string }) => void;
+  options: GenerationOptions & {
     previousProposalId?: string;
-    model?: string;
-    projectEpoch?: number;
-    signal?: AbortSignal;
-    images?: ImageAttachment[];
-    /** ファイル直接指定モード(要素の情報を持たない)。 */
     direct?: boolean;
-  } = {}
+  }
 ): Promise<ProposalResult> {
   const relFile = portableRelative(root, file);
   // 読み取り時の実体パスを記録する(適用時に別ファイルへの symlink 差し替えを検出する)
@@ -2268,18 +2334,7 @@ async function buildProposalForFile(
   );
   let raw: string;
   try {
-    const chosenModel = options.model || env.editModel;
-    raw = await streamComplete(
-      prompt,
-      {
-        maxTokens: 64000,
-        model: chosenModel,
-        adaptive: supportsAdaptiveThinking(chosenModel),
-        signal: options.signal,
-        ...(options.images?.length ? { images: options.images } : {}),
-      },
-      options.onProgress
-    );
+    raw = await generateEdit(prompt, options);
   } catch (e) {
     if (e instanceof TruncatedError) {
       return {
@@ -2453,7 +2508,7 @@ export function parseMultiFileOutput(
 }
 
 /**
- * 複数ファイル(2〜5 件)の直接指定編集。Claude に変更が必要なファイルだけを区切り形式で
+ * 複数ファイル(2〜5 件)の直接指定編集。選択中のモデルに変更が必要なファイルだけを区切り形式で
  * 返させ、ファイルごとの unified diff を持つ 1 つの提案としてストアに保存する(書き込みはしない)。
  */
 async function buildMultiFileProposal(
@@ -2461,13 +2516,7 @@ async function buildMultiFileProposal(
   targets: Array<{ abs: string; rel: string }>,
   instruction: string,
   confidence: Confidence,
-  options: {
-    onProgress?: (info: { chars: number; tail: string }) => void;
-    model?: string;
-    projectEpoch?: number;
-    signal?: AbortSignal;
-    images?: ImageAttachment[];
-  } = {}
+  options: GenerationOptions
 ): Promise<ProposalResult> {
   const head = { file: targets[0].abs, relFile: targets[0].rel, confidence };
   const fail = (error: string, status?: 413): ProposalFailure => ({
@@ -2523,18 +2572,7 @@ async function buildMultiFileProposal(
   );
   let raw: string;
   try {
-    const chosenModel = options.model || env.editModel;
-    raw = await streamComplete(
-      prompt,
-      {
-        maxTokens: 64000,
-        model: chosenModel,
-        adaptive: supportsAdaptiveThinking(chosenModel),
-        signal: options.signal,
-        ...(options.images?.length ? { images: options.images } : {}),
-      },
-      options.onProgress
-    );
+    raw = await generateEdit(prompt, options);
   } catch (e) {
     if (e instanceof TruncatedError) {
       return fail(
@@ -2665,12 +2703,13 @@ api.post("/edit/candidate", async (c) => {
   );
   if (mismatch) return c.json({ error: mismatch.error }, 409);
   if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
+  const { provider, model: effectiveModel } = resolveActiveLlm();
   const { file, line, descriptor: rawDescriptor, model } = body;
   if (typeof file !== "string" || !file)
     return c.json({ error: "file が必要です" }, 400);
   if (
     model !== undefined &&
-    (typeof model !== "string" || !isAllowedEditModel(model))
+    (typeof model !== "string" || !isAllowedEditModel(model, provider, effectiveModel))
   )
     return c.json({ error: "許可されていないモデルです" }, 400);
   const normalizedInstruction = normalizeInstruction(body.instruction);
@@ -2698,7 +2737,7 @@ api.post("/edit/candidate", async (c) => {
 
   if (!hasKey())
     return c.json(
-      { error: "ANTHROPIC_API_KEY 未設定。.env に設定してください。" },
+      llmFailure(new LlmProviderError(provider, "NO_KEY")),
       400
     );
 
@@ -2719,7 +2758,8 @@ api.post("/edit/candidate", async (c) => {
       "medium",
       {
         projectEpoch: epoch,
-        model,
+        provider,
+        model: model || effectiveModel,
         signal: c.req.raw.signal,
         ...(images.length ? { images } : {}),
       }

@@ -1,3 +1,7 @@
+import { auxModelFor } from "./models.ts";
+import { resolveActiveLlm } from "./llm-settings.ts";
+import type { LlmProviderId } from "../../src/lib/types.ts";
+type ResolverLlm = { provider: LlmProviderId; model: string };
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolve, relative, isAbsolute, join, sep } from "node:path";
@@ -985,7 +989,7 @@ async function collectCandidatesWithNodeGrep(
 export async function resolveSource(
   root: string,
   d: DomDescriptor,
-  opts: { signal?: AbortSignal } = {}
+  opts: { signal?: AbortSignal; llm?: ResolverLlm } = {}
 ): Promise<ResolveResult> {
   opts.signal?.throwIfAborted();
   // --- 層A: フレームワークが出した正確な source (回帰なし: 即 high) ---
@@ -1097,6 +1101,7 @@ export async function resolveSource(
       d,
       candidates,
       previewList,
+      opts.llm ?? resolveActiveLlm(),
       opts.signal
     );
     if (picked) {
@@ -1132,6 +1137,7 @@ async function pickWithLLM(
   d: DomDescriptor,
   candidates: CandidateAgg[],
   previewList: { file: string; line: number; preview: string }[],
+  llm: ResolverLlm,
   signal?: AbortSignal
 ): Promise<ResolveResult | null> {
   const list = candidates
@@ -1158,7 +1164,8 @@ ${list}
   try {
     const ans = stripCodeFence(
       await complete(prompt, {
-        model: "claude-haiku-4-5",
+        provider: llm.provider,
+        model: auxModelFor(llm.provider, llm.model),
         maxTokens: 16,
         allowTruncated: true,
         signal,

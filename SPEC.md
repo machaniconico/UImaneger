@@ -12,8 +12,16 @@ UImaneger は、信頼できるコードをローカルで扱う単一ユーザ�
 2. 起動方法を検出するか、ユーザー指定コマンドを実行する。
 3. Git HEAD の before と作業ツリーの after を別ポートで配信する。
 4. プレビューで要素を選択し、ソース位置または候補を解決する。
-5. Claude API が返したファイル全体から unified diff を作る。
+5. 選択した LLM が返したファイル全体から unified diff を作る。
 6. ユーザー承認後だけ atomic write し、undo 情報を保持する。
+
+## LLM 設定
+
+- プロバイダは Anthropic（既定）、OpenAI、Gemini。モデル ID は英数字から始まる英数字と `._-` の計 128 文字以内。各プロバイダの保存済みキーは環境変数より優先する。
+- `GET /api/settings/llm` はモデルとキーの有無・出所、保存状態を返す。キーは返さない。`PUT` は 16 KiB までの部分更新で、省略は維持、`null` はモデルまたはキーの削除。保存は全プロジェクトに反映する。
+- `POST /api/settings/llm/verify` は保存せずモデル取得で認証を確認する。制限は同時 1 件、15 秒。検証結果は HTTP 200 の `ok` で判定する。
+- `/api/status` は provider、model、hasKey を返す。`/api/health` は ok、provider、hasKey のみ。`/health` は従来どおりテキストの ok。
+- 編集開始時にプロバイダとモデルを固定する。OpenAI と Gemini は設定モデルだけを許可し、ストリームの終了理由がない応答は破棄する。Gemini は GIF を拒否する。
 
 ## Runtime Detection
 
@@ -110,7 +118,7 @@ Node dependency install は lifecycle script を無効化し、5 分 timeout で
 - Unit/integration: framework plan、package manager、resolver、API proposal/apply/undo、security middleware、React UI
 - Build gate: package policy、TypeScript、selftests、Vitest、Vite production build
 - Runtime matrix は `npm run runtime-matrix` で本体の自動起動、HTTP 応答、プロセスツリーとポートの解放を検証します。Vite + React、Create React App、Vue CLI、Angular は配信 JavaScript 内のマーカーも検証します。2026-11-27 の WSL2 / Node 22 での実測は 19 PASS、2 SKIP、0 FAIL です。SKIP の Rails と Phoenix は CI(Ubuntu、Ruby 3.4 / Elixir 1.18)で実起動して検証します。CI 対象は README の対応範囲を参照してください。
-- Not automated: real Anthropic request、browser click-to-edit full flow、installer/signing
+- Not automated: real provider requests、browser click-to-edit full flow、installer/signing
 
 ## Commercial Status
 

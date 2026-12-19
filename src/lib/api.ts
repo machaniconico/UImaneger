@@ -1,4 +1,5 @@
 import type {
+  LlmProviderId, LlmSettingsView, LlmSettingsPatch, VerifyInput, VerifyResult,
   Candidate,
   GitEntry, GitDiff, GitResyncResult,
   DomDescriptor,
@@ -41,6 +42,7 @@ function httpErrorMessage(status: number, serverError: string): string {
 }
 
 export class ApiError extends Error {
+  readonly code?: string;
   readonly status: number;
   readonly statusText: string;
   readonly serverError: string;
@@ -51,12 +53,14 @@ export class ApiError extends Error {
     options: {
       status: number;
       statusText: string;
+      code?: string;
       serverError?: string;
       bodyText?: string;
     }
   ) {
     super(message);
     this.name = "ApiError";
+    this.code = options.code;
     this.status = options.status;
     this.statusText = options.statusText;
     this.serverError = options.serverError ?? "";
@@ -77,12 +81,14 @@ export function getErrorMessage(error: unknown): string {
 /** Response が HTTP エラーなら例外を投げ、成功なら JSON を返す。 */
 async function parseJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
+    let code: string | undefined;
     let serverError = "";
     let bodyText = "";
     try {
       bodyText = await res.text();
       try {
         const j = JSON.parse(bodyText);
+        if (typeof j?.code === "string") code = j.code;
         serverError = j && typeof j.error === "string" ? j.error : "";
       } catch {
         // JSON でない、または error フィールドがない場合は status のみを表示する
@@ -93,7 +99,7 @@ async function parseJson<T>(res: Response): Promise<T> {
     throw new ApiError(httpErrorMessage(res.status, serverError), {
       status: res.status,
       statusText: res.statusText,
-      serverError,
+      code, serverError,
       bodyText,
     });
   }
@@ -105,7 +111,7 @@ async function parseJson<T>(res: Response): Promise<T> {
 }
 
 /** GET。通信失敗だけ日本語の案内にする。timeoutMs 指定時は超過で「接続できません」扱い。 */
-async function get<T>(url: string, timeoutMs?: number): Promise<T> {
+async function get<T>(url: string, timeoutMs?: number, init?: RequestInit): Promise<T> {
   const controller = timeoutMs ? new AbortController() : undefined;
   let timedOut = false;
   const timer = controller
@@ -116,8 +122,8 @@ async function get<T>(url: string, timeoutMs?: number): Promise<T> {
     : undefined;
   try {
     const res = controller
-      ? await fetch(url, { signal: controller.signal })
-      : await fetch(url);
+      ? await fetch(url, { ...init, signal: controller.signal })
+      : init ? await fetch(url, init) : await fetch(url);
     return await parseJson<T>(res);
   } catch (e) {
     if (timedOut) throw new Error(SERVER_UNREACHABLE_MESSAGE);
@@ -140,11 +146,12 @@ interface PostOptions {
 async function post<T>(
   url: string,
   body: unknown,
-  options: PostOptions = {}
+  options: PostOptions = {},
+  method: "POST" | "PUT" = "POST"
 ): Promise<T> {
   const { signal, timeoutMs } = options;
   const init: RequestInit = {
-    method: "POST",
+    method,
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   };
@@ -182,6 +189,10 @@ async function post<T>(
   }
 }
 
+function put<T>(url: string, body: unknown) {
+  return post<T>(url, body, {}, "PUT");
+}
+
 export interface CloneResp {
   info?: ProjectInfo;
   error?: string;
@@ -200,6 +211,8 @@ function cloneRootOf(bodyText: string): string | null {
 }
 
 export interface StatusResp {
+  provider?: LlmProviderId;
+  model?: string;
   info: ProjectInfo | null;
   hasKey: boolean;
   logs: string[];
@@ -411,6 +424,11 @@ export interface GitStatusResp {
 
 export const api = {
   getModels: (): Promise<ModelsResp> => get<ModelsResp>("/api/models"),
+  getLlmSettings: () => get<LlmSettingsView>("/api/settings/llm", STATUS_TIMEOUT_MS, {
+    method: "GET", headers: { "content-type": "application/json" },
+  }),
+  saveLlmSettings: (patch: LlmSettingsPatch) => put<LlmSettingsView>("/api/settings/llm", patch),
+  verifyLlm: (body: VerifyInput) => post<VerifyResult>("/api/settings/llm/verify", body, { timeoutMs: 20_000 }),
   status: (): Promise<StatusResp> =>
     get<StatusResp>("/api/status", STATUS_TIMEOUT_MS),
   open: (path: string, runCommand?: string) =>

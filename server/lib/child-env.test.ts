@@ -20,9 +20,17 @@ describe("buildChildEnv", () => {
     });
   });
 
+  it("strips all provider keys even with an empty exclusion list", () => {
+    expect(buildChildEnv({}, {
+      OPENAI_API_KEY: "k",
+      GEMINI_API_KEY: "k",
+      ANTHROPIC_API_KEY: "k",
+    }, [])).toEqual({});
+  });
+
   it("strips keys injected from .env", () => {
-    const base = { PATH: "/bin", OPENAI_API_KEY: "x" };
-    expect(buildChildEnv({}, base, ["OPENAI_API_KEY"])).toEqual({ PATH: "/bin" });
+    const base = { PATH: "/bin", CUSTOM_KEY: "x" };
+    expect(buildChildEnv({}, base, ["CUSTOM_KEY"])).toEqual({ PATH: "/bin" });
     expect(buildChildEnv({}, base, [])).toEqual(base);
   });
 

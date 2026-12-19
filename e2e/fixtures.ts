@@ -213,7 +213,8 @@ export const test = base.extend<{ app: AppFixture }>({
       Object.assign(env, {
         NODE_ENV: "development",
         ANTHROPIC_API_KEY: apiKey,
-        ANTHROPIC_BASE_URL: `http://${host}:${anthropicPort}`,
+        UIM_LLM_SETTINGS_PATH: join(temp, "llm-settings.json"),
+        UIM_E2E_ANTHROPIC: `http://${host}:${anthropicPort}`,
         UIM_EDIT_MODEL: model,
         UIM_HOST: host,
         UIM_SERVER_PORT: String(serverPort),
@@ -223,7 +224,7 @@ export const test = base.extend<{ app: AppFixture }>({
       });
 
       processes.hono = startProcess(
-        ["--import", import.meta.resolve("tsx"), join(repo, "server/index.ts")],
+        ["--import", import.meta.resolve("tsx"), "--import", join(repo, "e2e/mock-anthropic.mjs"), join(repo, "server/index.ts")],
         temp,
         env,
       );

@@ -70,9 +70,9 @@ describe("child-env", () => {
   });
 
   it("strips_dotenv_injected_keys_only_when_listed", () => {
-    const base = { PATH: "p", OPENAI_API_KEY: "sk" };
-    expect(buildChildEnv({}, base, ["OPENAI_API_KEY"])).not.toHaveProperty("OPENAI_API_KEY");
-    expect(buildChildEnv({}, base, []).OPENAI_API_KEY).toBe("sk");
+    const base = { PATH: "p", CUSTOM_DOTENV_SECRET: "sk" };
+    expect(buildChildEnv({}, base, ["CUSTOM_DOTENV_SECRET"])).not.toHaveProperty("CUSTOM_DOTENV_SECRET");
+    expect(buildChildEnv({}, base, []).CUSTOM_DOTENV_SECRET).toBe("sk");
   });
 
   it("extra_wins_and_is_not_filtered", () => {

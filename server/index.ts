@@ -1,3 +1,4 @@
+import { getLlmSettings } from "./lib/llm-settings.ts";
 import { serve } from "@hono/node-server";
 import { homedir } from "node:os";
 import { env, dotenvPath, dotenvResult, formatDotEnvStatusLog } from "./lib/env.ts";
@@ -53,9 +54,11 @@ const server = serve(
     else console.log(dotenvLog.message);
     const origins = allowedApiOrigins(resolveSecurityPorts());
     console.log(`[UImaneger] 許可 Origin: ${origins.join(", ")}`);
-    if (!env.anthropicKey) {
+    const settings = getLlmSettings();
+    const active = settings.providers[settings.activeProvider];
+    if (!active.hasKey) {
       console.log(
-        "[UImaneger] 注意: ANTHROPIC_API_KEY 未設定。編集機能には .env への設定が必要です。"
+        `[UImaneger] 注意: ${active.envVar} 未設定。設定画面または .env で設定してください。`
       );
     }
   }

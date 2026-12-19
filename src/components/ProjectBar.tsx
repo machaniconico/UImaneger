@@ -12,6 +12,9 @@ import { isRepoUrl } from "../lib/repo-url.ts";
 interface Props {
   info: ProjectInfo | null;
   hasKey: boolean;
+  provider?: string;
+  onOpenSettings?: () => void;
+  settingsRef?: React.Ref<HTMLButtonElement>;
   busy: boolean;
   setBusy: (b: boolean) => void;
   onInfo: (i: ProjectInfo | null) => void;
@@ -26,7 +29,7 @@ interface Props {
 
 export function ProjectBar({
   info,
-  hasKey,
+  hasKey, provider, onOpenSettings, settingsRef,
   busy,
   setBusy,
   onInfo,
@@ -173,7 +176,8 @@ export function ProjectBar({
           </div>
           <span className="font-semibold tracking-tight text-neutral-100">UImaneger</span>
         </div>
-        <span className="text-[10px] font-medium">
+        <span className="flex items-center gap-1.5 text-[10px] font-medium">
+          <span className="text-xs text-neutral-300">{provider}</span>
           {hasKey ? (
             <span className="inline-flex items-center gap-1 rounded-full bg-green-500/10 px-2 py-0.5 text-green-400 ring-1 ring-inset ring-green-500/20">
               <span className="h-1.5 w-1.5 rounded-full bg-green-400" /> API key OK
@@ -183,6 +187,13 @@ export function ProjectBar({
               <span className="h-1.5 w-1.5 rounded-full bg-red-400" /> key 未設定
             </span>
           )}
+          <button ref={settingsRef} type="button" aria-label="LLM 設定を開く" aria-haspopup="dialog"
+            className="grid size-8 place-items-center rounded-md text-neutral-300 hover:bg-raised hover:text-white"
+            onClick={onOpenSettings}>
+            <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+              <path d="M3 6h3m6 0h9M3 18h9m6 0h3"/><circle cx="9" cy="6" r="3"/><circle cx="15" cy="18" r="3"/>
+            </svg>
+          </button>
         </span>
       </div>
 

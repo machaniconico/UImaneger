@@ -2,7 +2,7 @@
 import { describe, it, expect } from "vitest";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -33,7 +33,7 @@ function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   for (const key of Object.keys(base)) {
     if (key.startsWith("UIM_") || key === "ANTHROPIC_API_KEY") delete base[key];
   }
-  return { ...base, ...ISOLATED_ENV_DEFAULTS, ...extra };
+  return { ...base, ...ISOLATED_ENV_DEFAULTS, UIM_LLM_SETTINGS_PATH: process.env.UIM_LLM_SETTINGS_PATH, ...extra };
 }
 
 /**
@@ -278,3 +278,24 @@ describe(".env の解決", () => {
     }
   }, 30_000);
 });
+
+it("AC-3C-98: 保存済みキーがあるとき起動時の未設定警告を出さず、anthropic でキーが無いときは ANTHROPIC_API_KEY 未設定 を出す", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "uim-llm-start-"));
+  const path = join(temp, "settings.json");
+  const start = async () => run({
+    UIM_LLM_SETTINGS_PATH: path, UIM_SERVER_PORT: String(await freePort()),
+  }, /許可 Origin/);
+  try {
+    const missing = await start();
+    expect(missing.ready).toBe(true);
+    expect(missing.out).toContain("ANTHROPIC_API_KEY 未設定");
+    writeFileSync(path, JSON.stringify({
+      version: 1, activeProvider: "openai", providers: { openai: { apiKey: "test-file-key" } },
+    }), { mode: 0o600 });
+    const saved = await start();
+    expect(saved.ready).toBe(true);
+    expect(saved.out).not.toMatch(/API_KEY 未設定|test-file-key/);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}, 30_000);

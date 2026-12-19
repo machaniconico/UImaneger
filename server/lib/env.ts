@@ -102,6 +102,8 @@ function portOrDefault(raw: string | undefined, fallback: number, name: string):
 
 export const env = {
   anthropicKey: normalizeApiKey(process.env.ANTHROPIC_API_KEY),
+  openaiKey: normalizeApiKey(process.env.OPENAI_API_KEY),
+  geminiKey: normalizeApiKey(process.env.GEMINI_API_KEY),
   editModel: process.env.UIM_EDIT_MODEL || "claude-opus-4-8",
   serverPort: portOrDefault(process.env.UIM_SERVER_PORT, 5174, "UIM_SERVER_PORT"),
   clientPort: portOrDefault(process.env.UIM_CLIENT_PORT, 5173, "UIM_CLIENT_PORT"),

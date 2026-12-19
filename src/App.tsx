@@ -1,3 +1,4 @@
+import { SettingsModal } from "./components/SettingsModal.tsx";
 import { useEffect, useRef, useState } from "react";
 import type { DomDescriptor, ProjectInfo } from "./lib/types.ts";
 import { api, getErrorMessage, type StatusResp } from "./lib/api.ts";
@@ -57,7 +58,9 @@ export function hasDevServerHmr(framework: string | undefined, runCommand = ""):
 
 export function App() {
   const [info, setInfo] = useState<ProjectInfo | null>(null);
-  const [hasKey, setHasKey] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsRef = useRef<HTMLButtonElement>(null);
+  const openSettings = () => setSettingsOpen(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [warning, setWarning] = useState("");
@@ -127,6 +130,9 @@ export function App() {
   const [stopGen, setStopGen] = useState(0);
   // ステータス取得はここ 1 か所(StatusPanel は props で受ける)。取得失敗中は offline
   const [status, setStatus] = useState<StatusResp | null>(null);
+  const provider = status?.provider ?? "anthropic";
+  const providerLabel = { anthropic: "Anthropic", openai: "OpenAI", gemini: "Gemini" }[provider];
+  const hasKey = status?.hasKey ?? false;
   const [offline, setOffline] = useState(false);
   // 開く/clone/停止の最中は、開始前に取得した古い status で info を巻き戻さない
   const busyRef = useRef(false);
@@ -181,7 +187,6 @@ export function App() {
     statusAppliedSuccessSeqRef.current = reqSeq;
     setStatus((prev) => (JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
     setOffline(false);
-    setHasKey(s.hasKey);
     if (clearStartupError || startupFailedRef.current) {
       startupFailedRef.current = false;
       setError("");
@@ -478,7 +483,20 @@ export function App() {
           mobileTab === "controls" ? "flex" : "hidden"
         } min-h-0 flex-1 flex-col overflow-y-auto border-r border-neutral-800 bg-surface lg:flex lg:w-[340px] lg:flex-none lg:shrink-0`}
       >
+        <SettingsModal
+          open={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+          onOpenerFocus={() => settingsRef.current?.focus()}
+          onSaved={({ activeProvider, providers }) => {
+            statusGenRef.current++;
+            const { model, hasKey } = providers[activeProvider];
+            setStatus(prev => ({ info: null, logs: [], ...prev, provider: activeProvider, model, hasKey }));
+          }}
+        />
         <ProjectBar
+          settingsRef={settingsRef}
+          provider={providerLabel}
+          onOpenSettings={openSettings}
           info={info}
           hasKey={hasKey}
           busy={busy}
@@ -522,6 +540,10 @@ export function App() {
         )}
         <div className="min-h-[420px] flex-1">
           <Chat
+            provider={provider}
+            providerLabel={providerLabel}
+            llmModel={status?.model}
+            onOpenSettings={openSettings}
             key={info?.root ?? "none"}
             root={info?.root}
             clearDraftNonce={stopGen}

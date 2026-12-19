@@ -566,3 +566,22 @@ describe("api.clone", () => {
     await expect(api.clone("https://example.test/mono.git")).rejects.toThrow(ApiError);
   });
 });
+
+it("AC-3C-122: getLlmSettings・saveLlmSettings・verifyLlm は、GET・PUT・POST を JSON ヘッダ付きで正しい URL へ送る", async () => {
+  const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response("{}"));
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    await api.getLlmSettings();
+    await api.saveLlmSettings({ activeProvider: "openai" });
+    await api.verifyLlm({ provider: "gemini" });
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init.method, new Headers(init.headers).get("content-type")])).toEqual([
+      ["/api/settings/llm", "GET", "application/json"],
+      ["/api/settings/llm", "PUT", "application/json"],
+      ["/api/settings/llm/verify", "POST", "application/json"],
+    ]);
+    expect(fetchMock.mock.calls[1][1].signal).toBeUndefined();
+    expect(fetchMock.mock.calls[2][1].signal).toBeTruthy();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

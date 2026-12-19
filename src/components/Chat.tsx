@@ -1,3 +1,4 @@
+import type { LlmProviderId } from "../lib/types.ts";
 import { useEffect, useRef, useState } from "react";
 import type {
   Candidate,
@@ -40,6 +41,10 @@ interface Props {
   /** 要素を選んだプレビューペイン */
   selectedFrom?: "before" | "after" | null;
   hasKey: boolean;
+  provider?: LlmProviderId;
+  providerLabel?: string;
+  llmModel?: string;
+  onOpenSettings?: () => void;
   selectionModeActive?: boolean;
   onDeselect?: () => void;
   /** プロジェクトを開く/clone/停止している間は旧プロジェクトへの操作を止める */
@@ -79,6 +84,10 @@ export function Chat({
   selected,
   selectedFrom,
   hasKey,
+  provider = "anthropic",
+  providerLabel = "Anthropic",
+  llmModel,
+  onOpenSettings,
   selectionModeActive = false,
   onDeselect,
   projectBusy = false,
@@ -178,16 +187,19 @@ export function Chat({
 
   useEffect(() => {
     let alive = true;
+    editModelRef.current = "";
+    setEditModels([]);
+    setEditModel("");
     api
       .getModels()
       .then(({ models, default: defaultModel }) => {
         if (!alive) return;
-        const stored = localStorage.getItem("uim:edit-model");
+        const stored = provider === "anthropic" ? localStorage.getItem("uim:edit-model") : null;
         const selectedModel =
           stored && models.some((model) => model.id === stored)
             ? stored
             : defaultModel;
-        localStorage.setItem("uim:edit-model", selectedModel);
+        if (provider === "anthropic") localStorage.setItem("uim:edit-model", selectedModel);
         editModelRef.current = selectedModel;
         setEditModels(models);
         setEditModel(selectedModel);
@@ -202,7 +214,7 @@ export function Chat({
     return () => {
       alive = false;
     };
-  }, []);
+  }, [provider, llmModel]);
 
   useEffect(() => {
     let alive = true;
@@ -782,7 +794,7 @@ export function Chat({
                 const model = event.target.value;
                 editModelRef.current = model;
                 setEditModel(model);
-                localStorage.setItem("uim:edit-model", model);
+                if (provider === "anthropic") localStorage.setItem("uim:edit-model", model);
               }}
               className="h-5 min-w-0 max-w-28 rounded-md border border-neutral-700 bg-neutral-900 px-1.5 text-xs font-normal text-neutral-300 outline-none transition-colors duration-150 hover:border-neutral-600 focus:border-accent-500 focus:ring-1 focus:ring-accent-500/30"
             >
@@ -986,7 +998,8 @@ export function Chat({
       <div className="border-t border-neutral-800 p-2">
         {!hasKey && (
           <div className="mb-1 text-xs text-red-400">
-            ANTHROPIC_API_KEY を .env に設定してください
+            <span>{providerLabel} の API キーが未設定です</span>{" "}
+            <button type="button" onClick={onOpenSettings} className="rounded px-1 py-1 text-accent-300 underline underline-offset-2">設定を開く</button>
           </div>
         )}
         {proposal?.diff && (

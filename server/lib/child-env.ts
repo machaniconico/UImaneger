@@ -2,18 +2,19 @@ import { dotenvInjectedKeys } from "./env.ts";
 import { foldEnvKey } from "./dotenv.ts";
 
 // 子プロセス(対象 dev サーバ・git・依存インストール等)へ渡す環境変数を組み立てる。
-// UImaneger 自身の秘密(ANTHROPIC_* / UIM_*)と .env から注入したキーは渡さない。
+// UImaneger 自身の秘密(各プロバイダのキー / ANTHROPIC_* / UIM_*)と .env から注入したキーは渡さない。
 // extra は呼び出し側が明示した値なので後勝ちで残し、フィルタしない。
-const STRIPPED_KEY = /^(ANTHROPIC_|UIM_)/i;
+const STRIPPED_KEY = /^(ANTHROPIC_|UIM_|OPENAI_API_KEY$|GEMINI_API_KEY$)/i;
 
 export function buildChildEnv(
   extra: NodeJS.ProcessEnv = {},
   base: NodeJS.ProcessEnv = process.env,
-  dotenvKeys: readonly string[] = dotenvInjectedKeys,
+  // 呼び出し側が除外名を指定した場合は、その一覧を使用する。
+  excludedKeys: readonly string[] = dotenvInjectedKeys,
   platform: NodeJS.Platform = process.platform
 ): NodeJS.ProcessEnv {
   const normalizeKey = platform === "win32" ? foldEnvKey : (key: string) => key;
-  const dropped = new Set(dotenvKeys.map(normalizeKey));
+  const dropped = new Set(excludedKeys.map(normalizeKey));
   const result: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(base)) {
     if (value === undefined) continue;

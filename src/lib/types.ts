@@ -131,3 +131,32 @@ export type GitResyncResult = { ok: true; info: ProjectInfo } & (
   | { mode: "worktree"; resynced: true; changed: boolean; head: string; previousHead: string }
   | { mode: "snapshot" | "none"; resynced: false; reason: "unsupported-mode" }
 );
+
+export type LlmProviderId = "anthropic" | "openai" | "gemini";
+export interface LlmSettingsView {
+  activeProvider: LlmProviderId;
+  providers: Record<LlmProviderId, {
+    label: "Anthropic" | "OpenAI" | "Gemini";
+    model: string;
+    defaultModel: string;
+    modelSource: "file" | "default";
+    hasKey: boolean;
+    keySource: "file" | "env" | "none";
+    envVar: "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "GEMINI_API_KEY";
+  }>;
+  storage: {
+    status: "ok" | "missing" | "invalid" | "insecure" | "symlink" | "unsupported-version" | "invalid-path";
+    displayPath: string;
+  };
+}
+export interface LlmSettingsPatch {
+  activeProvider?: LlmProviderId;
+  providers?: Partial<Record<LlmProviderId, { model?: string | null; apiKey?: string | null }>>;
+}
+export interface VerifyInput {
+  provider?: LlmProviderId;
+  model?: string;
+  apiKey?: string;
+}
+export type VerifyResult = { provider: LlmProviderId; model: string } &
+  ({ ok: true } | { ok: false; code: string; error: string });
