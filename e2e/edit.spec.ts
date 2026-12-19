@@ -152,13 +152,15 @@ test("keeps the instruction box and apply controls reachable in a short, narrow 
   const generate = page.getByRole("button", { name: /^差分を生成/ });
   const apply = page.getByRole("button", { name: "承認して適用" });
 
-  // プロジェクトを開き、狭い幅でもプレビューを潰さず横スクロールで右プレビュー(iframe)に届くこと
+  // プロジェクトを開き、狭い幅でもページを横スクロールせずタブから変更後の iframe に届くこと
   await page.getByRole("textbox", { name: "ローカルパスまたはGitリポジトリURL" }).fill(app.sample);
   await page.getByRole("button", { name: "開く", exact: true }).click();
   await expect(page.getByText("sample-app · Vite", { exact: true })).toBeVisible();
 
   const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
-  expect(scrollWidth).toBeGreaterThanOrEqual(1000);
+  expect(scrollWidth).toBe(900);
+  const tabs = page.getByRole("navigation", { name: "ペイン切替" });
+  await tabs.getByRole("button", { name: "変更後" }).click();
   await liveIframe.scrollIntoViewIfNeeded();
   await expect(liveIframe).toBeInViewport();
   const liveBox = await liveIframe.boundingBox();
@@ -172,6 +174,7 @@ test("keeps the instruction box and apply controls reachable in a short, narrow 
   }).toBe(true);
 
   // 要素を選択し、側パネルは縦スクロールで指示入力と生成ボタンに届くこと
+  await tabs.getByRole("button", { name: "操作" }).click();
   const selectBtn = page.getByRole("button", { name: "要素を選択" });
   await selectBtn.scrollIntoViewIfNeeded();
   await selectBtn.click();
@@ -195,6 +198,7 @@ test("keeps the instruction box and apply controls reachable in a short, narrow 
   await expect(log.getByText(`✓ ${relFile} に適用しました`, { exact: true })).toBeVisible();
   expect(await readFile(app.file, "utf8")).toBe(app.edited);
 
+  await tabs.getByRole("button", { name: "変更後" }).click();
   await liveIframe.scrollIntoViewIfNeeded();
   await expect(live.getByRole("heading", { name: editedHeading, exact: true })).toBeVisible();
 });

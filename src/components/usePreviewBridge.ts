@@ -20,6 +20,7 @@ interface Options {
   /** iframe 内のルートが変わった */
   onRoute?: (path: string) => void;
   /** iframe 内の文書がスクロールした */
+  onPong?: () => void;
   onScroll?: (position: ScrollPosition) => void;
 }
 
@@ -230,6 +231,7 @@ export function usePreviewBridge({
   onCandidate,
   focusOnSelect = true,
   onRoute,
+  onPong,
   onScroll,
 }: Options) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -280,6 +282,10 @@ export function usePreviewBridge({
       const frameWindow = iframeRef.current?.contentWindow;
       if (!frameWindow || e.source !== frameWindow) return;
       const d = e.data || {};
+      if (d.type === "uim:pong") {
+        onPong?.();
+        return;
+      }
       if (d.type === "uim:route") {
         // 対象アプリのスクリプトも同じ origin から送れるので、内容は必ず検証する
         if (typeof d.path !== "string" || !d.path.startsWith("/")) return;
@@ -317,7 +323,7 @@ export function usePreviewBridge({
     }
     window.addEventListener("message", handler);
     return () => window.removeEventListener("message", handler);
-  }, [acceptSelect, onSelect, onCancel, onCandidate, url]);
+  }, [acceptSelect, onSelect, onCancel, onCandidate, onPong, url]);
 
   useEffect(() => {
     const targetOrigin = originOf(url);
@@ -350,5 +356,6 @@ export function usePreviewBridge({
     [post]
   );
 
-  return { iframeRef, navigate, scrollTo };
+  const ping = useCallback(() => post({ type: "uim:ping" }), [post]);
+  return { iframeRef, navigate, scrollTo, ping };
 }

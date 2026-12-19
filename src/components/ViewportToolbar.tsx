@@ -5,6 +5,7 @@ import {
   type ViewportPresetId,
   type ViewportState,
 } from "../lib/viewport.ts";
+import type { CompareMode } from "../lib/comparison.ts";
 import type { TargetPlatform } from "../lib/types.ts";
 import { normalizePreviewPath } from "../lib/preview-path.ts";
 
@@ -14,7 +15,18 @@ export interface StreamTargetInfo {
   label?: string;
 }
 
+interface ComparisonControls {
+  mode: CompareMode;
+  reason: string;
+  selecting?: boolean;
+  ready: boolean;
+  value: number;
+  onMode: (mode: CompareMode) => void;
+  onValue: (value: number) => void;
+}
+
 interface Props {
+  comparison?: ComparisonControls;
   value: ViewportState;
   onChange: (next: ViewportState) => void;
   platform?: TargetPlatform;
@@ -54,6 +66,7 @@ export function ViewportToolbar({
   navigationDisabled = false,
   syncEnabled = true,
   onSyncChange,
+  comparison,
 }: Props) {
   const dims = resolveViewportDimensions(value);
   const badge = platform ? PLATFORM_BADGE[platform] : null;
@@ -109,7 +122,7 @@ export function ViewportToolbar({
 
   return (
     <div
-      className="border-b border-neutral-800 bg-surface px-3 py-1.5 text-[11px] text-neutral-300"
+      className="shrink-0 border-b border-neutral-800 bg-surface px-3 py-1.5 text-[11px] text-neutral-300"
       aria-label="プレビュー表示設定"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -263,6 +276,8 @@ export function ViewportToolbar({
         </div>
       )}
 
+      {comparison && !streamStatus?.connected && <CompareControls {...comparison} />}
+
       {drawerOpen && !streamStatus?.connected && (
         <form
           onSubmit={handleConnect}
@@ -318,6 +333,62 @@ export function ViewportToolbar({
           )}
         </form>
       )}
+    </div>
+  );
+}
+
+function CompareControls({ mode, reason, selecting, ready, value, onMode, onValue }: ComparisonControls) {
+  const label = mode === "wipe" ? "比較の境界位置" : "変更後の不透明度";
+  const hint = reason || (!ready ? "比較用の接続を確認中…"
+    : mode === "opacity" && value > 0 && value < 100 ? "画面の操作は左右並列で行えます" : "");
+  const select = useRef<HTMLSelectElement>(null);
+  const focused = useRef(false);
+  useEffect(() => {
+    if (!focused.current || (ready && !reason)) return;
+    focused.current = false;
+    if (!reason) select.current?.focus();
+    else if (!selecting) document.getElementById("uim-viewport-preset")?.focus();
+  }, [ready, reason, selecting]);
+
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-x-3 border-t border-neutral-800 pt-1 text-xs">
+      <label className="flex items-center gap-2">
+        比較表示
+        <select
+          ref={select}
+          onFocus={() => { focused.current = true; }}
+          onBlur={e => { if (!e.currentTarget.disabled) focused.current = false; }}
+          aria-label="比較表示"
+          value={mode}
+          disabled={!!reason}
+          aria-describedby={hint ? "comparison-hint" : undefined}
+          className="h-11 cursor-pointer rounded-md border border-neutral-700 bg-neutral-900 px-2 focus-visible:ring-2 focus-visible:ring-accent-400 disabled:cursor-default disabled:opacity-50"
+          onChange={e => onMode(e.target.value as CompareMode)}
+        >
+          <option value="side-by-side">左右並列</option>
+          <option value="wipe">境界スライダー</option>
+          <option value="opacity">透過オーバーレイ</option>
+        </select>
+      </label>
+      {mode !== "side-by-side" && (
+        <label className="flex min-w-0 flex-wrap items-center gap-x-2">
+          {label}
+          <input
+            id="uim-comparison-range"
+            type="range" min={0} max={100} step={1}
+            aria-label={label}
+            aria-valuetext={`${value}%`}
+            value={value}
+            disabled={!ready}
+            onFocus={() => { focused.current = true; }}
+            onBlur={e => { if (!e.currentTarget.disabled) focused.current = false; }}
+            onChange={e => onValue(e.target.valueAsNumber)}
+            className="h-11 w-32 cursor-pointer accent-accent-400 disabled:cursor-default disabled:opacity-50"
+          />
+          <span className="w-9 text-right tabular-nums text-accent-300">{value}%</span>
+        </label>
+      )}
+      <span id="comparison-hint" aria-live="polite" className="text-neutral-400">{hint}</span>
     </div>
   );
 }

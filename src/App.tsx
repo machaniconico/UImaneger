@@ -9,6 +9,8 @@ import {
   type ViewportState,
 } from "./lib/viewport.ts";
 import { ProjectBar } from "./components/ProjectBar.tsx";
+import { DEFAULT_COMPARISON, percent, type FrameStatus } from "./lib/comparison.ts";
+import { PreviewComparison } from "./components/PreviewComparison.tsx";
 import { BeforePreview } from "./components/BeforePreview.tsx";
 import { AfterPreview } from "./components/AfterPreview.tsx";
 import { StreamPreview } from "./components/StreamPreview.tsx";
@@ -95,8 +97,32 @@ export function App() {
   const [beforeReloadKey, setBeforeReloadKey] = useState(0);
   const [reloadKey, setReloadKey] = useState(0);
   const [viewport, setViewport] = useState<ViewportState>(DEFAULT_VIEWPORT);
-  const [mobileTab, setMobileTab] = useState<MobileTab>("controls");
   const [streamStatus, setStreamStatus] = useState<StreamTargetInfo>({ connected: false });
+  const [mobileView, setMobileView] = useState({ controls: true, pane: "before" as PaneId });
+  const mobileTab = mobileView.controls ? "controls" : mobileView.pane;
+  function setMobileTab(tab: MobileTab) {
+    setMobileView(prev => tab === "controls"
+      ? { ...prev, controls: true }
+      : { controls: false, pane: tab });
+  }
+  const [comparison, setComparison] = useState(DEFAULT_COMPARISON);
+  const [draftDivider, setDraftDivider] = useState<number | null>(null);
+  const [beforeStatus, setBeforeStatus] = useState<FrameStatus>("unavailable");
+  const [afterStatus, setAfterStatus] = useState<FrameStatus>("unavailable");
+  const ready = beforeStatus === "ready" && afterStatus === "ready";
+  const reason = selectMode ? "要素選択中は左右並列で表示します"
+    : !info?.running || info.beforeProxyPort == null || info.afterProxyPort == null
+      ? "比較には両方のプレビューが必要です"
+    : info.beforeError || beforeStatus === "error" || afterStatus === "error"
+      ? "比較できません。エラーのあるプレビューを再読込してください"
+    : "";
+  const mode = reason || streamStatus.connected ? "side-by-side" : comparison.requestedMode;
+  const stacked = mode !== "side-by-side";
+  const divider = draftDivider ?? comparison.dividerPercent;
+  function changePercent(value: number) {
+    const key = mode === "wipe" ? "dividerPercent" : "afterOpacityPercent";
+    setComparison(prev => ({ ...prev, [key]: percent(value, prev[key]) }));
+  }
   // ユーザ操作による明示的な停止ごとに進め、Chat の未送信入力をリセットする
   const [stopGen, setStopGen] = useState(0);
   // ステータス取得はここ 1 か所(StatusPanel は props で受ける)。取得失敗中は offline
@@ -124,6 +150,7 @@ export function App() {
 
   function handleStopped() {
     pruneInstructionDrafts(undefined);
+    setComparison(DEFAULT_COMPARISON);
     setStopGen((g) => g + 1);
   }
 
@@ -320,13 +347,10 @@ export function App() {
     setSelection(null);
     setSelectMode(false);
     setSelectFocusPane("before");
+    setComparison(DEFAULT_COMPARISON);
     previewSync.reset();
     setViewport(recommendedViewportForPlatform(info?.platform));
   }, [info?.root]);
-
-  useEffect(() => {
-    if (selectMode) setMobileTab(selectFocusPane);
-  }, [selectMode]);
 
   // 編集適用・undo 時に右(After)を更新するための合図 (US-005 が dispatch)。
   // HMR のある dev server では iframe を作り直さず、既に接続済みの HMR に更新を任せる。
@@ -369,6 +393,7 @@ export function App() {
   }
 
   function startSelect(pane: PaneId) {
+    setMobileTab(pane);
     setSelectFocusPane(pane);
     setSelectMode(true);
   }
@@ -376,7 +401,10 @@ export function App() {
   function handleSetSelectMode(next: boolean) {
     // 続けて編集するときは、直前に選んだペインから始める
     if (next) startSelect(selection?.pane ?? "before");
-    else setSelectMode(false);
+    else {
+      setSelectMode(false);
+      setMobileTab("controls");
+    }
   }
 
   function handleNavigate(path: string) {
@@ -417,25 +445,23 @@ export function App() {
   }
 
   return (
-    <div className="flex h-full flex-col bg-base text-neutral-200 md:min-w-[1000px] md:flex-row">
-      {/* モバイル幅用タブ切替バー (md 以上では非表示) */}
+    <div className="flex h-full flex-col bg-base text-neutral-200 lg:min-w-[1000px] lg:flex-row">
+      {/* モバイル幅用タブ切替バー (lg 以上では非表示) */}
       <nav
         aria-label="ペイン切替"
-        className="flex shrink-0 border-b border-neutral-800 bg-surface text-xs md:hidden"
+        className="flex shrink-0 border-b border-neutral-800 bg-surface text-xs lg:hidden"
       >
         {(
-          [
-            ["controls", "操作"],
-            ["before", "編集前"],
-            ["after", "変更後"],
-          ] as const
+          stacked
+            ? [["controls", "操作"], [mobileView.pane, "比較"]] as const
+            : [["controls", "操作"], ["before", "編集前"], ["after", "変更後"]] as const
         ).map(([id, label]) => (
           <button
             key={id}
             type="button"
             aria-pressed={mobileTab === id}
             onClick={() => setMobileTab(id)}
-            className={`flex-1 py-2 text-center font-medium transition-colors ${
+            className={`min-h-11 flex-1 py-2 text-center font-medium transition-colors ${
               mobileTab === id
                 ? "border-b-2 border-accent-500 text-white"
                 : "text-neutral-400 hover:text-neutral-200"
@@ -450,7 +476,7 @@ export function App() {
       <aside
         className={`${
           mobileTab === "controls" ? "flex" : "hidden"
-        } min-h-0 flex-1 flex-col overflow-y-auto border-r border-neutral-800 bg-surface md:flex md:w-[340px] md:flex-none md:shrink-0`}
+        } min-h-0 flex-1 flex-col overflow-y-auto border-r border-neutral-800 bg-surface lg:flex lg:w-[340px] lg:flex-none lg:shrink-0`}
       >
         <ProjectBar
           info={info}
@@ -528,7 +554,7 @@ export function App() {
       <div
         className={`${
           mobileTab === "controls" ? "hidden" : "flex"
-        } min-h-0 min-w-0 flex-1 flex-col md:flex`}
+        } min-h-0 min-w-0 flex-1 flex-col overflow-y-auto lg:flex`}
       >
         <ViewportToolbar
           value={viewport}
@@ -542,6 +568,12 @@ export function App() {
           navigationDisabled={info?.afterProxyPort == null && info?.beforeProxyPort == null}
           syncEnabled={syncEnabled}
           onSyncChange={setSyncEnabled}
+          comparison={{
+            mode, reason, ready, selecting: selectMode,
+            value: mode === "wipe" ? divider : comparison.afterOpacityPercent,
+            onMode: requestedMode => setComparison(prev => ({ ...prev, requestedMode })),
+            onValue: changePercent,
+          }}
         />
         {streamStatus.connected ? (
           <div className="min-h-0 flex-1">
@@ -553,20 +585,25 @@ export function App() {
             />
           </div>
         ) : (
-        <div className="flex min-h-0 flex-1">
-          {/* 中央: 編集前 */}
-          <main
-            className={`${
-              mobileTab === "before" ? "flex" : "hidden"
-            } min-w-0 flex-1 border-r border-neutral-800 md:flex`}
+          <PreviewComparison
+            mode={mode}
+            tab={mobileTab}
+            viewport={viewport}
+            ready={ready}
+            divider={divider}
+            dragging={draftDivider !== null}
+            opacity={comparison.afterOpacityPercent}
+            onDrag={setDraftDivider}
+            onCommit={changePercent}
           >
             <BeforePreview
+              onStatus={setBeforeStatus}
               reloadKey={beforeReloadKey}
               key={info?.root ?? "none"}
               info={info}
               selectMode={selectMode}
               onSelect={(d) => onSelect(d, "before")}
-              onCancel={() => setSelectMode(false)}
+              onCancel={() => handleSetSelectMode(false)}
               viewport={viewport}
               focusOnSelect={selectFocusPane === "before"}
               onRequestSelect={() => startSelect("before")}
@@ -577,22 +614,15 @@ export function App() {
               }
               peerRef={beforePeerRef}
             />
-          </main>
-
-          {/* 右: 変更後 */}
-          <section
-            className={`${
-              mobileTab === "after" ? "flex" : "hidden"
-            } min-w-0 flex-1 md:flex`}
-          >
             <AfterPreview
+              onStatus={setAfterStatus}
               key={info?.root ?? "none"}
               info={info}
               reloadKey={reloadKey}
               viewport={viewport}
               selectMode={selectMode}
               onSelect={(d) => onSelect(d, "after")}
-              onCancel={() => setSelectMode(false)}
+              onCancel={() => handleSetSelectMode(false)}
               focusOnSelect={selectFocusPane === "after"}
               onRequestSelect={() => startSelect("after")}
               navigation={activeRoute.navigation}
@@ -602,8 +632,7 @@ export function App() {
               }
               peerRef={afterPeerRef}
             />
-          </section>
-        </div>
+          </PreviewComparison>
         )}
       </div>
     </div>

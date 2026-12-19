@@ -1,0 +1,301 @@
+import {
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type Ref,
+} from "react";
+import type { DomDescriptor, ProjectInfo } from "../lib/types.ts";
+import {
+  DEFAULT_VIEWPORT,
+  resolveViewportDimensions,
+  type ViewportState,
+} from "../lib/viewport.ts";
+import { PreviewOverlay } from "./PreviewOverlay.tsx";
+import { createPortal } from "react-dom";
+import { ComparisonContext } from "./PreviewComparison.tsx";
+import type { FrameStatus } from "../lib/comparison.ts";
+import { usePreviewBridge } from "./usePreviewBridge.ts";
+import { INITIAL_NAVIGATION, useFramePath, type PreviewNavigation } from "./useFramePath.ts";
+import type { PreviewPeer, ScrollPosition } from "../lib/preview-sync.ts";
+
+export const LOAD_TIMEOUT_MS = 15000;
+
+export interface PreviewProps {
+  onStatus?: (status: FrameStatus) => void;
+  reloadKey?: number;
+  info: ProjectInfo | null;
+  selectMode?: boolean;
+  onSelect?: (d: DomDescriptor) => void;
+  /** iframe 内で Esc により選択モードが取り消された */
+  onCancel?: () => void;
+  viewport?: ViewportState;
+  /** 選択モード開始時にこのペインへフォーカスを移すか */
+  focusOnSelect?: boolean;
+  /** このペインにフォーカスを置いて選択モードを始める */
+  onRequestSelect?: () => void;
+  /** パスバーからの移動要求 */
+  navigation?: PreviewNavigation;
+  onRouteChange?: (path: string) => void;
+  onScrollChange?: (position: ScrollPosition) => void;
+  /** 同期の指示を受け取る口 */
+  peerRef?: Ref<PreviewPeer>;
+}
+
+export function PreviewPane({
+  pane,
+  onStatus,
+  info,
+  reloadKey = 0,
+  selectMode = false,
+  onSelect,
+  onCancel,
+  viewport = DEFAULT_VIEWPORT,
+  focusOnSelect = pane === "before",
+  onRequestSelect,
+  navigation = INITIAL_NAVIGATION,
+  onRouteChange,
+  onScrollChange,
+  peerRef,
+}: PreviewProps & { pane: "before" | "after" }) {
+  const before = pane === "before";
+  const label = before ? "編集前" : "変更後";
+  const comparison = useContext(ComparisonContext);
+  const stacked = comparison?.stacked ?? false;
+  const headerHost = comparison?.[pane];
+  const port = before ? info?.beforeProxyPort : info?.afterProxyPort;
+  const dims = resolveViewportDimensions(viewport);
+  const [candidate, setCandidate] = useState("");
+  const [manualReload, setManualReload] = useState(0);
+  const url = port != null ? `http://localhost:${port}/` : "";
+  const [phase, setPhase] = useState<"loading" | "checking" | "ready" | "failed" | "timeout">(
+    "loading"
+  );
+  const [loadId, setLoadId] = useState(0);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { frameKey, framePath, trackPath } = useFramePath(
+    navigation,
+    `${url}-${reloadKey}-${manualReload}-${info?.running}`
+  );
+  const src = url ? new URL(framePath, url).href : "";
+  const beforeError = before && info?.beforeError;
+  const errorMessage = beforeError
+    ? beforeError
+    : phase === "failed"
+      ? "対象アプリに接続できません — 起動ログを確認してください"
+      : null;
+  const idleStopped = info?.running === false && !errorMessage;
+  const { iframeRef, navigate, scrollTo, ping } = usePreviewBridge({
+    url,
+    selectMode,
+    acceptSelect: true,
+    onPong: () => {
+      if (phase !== "checking" && phase !== "timeout") return;
+      clearTimer();
+      setPhase("ready");
+    },
+    onSelect,
+    onCancel,
+    onCandidate: (c) => {
+      // 選択モード開始時は両ペインが初期候補を通知する。二重の読み上げを避けて操作中の側だけ出す
+      if (!focusOnSelect && document.activeElement !== iframeRef.current) return;
+      setCandidate(c.text ? `${c.tag} "${c.text}"` : c.tag);
+    },
+    focusOnSelect,
+    onRoute: (path) => {
+      trackPath(path);
+      onRouteChange?.(path);
+    },
+    onScroll: onScrollChange,
+  });
+  useImperativeHandle(peerRef, () => ({ navigate, scrollTo }), [navigate, scrollTo]);
+
+  useEffect(() => {
+    if (!selectMode) setCandidate("");
+  }, [selectMode]);
+
+  function clearTimer() {
+    if (timer.current != null) clearTimeout(timer.current);
+    timer.current = null;
+  }
+
+  function startTimer() {
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      setPhase((prev) => (prev === "checking" ? "timeout" : "failed"));
+    }, LOAD_TIMEOUT_MS);
+  }
+
+  // load で起動表示を消す。比較だけは同じ期限内に inspector の応答も待つ。
+  useLayoutEffect(() => {
+    setPhase("loading");
+    if (!url || info?.running === false) return;
+    startTimer();
+    const iframe = iframeRef.current;
+    function fail() {
+      clearTimer();
+      setPhase("failed");
+    }
+    iframe?.addEventListener("error", fail);
+    return () => {
+      iframe?.removeEventListener("error", fail);
+      clearTimer();
+    };
+  }, [frameKey]);
+
+  // 受信ハンドラが checking に切り替わった後に送る。高速な応答も取りこぼさない。
+  useEffect(() => {
+    if (phase === "checking") ping();
+  }, [phase, loadId, ping]);
+
+  const status: FrameStatus =
+    !url || idleStopped
+      ? "unavailable"
+      : errorMessage || phase === "timeout"
+        ? "error"
+        : phase === "ready"
+          ? "ready"
+          : "loading";
+  useLayoutEffect(() => {
+    onStatus?.(status);
+    return () => onStatus?.("unavailable");
+  }, [onStatus, status]);
+
+  const header = (
+    <>
+      <div className="flex min-h-11 flex-wrap shrink-0 items-center justify-between border-b border-neutral-800 bg-surface px-2 text-[11px] font-medium text-neutral-300">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              info?.running
+                ? "animate-pulse bg-green-400 motion-reduce:animate-none"
+                : "bg-neutral-600"
+            }`}
+          />
+          {info?.running && <span className="sr-only">稼働中</span>}
+          <span>{before ? "編集前 (HEAD)" : "変更後 (ライブ)"}</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {url && info?.running && !selectMode && onRequestSelect && (
+            <button
+              type="button"
+              onClick={onRequestSelect}
+              aria-label={`ここから選択(${label})`}
+              className="min-h-11 min-w-11 rounded-md px-1 text-xs text-neutral-400 hover:bg-raised hover:text-neutral-200"
+            >
+              ここから選択
+            </button>
+          )}
+          {url && (
+            <button
+              onClick={() => setManualReload((n) => n + 1)}
+              className="min-h-11 min-w-11 rounded-md px-1 text-xs text-neutral-400 hover:bg-raised hover:text-neutral-200"
+            >
+              再読込
+            </button>
+          )}
+          {before && info?.gitMode && (
+            <span className="text-[10px] text-neutral-500">
+              {info.gitMode === "worktree"
+                ? "git worktree"
+                : info.gitMode === "snapshot"
+                  ? "スナップショット"
+                  : "git無し(後と同一)"}
+            </span>
+          )}
+        </div>
+      </div>
+      {before && info?.previewNote && (
+        <div
+          role="note"
+          className="shrink-0 [overflow-wrap:anywhere] border-b border-amber-900/70 bg-amber-950/80 px-3 py-1.5 text-[11px] text-amber-200"
+        >
+          {info.previewNote}
+        </div>
+      )}
+      {phase === "timeout" && onStatus && (
+        <p className="bg-amber-950 px-3 py-1 text-xs text-amber-200">
+          {label}の比較用の接続を確認できません。再読込してください。
+        </p>
+      )}
+    </>
+  );
+
+  return (
+    <div className="relative flex h-full w-full flex-col bg-white">
+      {headerHost ? createPortal(header, headerHost) : header}
+      <div
+        className={`relative min-h-0 flex-1 ${
+          dims && !stacked ? "overflow-auto bg-neutral-950 p-4" : ""
+        }`}
+      >
+        {selectMode && (
+          <div className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded-full bg-accent-600 px-3 py-1 text-xs text-white shadow-lg shadow-accent-950/20">
+            {/* キー操作の案内はフォーカスを置く側だけに出す */}
+            {focusOnSelect
+              ? "選択モード: クリック、または 矢印キーで移動、Enter で選択、Esc で終了"
+              : "選択モード: こちらもクリックで選択できます"}
+          </div>
+        )}
+        <div aria-live="polite" className="sr-only">
+          {candidate}
+        </div>
+        {url ? (
+          <div
+            data-testid={dims ? `${pane}-device-frame` : undefined}
+            style={dims ?? undefined}
+            className={dims ? "mx-auto overflow-hidden bg-white ring-2 ring-neutral-700" : "h-full"}
+          >
+            <iframe
+              key={frameKey}
+              ref={iframeRef}
+              src={src}
+              title={`${label}プレビュー`}
+              tabIndex={stacked ? -1 : undefined}
+              style={{ pointerEvents: comparison?.blocked[pane] ? "none" : undefined }}
+              onLoad={() => {
+                if (idleStopped) return;
+                if (!onStatus) {
+                  clearTimer();
+                  setPhase("ready");
+                  return;
+                }
+                if (timer.current == null) startTimer();
+                setPhase("checking");
+                setLoadId((id) => id + 1);
+              }}
+              className="block h-full w-full border-0"
+            />
+          </div>
+        ) : (
+          <div className="flex h-full items-center justify-center bg-neutral-950 p-6">
+            {errorMessage ? null : (
+              <div className="flex max-w-xs flex-col items-center rounded-xl border border-neutral-800 bg-neutral-900/80 px-8 py-7 text-center shadow-xl shadow-black/20">
+                <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-800">
+                  <div className="h-4 w-6 rounded-sm border border-neutral-500">
+                    <div className="mx-auto mt-4 h-px w-3 bg-neutral-500" />
+                  </div>
+                </div>
+                <span className="text-sm leading-6 text-neutral-400">
+                  プロジェクトを開くと{before ? "編集前の画面" : "変更後のプレビュー"}が表示されます
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+        {errorMessage ? (
+          <PreviewOverlay tone="error" message={errorMessage} />
+        ) : idleStopped ? (
+          <PreviewOverlay
+            tone="loading"
+            message={before ? "停止中です。「開く」で再表示します。" : "停止中です…"}
+          />
+        ) : url && phase === "loading" ? (
+          <PreviewOverlay tone="loading" message="起動中..." />
+        ) : null}
+      </div>
+    </div>
+  );
+}

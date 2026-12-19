@@ -102,3 +102,24 @@ describe("ViewportToolbar のパスバー", () => {
     expect(screen.getByRole("button", { name: "移動" })).toHaveProperty("disabled", true);
   });
 });
+
+describe("比較表示", () => {
+  afterEach(cleanup);
+  it("範囲、現在値、読込中の無効状態を伝え、接続中は比較を隠す", async () => {
+    const comparison = {
+      mode: "wipe" as const, value: 23, ready: false, reason: "",
+      onMode: vi.fn(), onValue: vi.fn(),
+    };
+    const { rerender } = setup({ comparison });
+    const slider = screen.getByRole("slider", { name: "比較の境界位置" }) as HTMLInputElement;
+    expect(slider.disabled).toBe(true);
+    expect([slider.min, slider.max, slider.step, slider.getAttribute("aria-valuetext")])
+      .toEqual(["0", "100", "1", "23%"]);
+    rerender({ comparison: { ...comparison, ready: true } });
+    expect(slider.disabled).toBe(false);
+    await userEvent.selectOptions(screen.getByLabelText("比較表示"), "opacity");
+    expect(comparison.onMode).toHaveBeenCalledWith("opacity");
+    rerender({ streamStatus: { connected: true } });
+    expect(screen.queryByLabelText("比較表示")).toBeNull();
+  });
+});
