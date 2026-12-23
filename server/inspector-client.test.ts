@@ -74,6 +74,7 @@ function loadInspector(referrer = "https://editor.example/projects/1"): {
 
   const module = { exports: {} };
   const context = vm.createContext({
+    Date,
     window: win,
     document: doc,
     URL,
@@ -747,6 +748,7 @@ function loadSyncInspector() {
     body: null,
   };
   const context = vm.createContext({
+    Date,
     window: win,
     document: doc,
     URL,
@@ -889,5 +891,159 @@ describe("inspector route / scroll sync", () => {
     t.win.scrollY = 350;
     t.emit("scroll", { target: t.doc });
     expect(t.ofType("uim:scroll")).toHaveLength(1);
+  });
+});
+
+describe("Phase 4b inspector", () => {
+  const origin = PARENT_ORIGINS[0];
+  it("computes contrast through transparent ancestors and keeps breadcrumbs out of hints", () => {
+    const { doc, helpers } = loadInspector();
+    doc.body.innerHTML = '<main style="background:white">' + "<section>".repeat(6) +
+      '<div class="a b c d e f" data-component="Card"><span data-testid="label" style="color:#777;font-size:16px">Label</span>';
+    const el = doc.querySelector("span")!;
+    const d = helpers.describe(el) as import("./lib/types.ts").DomDescriptor;
+    expect(d.styles).toMatchObject({ fontSize: "16px", contrastRatio: 4.5, contrastPassAA: false });
+    expect(d.ancestors).toHaveLength(6);
+    expect(d.ancestors?.[0]).toMatchObject({ tag: "div", classes: ["a","b","c","d","e"], componentName: "Card" });
+    expect(d.hints).toEqual({ "data-testid": "label" });
+    el.style.fontSize = "24px";
+    expect(helpers.describe(el)).toMatchObject({ styles: { contrastPassAA: true } });
+  });
+
+  it("composites translucent backgrounds from the bottom up, defaulting to white", () => {
+    const { doc, helpers } = loadInspector();
+    doc.body.innerHTML = '<div style="background:white"><span style="color:#fff;background:rgba(0,0,0,.9)">Label</span></div>';
+    const el = doc.querySelector("span")!;
+    expect(helpers.describe(el)).toMatchObject({ styles: { contrastRatio: 17.5, contrastPassAA: true } });
+
+    el.parentElement!.style.background = "rgba(0,0,0,.5)";
+    el.style.background = "rgba(255,255,255,.5)";
+    expect(helpers.describe(el)).toMatchObject({ styles: { contrastRatio: 1.8, contrastPassAA: false } });
+  });
+
+  it.each([
+    ["color:oklch(0.2 0 0)", ""],
+    ["background:oklch(0.2 0 0)", ""],
+    ["background-image:linear-gradient(red,blue)", ""],
+    ["", "background:oklch(0.2 0 0)"],
+    ["", "background-image:linear-gradient(red,blue)"],
+  ])("omits contrast for unsupported styles on the element (%s) or parent (%s)", (child, parent) => {
+    const { doc, helpers } = loadInspector();
+    doc.body.innerHTML = `<div style="${parent}"><span style="color:white;${child}">Label</span></div>`;
+    const d = helpers.describe(doc.querySelector("span")!) as import("./lib/types.ts").DomDescriptor;
+    expect(d.styles).toHaveProperty("color");
+    expect(d.styles).not.toHaveProperty("contrastRatio");
+    expect(d.styles).not.toHaveProperty("contrastPassAA");
+  });
+
+  it("keeps form breadcrumbs when a named control shadows form.id", () => {
+    const { doc, helpers } = loadInspector();
+    doc.body.innerHTML = '<form><input name="id"></form>';
+    const form = doc.forms[0];
+    const input = form.firstElementChild!;
+    Object.defineProperty(form, "id", { value: input });
+    const d = helpers.describe(input) as import("./lib/types.ts").DomDescriptor;
+    expect(d.ancestors?.[0]).toMatchObject({ tag: "form", domPath: "form" });
+    expect(d.ancestors?.[0]).not.toHaveProperty("id");
+  });
+
+  it("selects and highlights B despite an earlier nested match in the shadow root", () => {
+    const { doc, helpers, messages, dispatchParentMessage: send } = loadInspector();
+    const shadow = doc.body.appendChild(doc.createElement("div")).attachShadow({ mode: "open" });
+    shadow.innerHTML = "<section><div><span>A</span></div></section><div><span>B</span></div>";
+    const [a, b] = shadow.querySelectorAll("span");
+    const scrollA = vi.fn(), scrollB = vi.fn();
+    Object.assign(a, { scrollIntoView: scrollA });
+    Object.assign(b, { scrollIntoView: scrollB });
+    const payload = { domPath: helpers.describe(b).domPath };
+    send({ type: "uim:ping" }, origin);
+    messages.length = 0;
+    send({ type: "uim:highlight", payload }, origin);
+    expect(scrollA).not.toHaveBeenCalled();
+    expect(scrollB).toHaveBeenCalledOnce();
+    send({ type: "uim:select-path", payload }, origin);
+    expect(messages[0].message).toMatchObject({ type: "uim:selected", payload: { textSnippet: "B" } });
+  });
+
+  it("limits distinct runtime errors to five per rolling second", () => {
+    vi.useFakeTimers();
+    try {
+      const { win, messages, dispatchParentMessage: send } = loadInspector();
+      send({ type: "uim:ping" }, origin);
+      messages.length = 0;
+      const emit = (message: string) => win.dispatchEvent(new ErrorEvent("error", { message }));
+      emit("first");
+      vi.advanceTimersByTime(500);
+      for (let i = 0; i < 8; i++) emit(String(i));
+      expect(messages).toHaveLength(5);
+      vi.advanceTimersByTime(500);
+      emit("4");
+      emit("5");
+      expect(messages).toHaveLength(6);
+      expect(messages[5].message).toMatchObject({ payload: { message: "4" } });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("requires a pinned parent for path selection across shadow roots", () => {
+    const { doc, win, dispatchParentMessage: send, messages, helpers } = loadInspector();
+    doc.body.innerHTML = '<div id="host"></div><button id="save"></button>';
+    const shadow = doc.body.firstElementChild!.attachShadow({mode:"open"});
+    shadow.innerHTML = '<button id="save">Shadow</button>';
+    const payload = { domPath: helpers.describe(shadow.firstElementChild!).domPath };
+    const data = {type:"uim:select-path", payload};
+    send(data, origin);
+    expect(messages).toHaveLength(0);
+    send({type:"uim:ping"}, origin);
+    messages.length = 0;
+    send(data, PARENT_ORIGINS[1]);
+    win.dispatchEvent(new MessageEvent("message", { data, origin, source: win }));
+    send({...data, payload:{domPath:"["}}, origin);
+    send({...data, payload:{domPath:"#missing"}}, origin);
+    expect(messages).toHaveLength(0);
+    send(data, origin);
+    expect(messages[0]).toMatchObject({ targetOrigin: origin, message: {type:"uim:selected", payload:{textSnippet:"Shadow"}} });
+  });
+
+  it.each([true, false])("highlights independently for 1500ms (reduced %s)", reduced => {
+    vi.useFakeTimers();
+    try {
+      const { doc, win, dispatchParentMessage: send } = loadInspector();
+      doc.body.innerHTML = '<button id="target"></button>';
+      const scroll = vi.fn(), animate = vi.fn();
+      Object.assign(doc.body.firstElementChild!, { scrollIntoView: scroll });
+      Object.assign(win, { matchMedia: () => ({ matches: reduced }) });
+      Object.assign(Object.getPrototypeOf(doc.createElement("div")), { animate });
+      send({type:"uim:setEnabled", value:true}, origin);
+      vi.advanceTimersByTime(10);
+      const overlay = doc.documentElement.lastElementChild;
+      scroll.mockClear();
+      const data = {type:"uim:highlight", payload:{domPath:"#target"}};
+      send(data, PARENT_ORIGINS[1]);
+      expect(scroll).not.toHaveBeenCalled();
+      send(data, origin);
+      expect(scroll).toHaveBeenCalledWith({block:"nearest",behavior: reduced ? "auto" : "smooth"});
+      expect(animate).toHaveBeenCalledTimes(reduced ? 0 : 1);
+      vi.advanceTimersByTime(1499);
+      expect(doc.documentElement.lastElementChild).not.toBe(overlay);
+      vi.advanceTimersByTime(1);
+      expect(doc.documentElement.lastElementChild).toBe(overlay);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("gates, truncates and throttles runtime errors", () => {
+    const { win, messages, dispatchParentMessage: send } = loadInspector();
+    const emit = () => win.dispatchEvent(new ErrorEvent("error", {message:"x".repeat(500),filename:"app.js",lineno:3}));
+    emit();
+    expect(messages).toHaveLength(0);
+    send({type:"uim:ping"}, origin);
+    messages.length = 0;
+    emit();
+    emit();
+    win.dispatchEvent(Object.assign(new Event("unhandledrejection"), {reason:new Error("oops")}));
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toMatchObject({targetOrigin:origin,message:{type:"uim:runtime-error",payload:{
+      kind:"error",message:"x".repeat(400),source:"app.js",line:3,timestamp:expect.any(Number)
+    }}});
+    expect(messages[1].message).toMatchObject({payload:{kind:"unhandledrejection",message:"oops"}});
   });
 });

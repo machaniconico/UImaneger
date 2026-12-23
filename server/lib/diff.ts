@@ -12,7 +12,7 @@ const MAX_LCS_CELLS = 2_000_000;
 const MAX_LCS_LINES = 20_000;
 
 /** CRLF/CR を LF に正規化してから行配列へ。空文字列は空配列。末尾の空行は取り除く。 */
-function splitLines(text: string): string[] {
+export function splitLines(text: string): string[] {
   if (text === "") return [];
   const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const parts = normalized.split("\n");
@@ -310,4 +310,74 @@ export function createUnifiedDiff(
   }
 
   return header + blocks.join("\n") + "\n";
+}
+
+/** 元の行番号で全ハンクを検証し、採用した変更だけを出力する。 */
+export function applySelectedHunks(
+  original: string,
+  unifiedDiff: string,
+  selectedHunkIndices: number[]
+): string {
+  const selected = new Set(selectedHunkIndices);
+  if (selected.size !== selectedHunkIndices.length ||
+      selectedHunkIndices.some(i => !Number.isSafeInteger(i) || i < 0))
+    throw new Error("Invalid hunk index");
+  const lines = splitLines(unifiedDiff);
+  let pos = 0;
+  if (lines[0]?.startsWith("--- ") && lines[1]?.startsWith("+++ ")) pos = 2;
+  if (pos === lines.length) throw new Error("Invalid diff: missing hunk");
+
+  const bom = original.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const text = original.slice(bom.length);
+  const source = splitLines(text);
+  const endings = text.match(/\r\n?|\n/g) ?? [];
+  const eol = endings[0] ?? "\n";
+  const output = [bom];
+  let old = 0, next = 0, index = 0;
+  let newEnded = false;
+  const copyLine = () => output.push(source[old], endings[old] ?? "");
+  while (pos < lines.length) {
+    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/.exec(lines[pos++]);
+    if (!header) throw new Error("Invalid diff: hunk header");
+    const oldCount = Number(header[2] ?? 1);
+    const newCount = Number(header[4] ?? 1);
+    const start = Number(header[1]) - (oldCount ? 1 : 0);
+    const dest = Number(header[3]) - (newCount ? 1 : 0);
+    if (start < old || start + oldCount > source.length || dest !== next + start - old ||
+        newEnded || (start === source.length && start > 0 && !endings[start - 1]))
+      throw new Error("Invalid diff: hunk range");
+    for (; old < start; old++) copyLine();
+    next = dest;
+    const take = selected.has(index++);
+    let changed = false;
+    while (pos < lines.length && !lines[pos].startsWith("@@")) {
+      const line = lines[pos++];
+      const op = line[0];
+      if (op !== "+" && op !== "-" && op !== " ")
+        throw new Error("Invalid diff: hunk body");
+      if (op !== " ") changed = true;
+      const noNL = lines[pos] === "\\ No newline at end of file";
+      if (noNL) pos++;
+      let value = line.slice(1);
+      if (bom && (op === "+" ? next : old) === 0) value = value.replace(/^\uFEFF/, "");
+      if (op !== "+") {
+        if (source[old] !== value || noNL !== !endings[old])
+          throw new Error("Hunk context mismatch");
+        if (!take || op === " ") copyLine();
+        old++;
+      }
+      if (op !== "-") {
+        if (newEnded) throw new Error("Invalid diff: misplaced newline marker");
+        if (take && op === "+") output.push(value, noNL ? "" : eol);
+        newEnded = noNL;
+        next++;
+      }
+    }
+    if (!changed || old !== start + oldCount || next !== dest + newCount ||
+        (newEnded && old !== source.length))
+      throw new Error("Invalid diff: hunk counts or newline marker");
+  }
+  if (selectedHunkIndices.some(i => i >= index)) throw new Error("Hunk index out of range");
+  for (; old < source.length; old++) copyLine();
+  return output.join("");
 }

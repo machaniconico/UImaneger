@@ -173,14 +173,15 @@ describe("App status polling is the single source of project info", () => {
     vi.mocked(api.status).mockResolvedValue(resp(info));
     render(<App />);
     await act(async () => {});
-    expect(screen.getByText(/chat-mounts:1 /)).not.toBeNull();
+    const mountsBeforeSwitch = chatMounts;
+    expect(mountsBeforeSwitch).toBeGreaterThan(0);
 
     vi.mocked(api.status).mockResolvedValue(resp({ ...info, root: "/b", name: "b" }));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000);
     });
     expect(screen.getByText("git-root:/b")).not.toBeNull();
-    expect(screen.getByText(/chat-mounts:2 /)).not.toBeNull();
+    expect(chatMounts).toBe(mountsBeforeSwitch + 1);
   });
 
   it("does not let a stale poll overwrite info while a project is being opened", async () => {

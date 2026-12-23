@@ -518,7 +518,7 @@ describe("resolveSource Layer-B integration", () => {
       })
     );
 
-    expect(result).toEqual({ file: "", confidence: "low", candidates: [] });
+    expect(result).toEqual({ file: "", confidence: "low", candidates: [], evidence: [] });
   });
 
   it("stops the no-ripgrep file cache when the total byte cap is reached", async () => {
@@ -764,6 +764,461 @@ describe("multi-platform UI descriptor & source resolution", () => {
     } finally {
       __resolverTestHooks.forceRgUsable(null);
       await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolution evidence", () => {
+  it("keeps the metadata position and suggests alternatives outside ±20 lines", async () => {
+    const root = await fixture({
+      "App.tsx": "<span>Other</span>" + "\n".repeat(21) + "<button>Submit</button>",
+    });
+    const result = await resolveSource(root, mkD({
+      source: { fileName: "App.tsx", lineNumber: 1 }, textSnippet: "Submit",
+    }));
+    expect(result).toMatchObject({ confidence: "medium", line: 1, candidates: [{ line: 22 }] });
+    expect(result.evidence?.map(e => e.kind)).toEqual(["framework-source", "source-mismatch"]);
+  });
+
+  it.each<Partial<DomDescriptor>>([
+    { textSnippet: "Submit" },
+    { id: "submit-action" },
+    { hints: { "data-testid": "submit-action" } },
+    { attrs: { title: "OK" } },
+    { textSnippet: "Submit", attrs: { type: "button", title: "a" }, classes: ["flex"] },
+  ])("requires more than the same tag for %j", async descriptor => {
+    const root = await fixture({
+      "App.tsx": (descriptor.classes ? '<button className="flex">Cancel</button>' : "<button>Cancel</button>") +
+        "\n".repeat(30) + "<button>Submit</button>",
+    });
+    const result = await resolveSource(root, mkD({
+      ...descriptor, source: { fileName: "App.tsx", lineNumber: 1 },
+    }));
+    expect(result).toMatchObject({ confidence: "medium", line: 1 });
+    expect(result.evidence?.map(e => e.kind)).toContain("source-mismatch");
+    if (descriptor.textSnippet) expect(result.candidates?.some(c => c.line === 31)).toBe(true);
+  });
+
+  it("does not match textSnippet inside an identifier and still searches Layer B", async () => {
+    const root = await fixture({
+      "App.tsx": "<form onSubmit={save}><button>Cancel</button></form>" +
+        "\n".repeat(31) + "<button>Submit</button>",
+    });
+    const result = await resolveSource(root, mkD({
+      source: { fileName: "App.tsx", lineNumber: 1 }, textSnippet: "Submit",
+    }));
+    expect(result).toMatchObject({ confidence: "medium", line: 1 });
+    expect(result.evidence?.map(e => e.kind)).toEqual(["framework-source", "source-mismatch"]);
+    expect(result.candidates?.some(c => c.line === 32)).toBe(true);
+  });
+
+  it.each([
+    ["App.tsx", "<button>Cancel</button>", "n"],
+    ["App.vue", "<template><button>Cancel</button></template>", "n"],
+    ["App.tsx", "<button>Resubmit</button>", "submit"],
+    ["App.tsx", "<button>né</button>", "n"],
+    ["App.tsx", "<Submit.Provider>{Submit}</Submit.Provider>", "Submit"],
+    ["App.tsx", 'import x from "./Submit";\n// Submit\n<button>Cancel</button>', "Submit"],
+    ["App.vue", '<button @click="n => Go()">{{ Submit }}</button>', "Submit"],
+    ["App.vue", "<script>if (a > b) { Submit() }</script><button>Cancel</button>", "Submit"],
+    ["App.dart", "List<String> Submit = foo<Bar>();", "Submit"],
+  ])("does not match non-text tokens in %s: %j for %j", async (name, code, textSnippet) => {
+    const root = await fixture({ [name]: code });
+    const result = await resolveSource(root, mkD({
+      source: { fileName: name, lineNumber: code.split("\n").length }, textSnippet,
+    }));
+    // コンポーネント呼び出しは別の根拠で high になるため、テキスト一致の有無を見る。
+    expect(result.evidence?.map(e => e.kind)).not.toContain("text-match");
+    if (!code.startsWith("<Submit")) expect(result.confidence).toBe("medium");
+  });
+
+  it.each([
+    ["App.tsx", "<button>n</button>", "n"],
+    ["App.tsx", "<button>\n  Save (all)\n  changes?\n</button>", "Save (all) changes?"],
+    ["App.tsx", '<button>{busy ? "Saving" : `Submit ${n}`}</button>', "Submit"],
+    ["App.tsx", '<input value="Submit" />', "Submit"],
+    ["App.tsx", "<button>保存</button>", "保存"],
+    ["App.tsx", "<p>" + "a".repeat(200) + "</p>", "a".repeat(120)],
+    ["App.vue", '<button :disabled="a > b">\n  Submit {{ n }}\n</button>', "Submit"],
+    ["App.vue", "<button>Don't save</button>", "Don't save"],
+    ["App.dart", "Text('Submit')", "Submit"],
+    ["App.pug", "button Submit", "Submit"],
+  ])("matches displayed text in %s: %j for %j", async (name, code, textSnippet) => {
+    const root = await fixture({ [name]: code });
+    const result = await resolveSource(root, mkD({
+      source: { fileName: name, lineNumber: 1 }, textSnippet,
+    }));
+    expect(result.confidence).toBe("high");
+    expect(result.evidence).toContainEqual({ kind: "text-match", detail: textSnippet });
+  });
+
+  it.each([
+    ["binary chain", "const x=" + "a+".repeat(15000) + "b;"],
+    ["nested parentheses", "const x=" + "(".repeat(20000) + "a" + ")".repeat(20000) + ";"],
+    ["component line", "const x=" + "a+".repeat(15000) + "<div />;"],
+  ])("falls through to Layer B for a deep AST: %s", async (_name, code) => {
+    const root = await fixture({ "App.tsx": code, "Other.tsx": "<button>Submit</button>" });
+    const result = await resolveSource(root, mkD({
+      source: { fileName: "App.tsx", lineNumber: 1 }, textSnippet: "Submit",
+    }));
+    expect(result).toMatchObject({ file: join(root, "App.tsx"), confidence: "medium" });
+    expect(result.candidates?.map(c => c.file)).toEqual([join(root, "Other.tsx")]);
+  });
+
+  it("finds a component call in a deep AST", async () => {
+    const root = await fixture({ "App.tsx": "const x=" + "a+".repeat(15000) + "b;\n<Action label={label} />" });
+    const result = await resolveSource(root, mkD({
+      source: { fileName: "App.tsx", lineNumber: 2 }, textSnippet: "Submit",
+    }));
+    expect(result.confidence).toBe("high");
+  });
+
+  // 層A (source あり) と層B (rg / Node) で同じ判定になることを確かめる。
+  const nonText: [string, string][] = [
+    ["App.tsx", "<form onSubmit={save}/>"],
+    ["App.pug", "Submit Cancel"],
+    ["App.pug", "div\n  Submit Cancel"],
+    ["App.pug", "li: Submit Cancel"],
+    ["App.pug", 'button(@click="Submit()") Cancel'],
+    ["App.pug", "button(\n  onClick=Submit\n) Cancel"],
+    ["App.pug", "//- Submit\nbutton Cancel"],
+    ["App.pug", "p= Submit"],
+    ["App.slim", 'button onclick="Submit()" Cancel'],
+    ["App.haml", '%button{ onclick: "Submit()" } Cancel'],
+    ["App.haml", "%Submit Cancel"],
+    ["App.mdx", "<Submit />"],
+    ["App.mdx", "<Submit>Cancel</Submit>"],
+    ["App.mdx", 'import Submit from "./x"\n\n<Submit\n  label="Cancel"\n/>'],
+    ["App.mdx", "<button onClick={() => Submit()}>{Submit()}</button>"],
+    ["App.html", "<Submit />"],
+    ["App.html", '<button onclick="Submit()">Cancel</button>'],
+    ["App.html", '<button (click)="Submit()">Cancel</button>'],
+    ["App.html", '<button x-on:click="Submit()">Cancel</button>'],
+    ["App.vue", "<template><Submit /></template>"],
+    ["App.vue", '<button @click="Submit()">Cancel</button>'],
+    ["App.vue", '<button @click.prevent="Submit">Cancel</button>'],
+    ["App.vue", '<button v-on:click="Submit()">Cancel</button>'],
+    ["App.vue", '<button :label="Submit()">Cancel</button>'],
+    ["App.svelte", "<Submit />"],
+    ["App.svelte", '<button on:click="{Submit}">Cancel</button>'],
+    ["App.svelte", '<button on:click={() => Submit("Submit")}>Cancel</button>'],
+    ["App.hbs", "{{#if ok}}<Submit />{{/if}}"],
+    ["App.tsx", 'const S = require("./Submit");'],
+    ["App.tsx", 'const S = lazy(() => import("./Submit"));'],
+  ];
+  const displayed: [string, string][] = [
+    ["App.pug", "Submit Submit"],
+    ["App.pug", "p.\n  Submit your form"],
+    ["App.pug", 'button(@click="go()" title="Submit") Cancel'],
+    ["App.pug", "li: a Submit"],
+    ["App.slim", 'button type="button" Submit'],
+    ["App.haml", "%button\n  Submit"],
+    ["App.mdx", "Submit your form"],
+    ["App.mdx", "<Submit>Submit</Submit>"],
+    ["App.mdx", '<Button label="Submit" />'],
+    ["App.mdx", "export const A = () => <b>Submit</b>"],
+    ["App.html", '<button onclick="go()">Submit</button>'],
+    ["App.vue", '<button @click="Submit()">Submit</button>'],
+    ["App.vue", "<Button :label=\"ok ? 'Submit' : other\" />"],
+    ["App.vue", '<Switch onLabel="Submit" />'],
+    ["App.svelte", "<button on:click={Submit}>Submit</button>"],
+    ["App.astro", "{items.map(i => <li>Submit</li>)}"],
+    ["App.cshtml", "@if (ok) { <button>Submit</button> }"],
+    ["App.tsx", "<form onSubmit={save}>Submit</form>"],
+  ];
+  const modes = ["layer A", "layer B (rg)", "layer B (node)"];
+  const resolveText = async (mode: string, name: string, code: string, textSnippet = "Submit") => {
+    const root = await fixture({ [name]: code });
+    if (mode.includes("node")) __resolverTestHooks.forceRgUsable(false);
+    return resolveSource(root, mkD({
+      textSnippet, source: mode === "layer A" ? { fileName: name, lineNumber: 1 } : undefined,
+    }));
+  };
+
+  describe.each(modes)("text tokens in %s", mode => {
+    it.each(nonText)("ignores identifiers in %s: %j", async (name, code) => {
+      const result = await resolveText(mode, name, code);
+      expect(result.evidence?.map(e => e.kind)).not.toContain("text-match");
+      expect(result.confidence).toBe(mode === "layer A" ? "medium" : "low");
+      expect(result.candidates).toEqual([]);
+    });
+
+    it.each(displayed)("keeps displayed text in %s: %j", async (name, code) => {
+      const result = await resolveText(mode, name, code);
+      expect(result.confidence).toBe("high");
+      expect(result.evidence).toContainEqual({ kind: "text-match", detail: "Submit" });
+    });
+  });
+
+  // [ファイル名, コード, textSnippet]
+  const deepParens = "const a=" + "(".repeat(20000) + "x" + ")".repeat(20000) + ";\n";
+  const cornerNonText: [string, string, string, string][] = [
+    ["Unicode event (@)", "App.vue", '<button @保存="Submit()">Cancel</button>', "Submit"],
+    ["Unicode event (v-on:)", "App.vue", '<button v-on:保存.once="Submit()">Cancel</button>', "Submit"],
+    ["Unicode event (Angular)", "App.html", '<button (保存)="Submit()">Cancel</button>', "Submit"],
+    ["Unicode event (on:)", "App.svelte", '<button on:保存|once={() => log("Submit")}>Cancel</button>', "Submit"],
+    ["Unicode bound attribute", "App.vue", '<button :ラベル="Submit()">Cancel</button>', "Submit"],
+    ["deep handler", "App.svelte", '<button onclick={() => { if (ok) { log("Submit") } }}>Cancel</button>', "Submit"],
+    ["deeper handler", "App.svelte", '<button onclick={() => { if (a) { if (b) { if (c) { log("Submit") } } } }}>Cancel</button>', "Submit"],
+    ["deep handler in MDX", "App.mdx", '<button onClick={() => { if (ok) { log("Submit") } }}>Cancel</button>', "Submit"],
+    ["brace in a string", "App.svelte", '<button onclick={() => { log("}"); log(\'}\'); log("Submit") }}>Cancel</button>', "Submit"],
+    ["brace in a template literal", "App.svelte", '<button onclick={() => { log(`}${f({ a: "}" })}}`); log("Submit") }}>Cancel</button>', "Submit"],
+    ["brace in a comment", "App.svelte", '<button onclick={() => { /* } */ // don\'t }\n log("}"); log("Submit") }}>Cancel</button>', "Submit"],
+    ["brace in a regex", "App.svelte", '<button onclick={() => { x.replace(/[}"]/g, ""); log("Submit") }}>Cancel</button>', "Submit"],
+    ["string in a JSX handler", "App.tsx", '<button onClick={() => log("Submit")}>Cancel</button>', "Submit"],
+    ["template in a JSX handler", "App.tsx", '<button onClick={() => log(`Submit ${n}`)}>Cancel</button>', "Submit"],
+    ["namespaced JSX handler", "App.tsx", '<button on:click={() => log("Submit")}>Cancel</button>', "Submit"],
+    ...["return", "throw", "typeof", "return /* } */"].map((keyword): [string, string, string, string] => [
+      `regex after ${keyword}`, "App.svelte",
+      `<button onclick={() => { ${keyword} /[}}]/.test("Submit") }}>Cancel</button>`, "Submit",
+    ]),
+    ["regex after an arrow", "App.svelte", '<button onclick={() => /[}}]/.test("Submit")}>Cancel</button>', "Submit"],
+    ["Unicode tag", "App.mdx", "<保存 />", "保存"],
+    ["Unicode tag pair", "App.mdx", "<保存>Cancel</保存>", "保存"],
+    ["Unicode tag after ASCII", "App.mdx", "<UI.保存 />", "保存"],
+    ["comparison after a deep AST", "App.tsx", deepParens + "if (a > Submit) {}", "Submit"],
+    ["comparison before JSX after a deep AST", "App.tsx", deepParens + "if (a > Submit) {}\nconst b = <b />;", "Submit"],
+    ["paired comparisons after a deep AST", "App.tsx", deepParens + "const y = a<b && c > Submit && d <e;", "Submit"],
+    ["handler after a deep AST", "App.tsx", deepParens + '<button onClick={() => log("Submit")}>Cancel</button>', "Submit"],
+  ];
+  const cornerDisplayed: [string, string, string, string][] = [
+    ["Unicode event", "App.vue", '<button @保存="go()">Submit</button>', "Submit"],
+    ["deep handler", "App.svelte", '<button onclick={() => { if (ok) { log("}") } }}>Submit</button>', "Submit"],
+    ["attribute after a deep handler", "App.svelte", '<Button onclick={() => { if (ok) { go() } }} label="Submit" />', "Submit"],
+    ["unclosed handler", "App.svelte", "<button>Submit</button><i onclick={() => {", "Submit"],
+    ["Unicode tag", "App.mdx", "<保存>保存</保存>", "保存"],
+    ["Unicode tag in an expression", "App.mdx", "{ok && <保存>Submit</保存>}", "Submit"],
+    ["text before a Unicode tag", "App.vue", "<b>Submit<保存 /></b>", "Submit"],
+    ["text beside a JSX handler", "App.tsx", '<button onClick={() => log("x")}>Submit</button>', "Submit"],
+    ["non-event on* attribute", "App.tsx", '<Switch onLabel="Submit" />', "Submit"],
+    ["division by a property named return", "App.svelte", "<button onclick={() => { x.return / 2 }}>Submit</button><i>a/b</i>", "Submit"],
+    ["JSX text after a deep AST", "App.tsx", deepParens + "<button>Submit</button>", "Submit"],
+    ["string after a deep AST", "App.tsx", deepParens + 'const label = "Submit";', "Submit"],
+  ];
+  describe.each(modes)("corner cases in %s", mode => {
+    it.each(cornerNonText)("ignores %s in %s", async (_label, name, code, snippet) => {
+      const result = await resolveText(mode, name, code, snippet);
+      expect(result.evidence?.map(e => e.kind)).not.toContain("text-match");
+      expect(result.confidence).toBe(mode === "layer A" ? "medium" : "low");
+      expect(result.candidates).toEqual([]);
+    });
+
+    it.each(cornerDisplayed)("keeps %s in %s", async (_label, name, code, snippet) => {
+      const result = await resolveText(mode, name, code, snippet);
+      expect(result.confidence).toBe("high");
+      expect(result.evidence).toContainEqual({ kind: "text-match", detail: snippet });
+    });
+  });
+
+  it("does not rescan the whole file for every unclosed handler", async () => {
+    const started = performance.now();
+    const result = await resolveText("layer A", "App.svelte", "<b>Submit</b>" + "<i on:x={ ".repeat(5000));
+    expect(result.confidence).toBe("high");
+    expect(performance.now() - started).toBeLessThan(3000); // 毎回走査すると 10 秒以上かかる
+  });
+
+  it("keeps non-ASCII angle brackets in Markdown, where they are not tags", async () => {
+    const result = await resolveText("layer A", "App.md", "<保存> を押す", "保存");
+    expect(result.confidence).toBe("high");
+  });
+
+  const commentedModulePaths = [
+    'const x = import( // lazy\n "./Submit");',
+    'const x = import( // lazy\r\n "./Submit");',
+    'const x = require( // lazy\n "./Submit");',
+    'const x = import( // one\n /* two */ // three\n "./Submit");',
+    'const x = import /* lazy */ ( "./Submit");',
+    `const x = import( // ${"long ".repeat(100)}\n "./Submit");`,
+    'import x from // lazy\n "./Submit";',
+    'const x = import(/* lazy */ ("./Submit"));',
+    'const x = import((/* a */ ( // b\n "./Submit")));',
+    "const x = require(('./Submit'));",
+    'const x = import((`./Submit`));',
+  ];
+  const spreadHandlers = [
+    '<button {...{onClick: () => log("Submit")}}>Cancel</button>',
+    '<button {...{"onClick": () => log("Submit")}}>Cancel</button>',
+    "<button {...{'onClick': () => log('Submit')}}>Cancel</button>",
+    '<button {...{onClick() { log("Submit") }}}>Cancel</button>',
+    '<button {...{async onClick(e = f()): Promise<void> { log("Submit") }}}>Cancel</button>',
+    '<button {...{id: "a", // note\n onClick: (a, b) => { log(a, "}", "Submit") }}}>Cancel</button>',
+    '<button {...{onClick: ok ? run : () => log(`${a}, Submit`, "Submit")}}>Cancel</button>',
+    'const props = { onClick: () => log(1, "Submit") };',
+    '<button {...{["onClick"]: () => log("Submit")}}>Cancel</button>',
+    "<button {...{['onClick']: () => log('Submit')}}>Cancel</button>",
+    '<button {...{[`onClick`]: () => log("Submit")}}>Cancel</button>',
+    '<button {...{id: "a", [ /* a */ "onClick" // b\n ] /* c */ : () => { log("}", "Submit") }}}>Cancel</button>',
+    '<button {...{[("onClick")]: () => log("Submit")}}>Cancel</button>',
+    '<button {...{["onClick"]() { log("Submit") }}}>Cancel</button>',
+    '<button {...{async ["onClick"](e): Promise<void> { log("Submit") }}}>Cancel</button>',
+    '<button {...{async["onClick"]() { log("Submit") }}}>Cancel</button>',
+  ];
+
+  describe.each(modes.slice(1))("beyond the AST parse cap: %s", mode => {
+    const crowd = (count: number, code: string) => Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [`a${String(i).padStart(3, "0")}.tsx`, code])
+    );
+    const resolveIn = async (files: Record<string, string>) => {
+      const root = await fixture(files);
+      if (mode.includes("node")) __resolverTestHooks.forceRgUsable(false);
+      return { root, result: await resolveSource(root, mkD({ textSnippet: "Submit" })) };
+    };
+
+    it.each([
+      ["plain text", "<button>Submit</button>"],
+      ["entity", "<button>&nbsp;Submit</button>"],
+      ["string literal", 'const label = "Submit";'],
+      ["next to expressions", "<p>{ok && <i />} Submit {f({ a: 1 })}</p>"],
+      ["semicolon in the text", "<button>Submit; continue</button>"],
+      ["statement-like text", "<p>Please import Submit; const x = 1</p>"],
+      ["fragment", "<>Submit</>"],
+      ["fragment in a function body", "function App(){return <>Submit</>}"],
+      ["fragment in an expression", "<div>{ok && <>Submit</>}</div>"],
+      ["string next to a module path", 'import a from "./a"; const label = "Submit";'],
+      ["string passed to Array.from", 'const a = Array.from("Submit");'],
+      ["quoted text after from", '<p>Sent from "Submit"</p>'],
+      ["type arguments", '<Select<string> title="a > b">Submit</Select>'],
+      ["element in an attribute", "<A icon={<b />}>Submit</A>"],
+      ["element in an expression", "<ul>{items.map(i => <li key={i}>Submit {i}</li>)}</ul>"],
+      ["comparison in an expression", "<p>{a<b && c} Submit</p>"],
+      ["deeply nested", "<div>".repeat(60) + "<i />Submit" + "</div>".repeat(60)],
+      ["string before a commented import()", 'const label = "Submit"; const x = import( // lazy\n "./a");'],
+      ["string mentioning from", `const label = "Sent from 'Submit'";`],
+      ["property after a handler", '<A {...{onClick: () => f(1, "}"), title: "Submit"}} />'],
+      ["property after a handler method", '<A {...{onClick(e) { f({ e }) }, title: "Submit"}} />'],
+      ["text after a spread handler", '<A {...{onClick: () => f("x")}}>Submit</A>'],
+      ["non-event property", '<A {...{onLabel: "Submit"}} />'],
+      ["computed non-event property", '<A {...{["onLabel"]: "Submit"}} />'],
+      ["property after a computed handler", '<A {...{["onClick"]: () => f(1, "}"), title: "Submit"}} />'],
+      ["property after a computed handler method", '<A {...{["onClick"](e) { f({ e }) }, title: "Submit"}} />'],
+      ["event name in an array", '<p>{[a, ["onClick"], "Submit"]}</p>'],
+      ["string after a parenthesized import()", 'const x = import(("./a")); const label = "Submit";'],
+      ["branch after an event-like name", '<p>{ok ? onLoad : "Submit"}</p>'],
+      ["call of an event-like name", '<p>{[a, onFormat("Submit")]}</p>'],
+      ["event-like text in a string", 'const a = "x, onClick: y"; const label = "Submit";'],
+      ["after an arrow function", "<A f={() => { if (a) { b() } }}>Submit</A>"],
+    ])("still finds the real text in the 201st file: %s", async (_label, code) => {
+      const { root, result } = await resolveIn({ ...crowd(200, "<Submit />"), "z.tsx": code });
+      expect(result).toMatchObject({ file: join(root, "z.tsx"), line: 1, confidence: "high" });
+    });
+
+    it.each([
+      "<Submit />",
+      "if (a > Submit) {}",
+      "if (a > Submit) {}\nconst b = <b />;",
+      "const A = () => <i />\nfunction Submit() {\n  return <b />\n}",
+      "<p>{Submit && <i />}</p>",
+      "const x = a<b && c > Submit && d <e;",
+      "const x = a<b && c > Submit && d <e;\nconst y = <b>Cancel</b>;",
+      "const x = useState<string>(Submit);\nconst y = <b />;",
+      '<button onClick={() => log("Submit")}>Cancel</button>',
+      'import Submit from "./Submit";',
+      "import {\n  Submit,\n} from './Submit';",
+      'import "./Submit";',
+      'export * from "./Submit";',
+      'const S = require("./Submit");',
+      'const S = lazy(() => import("./Submit"));',
+      'const S = import(/* @vite-ignore */ "./Submit");',
+      ...commentedModulePaths,
+      ...spreadHandlers,
+    ])("still ignores identifiers in the 201st file: %j", async code => {
+      const { result } = await resolveIn({ ...crowd(200, "<Submit />"), "z.tsx": code });
+      expect(result).toMatchObject({ file: "", confidence: "low", candidates: [] });
+    });
+  });
+
+  it.each(modes.flatMap(mode => commentedModulePaths.map(code => [mode, code])))(
+    "ignores module paths after comments: %s: %j", async (mode, code) => {
+      const result = await resolveText(mode, "App.tsx", code);
+      expect(result.evidence?.map(e => e.kind)).not.toContain("text-match");
+      expect(result.confidence).toBe(mode === "layer A" ? "medium" : "low");
+    });
+
+  it.each(modes.flatMap(mode => spreadHandlers.map(code => [mode, code])))("ignores event handlers in spread attributes: %s: %s", async (mode, code) => {
+    const result = await resolveText(mode, "App.tsx", code);
+    expect(result.evidence?.map(e => e.kind)).not.toContain("text-match");
+    expect(result.confidence).toBe(mode === "layer A" ? "medium" : "low");
+  });
+
+  it.each(modes.flatMap(mode => [
+    '<Switch {...{onLabel: "Submit"}} />',
+    '<Switch {...{["onLabel"]: "Submit"}} />',
+    '<Switch {...{[onClick]: "Submit"}} />',
+    '<A {...{["onClick"]: () => f(1, "}"), title: "Submit"}} />',
+  ].map(code => [mode, code])))("keeps non-event properties in spread attributes: %s: %s", async (mode, code) => {
+    const result = await resolveText(mode, "App.tsx", code);
+    expect(result.confidence).toBe("high");
+  });
+
+  it.each(modes.slice(1))("does not let identifiers crowd out or split into text matches: %s", async mode => {
+    const forms = "<form onSubmit={save}/>\n".repeat(30);
+    const result = await resolveText(mode, "App.tsx", forms + "<button>Submit</button>");
+    expect(result).toMatchObject({ line: 31, confidence: "high" });
+    // 全文が見つからず単語に分割した場合も同じ。
+    const partial = await resolveText(mode, "App.tsx", "<form onSubmit={save}/>", "Submit 12");
+    expect(partial).toMatchObject({ file: "", confidence: "low", evidence: [] });
+  });
+
+  it.each(modes.slice(1))("keeps Japanese substrings and names shared with the text: %s", async mode => {
+    const japanese = await resolveText(mode, "App.tsx", "<button>変更を保存する</button>", "保存");
+    expect(japanese).toMatchObject({ line: 1, confidence: "high" });
+    const root = await fixture({ "App.tsx": "<Checkout />" });
+    const named = await resolveSource(root, mkD({ textSnippet: "Checkout", widgetType: "Checkout" }));
+    expect(named.evidence?.map(e => e.kind)).toEqual(["component-match"]);
+  });
+
+  it("accepts a matching two-character stable attribute at the 20-line boundary", async () => {
+    const root = await fixture({
+      "App.tsx": "<button" + "\n".repeat(20) + ' title="OK" />',
+    });
+    const result = await resolveSource(root, mkD({
+      source: { fileName: "App.tsx", lineNumber: 1 }, attrs: { title: "OK" },
+    }));
+    expect(result.confidence).toBe("high");
+    expect(result.evidence).toContainEqual({ kind: "attribute-match", detail: "OK" });
+  });
+
+  it.each([
+    "const ref = useRef<HTMLDivElement>(null);",
+    "// <Foo>",
+    "/* example\n<Foo />\n*/",
+    'const label = "<Foo />";',
+  ])("does not treat %j as a JSX component call", async code => {
+    const root = await fixture({ "App.tsx": code });
+    const result = await resolveSource(root, mkD({
+      source: { fileName: "App.tsx", lineNumber: code.includes("\n") ? 2 : 1 },
+      textSnippet: "Submit",
+    }));
+    expect(result.confidence).toBe("medium");
+    expect(result.evidence?.map(e => e.kind)).toContain("source-mismatch");
+  });
+
+  it("accepts a component call with dynamic content and records direct matches", async () => {
+    const root = await fixture({
+      "App.tsx": "<Action label={label} />",
+      "Other.tsx": '<button id="primary">Submit</button>',
+    });
+    const result = await resolveSource(root, mkD({
+      source: { fileName: "App.tsx", lineNumber: 1 }, textSnippet: "Submit",
+    }));
+    expect(result.confidence).toBe("high");
+    const direct = await resolveSource(root, mkD({ id: "primary", textSnippet: "Submit" }));
+    expect(direct.evidence?.map(e => e.kind)).toEqual(["tag-match", "text-match", "attribute-match"]);
+  });
+
+  it.each(["15", "候補 2", "1.5", "-1", " 14\n"])("checks the entire LLM answer %j against shown candidates", async answer => {
+    const claude = await import("./claude.ts");
+    vi.spyOn(claude, "hasKey").mockReturnValue(true);
+    const complete = vi.spyOn(claude, "complete").mockResolvedValue(answer);
+    try {
+      __resolverTestHooks.forceRgUsable(false);
+      const root = await fixture({ "App.tsx": "<button>Submit</button>\n".repeat(16) });
+      const result = await resolveSource(root, mkD({ textSnippet: "Submit" }));
+      expect(complete).toHaveBeenCalledOnce();
+      expect(result.line).toBe(answer.trim() === "14" ? 15 : 1);
+      expect(result.evidence?.some(e => e.kind === "llm-selection")).toBe(answer.trim() === "14");
+    } finally {
+      vi.restoreAllMocks();
     }
   });
 });

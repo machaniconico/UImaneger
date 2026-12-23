@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
-import type { DescriptorAdapter, DomDescriptor } from "../lib/types.ts";
+import type { DescriptorAdapter, DomDescriptor, ComputedStyleSnapshot, ElementAncestor, InspectorRuntimeError } from "../lib/types.ts";
 import { normalizePreviewPath } from "../lib/preview-path.ts";
 import type { ScrollPosition } from "../lib/preview-sync.ts";
 
@@ -19,8 +19,9 @@ interface Options {
   focusOnSelect?: boolean;
   /** iframe 内のルートが変わった */
   onRoute?: (path: string) => void;
-  /** iframe 内の文書がスクロールした */
+  onRuntimeError?: (error: InspectorRuntimeError) => void;
   onPong?: () => void;
+  /** iframe 内の文書がスクロールした */
   onScroll?: (position: ScrollPosition) => void;
 }
 
@@ -45,7 +46,7 @@ const ADAPTERS: readonly string[] = ["dom", "cdp", "flutter", "android", "ios", 
 const isFiniteNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
 /** getter・継承ではなく、自身のデータプロパティの値だけを返す(読むたびに値が変わらない) */
-function ownValue(o: Record<string, unknown>, key: string): unknown {
+function ownValue(o: object, key: string): unknown {
   const desc = Object.getOwnPropertyDescriptor(o, key);
   return desc && "value" in desc ? desc.value : undefined;
 }
@@ -127,6 +128,62 @@ const isOptionalString = (v: unknown) => v === undefined || isString(v);
  * 画面がそのまま描画する値の型が違えば受け付けない(描画時に例外になる)。
  * source は補助情報で、Svelte では欠けた値が正規に届くため、不完全なら source だけを捨てる。
  */
+function parseStyles(v: unknown) {
+  if (!isRecord(v)) return;
+  const styles: ComputedStyleSnapshot = {};
+  for (const key of ["width", "height", "display", "fontSize", "fontWeight", "color",
+    "backgroundColor", "padding", "margin", "borderRadius", "gap"] as const) {
+    const value = ownValue(v, key);
+    if (isString(value) && value.length <= 256) styles[key] = value;
+  }
+  const ratio = ownValue(v, "contrastRatio");
+  const pass = ownValue(v, "contrastPassAA");
+  if (isFiniteNumber(ratio) && ratio >= 1 && ratio <= 21) styles.contrastRatio = ratio;
+  if (typeof pass === "boolean") styles.contrastPassAA = pass;
+  return Object.keys(styles).length ? styles : undefined;
+}
+
+function parseAncestors(v: unknown) {
+  if (!Array.isArray(v) || v.length > 6) return;
+  const ancestors: ElementAncestor[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const item = ownValue(v, String(i));
+    if (!isRecord(item)) return;
+    const tag = ownValue(item, "tag");
+    const domPath = ownValue(item, "domPath");
+    const raw = ownValue(item, "classes");
+    if (!isString(tag) || tag.length > 128 || !isString(domPath) || domPath.length > 2048 ||
+        !Array.isArray(raw) || raw.length > 5) return;
+    const ancestor: ElementAncestor = { tag, domPath, classes: [] };
+    for (let j = 0; j < raw.length; j++) {
+      const name = ownValue(raw, String(j));
+      if (!isString(name) || name.length > 256) return;
+      ancestor.classes.push(name);
+    }
+    for (const key of ["id", "componentName"] as const) {
+      const value = ownValue(item, key);
+      if (isString(value) && value.length <= 256) ancestor[key] = value;
+    }
+    ancestors.push(ancestor);
+  }
+  return ancestors;
+}
+
+function parseRuntimeError(v: unknown): InspectorRuntimeError | undefined {
+  if (!isRecord(v)) return;
+  const kind = ownValue(v, "kind");
+  const message = ownValue(v, "message");
+  const timestamp = ownValue(v, "timestamp");
+  if ((kind !== "error" && kind !== "hmr" && kind !== "unhandledrejection") ||
+      !isString(message) || !isScrollValue(timestamp)) return;
+  const error: InspectorRuntimeError = { kind, message: stripUnsafeText(message.slice(0, 2048)), timestamp };
+  const source = ownValue(v, "source");
+  const line = ownValue(v, "line");
+  if (isString(source)) error.source = stripUnsafeText(source.slice(0, 512));
+  if (isScrollValue(line) && Number.isSafeInteger(line)) error.line = line;
+  if (error.message) return error;
+}
+
 function parseDescriptor(v: unknown): DomDescriptor | null {
   if (!isRecord(v)) return null;
   const { tag, classes: rawClasses, attrs: rawAttrs, domPath, id, textSnippet } = v;
@@ -153,6 +210,10 @@ function parseDescriptor(v: unknown): DomDescriptor | null {
   const descriptor: DomDescriptor = { tag, classes, attrs, domPath };
   if (id !== undefined) descriptor.id = id as string;
   if (textSnippet !== undefined) descriptor.textSnippet = textSnippet as string;
+  const styles = parseStyles(ownValue(v, "styles"));
+  if (styles) descriptor.styles = styles;
+  const ancestors = parseAncestors(ownValue(v, "ancestors"));
+  if (ancestors) descriptor.ancestors = ancestors;
   const rect = toRect(ownValue(v, "rect"));
   if (rect) descriptor.rect = rect;
   const source = toSource(ownValue(v, "source"));
@@ -231,10 +292,20 @@ export function usePreviewBridge({
   onCandidate,
   focusOnSelect = true,
   onRoute,
+  onRuntimeError,
   onPong,
   onScroll,
 }: Options) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const pendingSelectPathRef = useRef<string | null>(null);
+  const selectPathTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearPendingSelectPath = useCallback(() => {
+    pendingSelectPathRef.current = null;
+    if (selectPathTimer.current !== null) clearTimeout(selectPathTimer.current);
+    selectPathTimer.current = null;
+  }, []);
+  useEffect(() => clearPendingSelectPath, [url, acceptSelect, clearPendingSelectPath]);
+
   const urlRef = useRef(url);
   urlRef.current = url;
   const onRouteRef = useRef(onRoute);
@@ -299,11 +370,21 @@ export function usePreviewBridge({
         }
         return;
       }
+      if (d.type === "uim:runtime-error") {
+        const error = parseRuntimeError(d.payload);
+        if (error) onRuntimeError?.(error);
+        return;
+      }
       if (!acceptSelect) return;
       // 選択モードを抜けた後に遅れて届いた選択は確定しない
-      if (d.type === "uim:select" && selectModeRef.current) {
+      if ((d.type === "uim:select" && selectModeRef.current) || d.type === "uim:selected") {
         const descriptor = parseDescriptor(d.payload);
         if (!descriptor) return;
+        if (d.type === "uim:selected") {
+          const pending = pendingSelectPathRef.current;
+          if (pending === null || descriptor.domPath !== pending) return;
+          clearPendingSelectPath();
+        }
         onSelect?.(descriptor);
         startRestore();
       } else if (d.type === "uim:cancel" && selectModeRef.current) {
@@ -323,7 +404,7 @@ export function usePreviewBridge({
     }
     window.addEventListener("message", handler);
     return () => window.removeEventListener("message", handler);
-  }, [acceptSelect, onSelect, onCancel, onCandidate, onPong, url]);
+  }, [acceptSelect, onSelect, onCancel, onCandidate, onRuntimeError, onPong, url, clearPendingSelectPath]);
 
   useEffect(() => {
     const targetOrigin = originOf(url);
@@ -357,5 +438,12 @@ export function usePreviewBridge({
   );
 
   const ping = useCallback(() => post({ type: "uim:ping" }), [post]);
-  return { iframeRef, navigate, scrollTo, ping };
+  const selectPath = useCallback((domPath: string) => {
+    clearPendingSelectPath();
+    pendingSelectPathRef.current = domPath;
+    selectPathTimer.current = setTimeout(clearPendingSelectPath, 3000);
+    post({ type: "uim:select-path", domPath });
+  }, [post, clearPendingSelectPath]);
+  const highlight = useCallback((domPath: string) => post({ type: "uim:highlight", domPath }), [post]);
+  return { iframeRef, navigate, scrollTo, ping, selectPath, highlight };
 }

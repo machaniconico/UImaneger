@@ -2,7 +2,41 @@ export type TargetPlatform = "web" | "desktop" | "mobile";
 export type PreviewMode = "iframe" | "stream";
 export type DescriptorAdapter = "dom" | "cdp" | "flutter" | "android" | "ios" | "a11y";
 
+export interface ComputedStyleSnapshot {
+  width?: string;
+  height?: string;
+  display?: string;
+  fontSize?: string;
+  fontWeight?: string;
+  color?: string;
+  backgroundColor?: string;
+  padding?: string;
+  margin?: string;
+  borderRadius?: string;
+  gap?: string;
+  contrastRatio?: number;
+  contrastPassAA?: boolean;
+}
+
+export interface ElementAncestor {
+  tag: string;
+  id?: string;
+  classes: string[];
+  domPath: string;
+  componentName?: string;
+}
+
+export interface InspectorRuntimeError {
+  kind: "error" | "unhandledrejection" | "hmr";
+  message: string;
+  source?: string;
+  line?: number;
+  timestamp: number;
+}
+
 export interface DomDescriptor {
+  styles?: ComputedStyleSnapshot;
+  ancestors?: ElementAncestor[];
   tag: string;
   id?: string;
   classes: string[];
@@ -79,8 +113,55 @@ export interface EditProposalFile {
   diff: string;
 }
 
+export interface ResolutionEvidence {
+  kind: "framework-source" | "tag-match" | "text-match" | "attribute-match"
+    | "component-match" | "llm-selection" | "source-mismatch";
+  detail: string;
+}
+
+export interface OutputValidationIssue {
+  severity: "error" | "warning";
+  code: "SYNTAX_ERROR" | "OMISSION_COMMENT" | "MASS_DELETION" | "IMPORT_REMOVED";
+  message: string;
+  file?: string;
+  line?: number;
+}
+
+export interface OutputValidationResult {
+  ok: boolean;
+  blocking: boolean;
+  issues: OutputValidationIssue[];
+}
+
+export interface GenerationUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  durationMs: number;
+  finishReason?: string;
+}
+
+export type EditErrorCode =
+  | "STALE_PROPOSAL" | "PROPOSAL_EXPIRED" | "PROJECT_CHANGED" | "AMBIGUOUS_SOURCE"
+  | "OUTPUT_TRUNCATED" | "RATE_LIMITED" | "INVALID_OUTPUT" | "ROLLBACK_INCOMPLETE";
+
+export interface ResolveResult {
+  file: string;
+  line?: number;
+  col?: number;
+  confidence: "high" | "medium" | "low";
+  candidates?: Candidate[];
+  evidence?: ResolutionEvidence[];
+}
+
 /** /api/edit が返す提案 (適用はまだ) */
 export interface EditProposal {
+  partial?: boolean;
+  resolutions?: ResolveResult[];
+  evidence?: ResolutionEvidence[];
+  validation?: OutputValidationResult;
+  usage?: GenerationUsage;
+  code?: EditErrorCode;
+  editCode?: EditErrorCode;
   ok: boolean;
   error?: string;
   proposalId?: string;

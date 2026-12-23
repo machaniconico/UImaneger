@@ -5,6 +5,7 @@ import { api, getErrorMessage } from "../lib/api.ts";
 export const FILE_PICKER_MAX = 5;
 
 interface Props {
+  openRequest?: number;
   selected: string[];
   onChange: (files: string[]) => void;
   /** 生成・適用中など、変更を受け付けない間 */
@@ -21,6 +22,7 @@ function splitPath(path: string): { base: string; dir: string } {
 
 /** 要素を選ばずに編集対象のファイルを直接指定する(インクリメンタル検索・最大 5 件・チップ表示)。 */
 export function FilePicker({
+  openRequest = 0,
   selected,
   onChange,
   disabled = false,
@@ -41,6 +43,9 @@ export function FilePicker({
   const listId = useId();
   const panelId = useId();
   const atLimit = selected.length >= FILE_PICKER_MAX;
+  useEffect(() => {
+    if (openRequest) setOpen(true);
+  }, [openRequest]);
   const panelOpen = open && !elementSelected;
 
   useEffect(() => {

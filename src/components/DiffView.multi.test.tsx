@@ -120,7 +120,7 @@ describe("DiffView 複数ファイル", () => {
     expect(screen.getByText("他のファイルに未表示の差分があります。")).not.toBeNull();
     const total = diffA.split("\n").length - 1 + longLines;
     const apply = screen.getByRole("button", {
-      name: `全 ${total} 行を承認して適用（うち ${longLines - DIFF_LINE_LIMIT} 行は未表示）`,
+      name: `2 ファイル・全 ${total} 行を承認して適用（うち ${longLines - DIFF_LINE_LIMIT} 行は未表示）`,
     });
     expect(apply).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: `残り ${longLines - DIFF_LINE_LIMIT} 行を表示` }));

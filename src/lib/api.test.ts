@@ -585,3 +585,13 @@ it("AC-3C-122: getLlmSettings・saveLlmSettings・verifyLlm は、GET・PUT・PO
     vi.unstubAllGlobals();
   }
 });
+
+it("HTTP エラーでも code と editCode の両方を保持する", async () => {
+  const codes = { code: "LLM_RATE_LIMITED", editCode: "RATE_LIMITED" };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(codes), { status: 429 })));
+  try {
+    await expect(api.applyEdit("id")).rejects.toMatchObject({ name: "ApiError", ...codes });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

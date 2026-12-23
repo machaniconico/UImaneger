@@ -1,9 +1,13 @@
+import type { ComputedStyleSnapshot, ElementAncestor } from "../../src/lib/types.ts";
+
 export type TargetPlatform = "web" | "desktop" | "mobile";
 export type PreviewMode = "iframe" | "stream";
 export type DescriptorAdapter = "dom" | "cdp" | "flutter" | "android" | "ios" | "a11y";
 
 /** iframe 内 inspector が収集する要素の記述子 (言語非依存) */
 export interface DomDescriptor {
+  styles?: ComputedStyleSnapshot;
+  ancestors?: ElementAncestor[];
   tag: string;
   id?: string;
   classes: string[];
@@ -41,13 +45,11 @@ export interface DomDescriptor {
 /** マルチプラットフォーム対応の UI 記述子 (DomDescriptor の上位互換エイリアス) */
 export type UiDescriptor = DomDescriptor;
 
-export interface ResolveResult {
-  file: string;
-  line?: number;
-  col?: number;
-  confidence: "high" | "medium" | "low";
-  candidates?: { file: string; line: number; preview: string }[];
-}
+export type {
+  ComputedStyleSnapshot, ElementAncestor, InspectorRuntimeError,
+  ResolutionEvidence, OutputValidationIssue, OutputValidationResult,
+  GenerationUsage, EditErrorCode, ResolveResult, EditProposal,
+} from "../../src/lib/types.ts";
 
 /**
  * クライアント側 src/lib/types.ts の ProjectInfo と共有される sharedContract。

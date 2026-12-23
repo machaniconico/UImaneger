@@ -481,6 +481,7 @@ describe("2-B ファイル直接指定 (単一ファイル)", () => {
     expect(res.status).toBe(200);
     expect(body).toEqual({
       ok: true,
+      validation: { ok: true, blocking: false, issues: [] },
       proposalId: expect.any(String),
       file: fileA,
       relFile: "src/App.tsx",
@@ -967,6 +968,7 @@ describe("2-B 複数ファイル編集", () => {
     const { res, body } = await postJson("/api/edit/apply", { proposalId: proposal.proposalId });
     expect(res.status).toBe(500);
     expect(body.error).toContain("元に戻せませんでした");
+    expect(body).toMatchObject({ code: "ROLLBACK_INCOMPLETE", ok: false });
     expect(body.error).toContain("src/App.tsx");
     expect(__stores.undoStack).toHaveLength(0);
   });
@@ -1519,6 +1521,7 @@ describe("Phase 2 レビュー指摘の回帰 (7) 書き込み中の外部編集
     const { res, body } = await postJson("/api/edit/apply", { proposalId: proposal.proposalId });
     expect(res.status).toBe(500);
     expect(body.error).toContain("元に戻せませんでした");
+    expect(body).toMatchObject({ code: "ROLLBACK_INCOMPLETE", ok: false });
     expect(body.error).toContain("src/App.tsx");
     expect(readFileSync(fileA, "utf8")).toBe("A edited externally\n");
     expect(readFileSync(fileB, "utf8")).toBe(B_SRC);
@@ -1714,6 +1717,7 @@ describe("Phase 2 レビュー(gpt-6.3-astra)指摘の回帰 [P1-2] 一時ファ
     const { res, body } = await postJson("/api/edit/apply", { proposalId: proposal.proposalId });
     expect(res.status).toBe(500);
     expect(body.error).toContain("元に戻せませんでした");
+    expect(body).toMatchObject({ code: "ROLLBACK_INCOMPLETE", ok: false });
     expect(body.error).toContain("src/App.tsx(外部で変更されたため未変更)");
     expect(readFileSync(fileA, "utf8")).toBe("A edited during rollback\n");
     expect(readFileSync(fileB, "utf8")).toBe(B_SRC);

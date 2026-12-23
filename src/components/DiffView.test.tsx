@@ -16,7 +16,7 @@ const SAMPLE_DIFF = [
 /** 描画された diff 行のうち、テキストが一致するものを返す。 */
 function findLine(container: HTMLElement, text: string): HTMLElement | undefined {
   return Array.from(container.querySelectorAll<HTMLElement>("pre > div")).find(
-    (d) => (d.textContent || "").trim() === text
+    (d) => d.querySelector(".diff-code")?.textContent?.trim() === text
   );
 }
 
@@ -101,4 +101,36 @@ describe("DiffView", () => {
     expect(await screen.findByText("コピー済")).not.toBeNull();
     expect(screen.getByText("コピーしました")).not.toBeNull();
   });
+});
+
+it("新旧の行番号をハンクごとに計算し、変更されたクラスだけ強調する", () => {
+  const { container } = render(<DiffView readOnly diff={[
+    "@@ -8,2 +12,2 @@", " hello", '-className="px-2 text-red-500"', '+className="px-2 text-blue-500"',
+    "@@ -99 +105 @@", " bye",
+  ].join("\n")} />);
+  expect(Array.from(container.querySelectorAll<HTMLElement>(".diff-gutter"), el => [el.dataset.old, el.dataset.new]))
+    .toEqual([["", ""], ["8", "12"], ["9", ""], ["", "13"], ["", ""], ["99", "105"]]);
+  expect(container.querySelectorAll('.diff-gutter[aria-hidden="true"]')).toHaveLength(6);
+  expect(container.querySelector('.diff-gutter[role="img"]')).toBeNull();
+  expect(screen.getByText("旧 8 行、新 12 行：").classList.contains("sr-only")).toBe(true);
+  expect(Array.from(container.querySelectorAll("mark"), el => el.textContent)).toEqual(["text-red-500", "text-blue-500"]);
+  cleanup();
+});
+
+it("事前検証の詳細、生成量と根拠を表示し構文エラー時は適用を止める", () => {
+  render(<DiffView diff={SAMPLE_DIFF} onApply={vi.fn()} onReject={vi.fn()}
+    validation={{ ok: false, blocking: true, issues: [
+      { severity: "error", code: "SYNTAX_ERROR", file: "App.tsx", line: 8, message: "構文エラー" },
+      { severity: "warning", code: "IMPORT_REMOVED", message: "import が削除されました" },
+    ] }}
+    usage={{ inputTokens: 123, outputTokens: 54, durationMs: 1200 }}
+    evidence={[{ kind: "tag-match", detail: "button" }]} />);
+  expect(screen.getByRole("alert").textContent).toContain("App.tsx:8 構文エラー");
+  expect(screen.getByText(/import が削除/)).toBeTruthy();
+  expect(screen.getByText("入力 123 トークン")).toBeTruthy();
+  expect(screen.getByText("出力 54 トークン")).toBeTruthy();
+  expect(screen.getByText("所要時間 1.2 秒")).toBeTruthy();
+  expect(screen.getByText("button")).toBeTruthy();
+  expect((screen.getByText("承認して適用") as HTMLButtonElement).disabled).toBe(true);
+  cleanup();
 });

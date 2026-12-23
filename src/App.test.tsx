@@ -222,6 +222,7 @@ describe("App", () => {
   it("現在のプロジェクト root を HistoryPanel に渡す", async () => {
     vi.mocked(api.status).mockResolvedValue({ info, hasKey: true, logs: [], undoDepth: 0 });
     render(<App />);
+    fireEvent.click(screen.getByRole("tab", { name: "履歴" }));
     expect(await screen.findByText("history-root:/demo")).not.toBeNull();
   });
 });

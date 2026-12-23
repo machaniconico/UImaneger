@@ -61,3 +61,25 @@ describe("layout resilience", () => {
     expect(await screen.findByTitle(long)).not.toBeNull();
   });
 });
+
+it("タブ移動、幅の制限と保存、パレットの開閉とフォーカス復帰", async () => {
+  vi.mocked(api.status).mockResolvedValue({ info: null, hasKey: true, logs: [] });
+  localStorage.clear();
+  const { unmount } = render(<App />);
+  const edit = screen.getByRole("tab", { name: "編集" });
+  fireEvent.keyDown(edit, { key: "ArrowRight" });
+  const git = screen.getByRole("tab", { name: /Git/ });
+  expect(document.activeElement).toBe(git);
+  expect(git.getAttribute("aria-selected")).toBe("true");
+  fireEvent.keyDown(git, { key: "k", ctrlKey: true });
+  fireEvent.keyDown(screen.getByLabelText("コマンドを検索"), { key: "Escape" });
+  expect(document.activeElement).toBe(git);
+  const size = screen.getByRole("separator");
+  fireEvent.keyDown(size, { key: "End" });
+  fireEvent.keyDown(size, { key: "ArrowRight" });
+  expect(size.getAttribute("aria-valuenow")).toBe("520");
+  fireEvent.keyDown(size, { key: "ArrowLeft" });
+  unmount();
+  render(<App />);
+  expect(screen.getByRole("separator").getAttribute("aria-valuenow")).toBe("510");
+});

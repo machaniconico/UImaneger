@@ -6,6 +6,8 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
+import type { InspectorRuntimeError } from "../lib/types.ts";
+import { usePreviewBridge } from "./usePreviewBridge.ts";
 import { dividerAt, type CompareMode } from "../lib/comparison.ts";
 import type { PaneId } from "../lib/preview-sync.ts";
 import { resolveViewportDimensions, type ViewportState } from "../lib/viewport.ts";
@@ -15,6 +17,7 @@ export const ComparisonContext = createContext<{
   before: HTMLDivElement | null;
   after: HTMLDivElement | null;
   stacked: boolean;
+  multi: boolean;
   blocked: Record<PaneId, boolean>;
 } | null>(null);
 
@@ -53,12 +56,33 @@ export function PreviewComparison({
   const [after, setAfter] = useState<HTMLDivElement | null>(null);
   const canvas = useRef<HTMLDivElement>(null);
   const drag = useRef<DragSession | null>(null);
+  const [alt, setAlt] = useState(false);
+  const [held, setHeld] = useState(false);
+  const flipping = mode === "opacity" && (alt || held);
+  const effectiveOpacity = flipping ? (opacity >= 50 ? 0 : 100) : opacity;
+  useLayoutEffect(() => {
+    if (mode !== "opacity") return;
+    function key(e: KeyboardEvent) {
+      if (e.key === "Alt" && !e.isComposing) setAlt(e.type === "keydown");
+    }
+    function reset() { setHeld(false); setAlt(false); }
+    window.addEventListener("keydown", key);
+    window.addEventListener("keyup", key);
+    window.addEventListener("blur", reset);
+    return () => {
+      reset();
+      window.removeEventListener("keydown", key);
+      window.removeEventListener("keyup", key);
+      window.removeEventListener("blur", reset);
+    };
+  }, [mode]);
+  const multi = mode === "multi";
   const stacked = mode !== "side-by-side";
   const wipe = mode === "wipe";
-  const dims = stacked ? resolveViewportDimensions(viewport) : null;
+  const dims = stacked && !multi ? resolveViewportDimensions(viewport) : null;
   const blocked = {
-    before: dragging || (mode === "opacity" && opacity > 0),
-    after: dragging || (mode === "opacity" && opacity < 100),
+    before: dragging || (mode === "opacity" && effectiveOpacity > 0),
+    after: dragging || (mode === "opacity" && effectiveOpacity < 100),
   };
 
   // ドラッグ中は仮の値だけを更新し、pointerup で初めて確定する。
@@ -128,10 +152,23 @@ export function PreviewComparison({
   const column = (pane: PaneId) =>
     `min-w-0 flex-1 ${!stacked && tab !== pane ? "hidden lg:block" : ""}`;
   return (
-    <ComparisonContext.Provider value={{ before, after, stacked, blocked }}>
+    <ComparisonContext.Provider value={{ before, after, stacked, blocked, multi }}>
       <div className="flex min-h-[260px] flex-1 flex-col" data-compare-mode={mode}>
         <div className={`flex shrink-0 bg-surface ${stacked ? "flex-col sm:flex-row" : ""}`}>
-          <div ref={setBefore} className={column("before")} />
+          <div ref={setBefore} className={multi ? "hidden" : column("before")} />
+          {mode === "opacity" && (
+            <button type="button" className="uim-chip self-center touch-none select-none" aria-pressed={flipping}
+              onPointerDown={e => {
+                e.currentTarget.setPointerCapture?.(e.pointerId);
+                setHeld(true);
+              }}
+              onPointerUp={() => setHeld(false)} onPointerCancel={() => setHeld(false)}
+              onLostPointerCapture={() => setHeld(false)} onBlur={() => setHeld(false)}
+              onKeyDown={e => { if (e.key === " " || e.key === "Enter") setHeld(true); }}
+              onKeyUp={e => { if (e.key === " " || e.key === "Enter") setHeld(false); }}>
+              Before/After 切替ホールド (Alt)
+            </button>
+          )}
           <div ref={setAfter} className={column("after")} />
         </div>
         <div className={`min-h-0 flex-1 ${dims ? "overflow-auto" : ""}`}>
@@ -142,7 +179,7 @@ export function PreviewComparison({
           >
             <main
               className={
-                stacked ? "absolute inset-0" : column("before") + " border-r border-neutral-800"
+                multi ? "hidden" : stacked ? "absolute inset-0" : column("before") + " border-r border-neutral-800"
               }
             >
               {children[0]}
@@ -151,7 +188,7 @@ export function PreviewComparison({
               className={stacked ? "absolute inset-0" : column("after")}
               style={{
                 clipPath: wipe ? `inset(0 0 0 ${divider}%)` : undefined,
-                opacity: mode === "opacity" ? opacity / 100 : undefined,
+                opacity: mode === "opacity" ? effectiveOpacity / 100 : undefined,
                 pointerEvents: blocked.after ? "none" : undefined,
               }}
             >
@@ -185,5 +222,63 @@ export function PreviewComparison({
         </div>
       </div>
     </ComparisonContext.Provider>
+  );
+}
+
+const widths = (["mobile-lg", "tablet", "desktop"] as const).map(preset =>
+  resolveViewportDimensions({ preset, orientation: "portrait" })!);
+
+interface MultiProps {
+  active: boolean;
+  src: string;
+  children: ReactNode;
+  overlay?: ReactNode;
+  onRuntimeError?: (error: InspectorRuntimeError) => void;
+}
+
+function ExtraFrame({ src, width, height, onRuntimeError }:
+  Pick<MultiProps, "src" | "onRuntimeError"> & { width: number; height: number }) {
+  const { iframeRef, ping } = usePreviewBridge({
+    url: src, selectMode: false, acceptSelect: false, onRuntimeError,
+  });
+  return <iframe ref={iframeRef} title={`変更後プレビュー ${width}px`} src={src}
+    width={width} height={height} className="block border-0" onLoad={ping} />;
+}
+
+// 既存の After は同じ DOM 位置のままデスクトップ枠として使う。
+export function MultiPreview({ active, src, children, overlay, onRuntimeError }: MultiProps) {
+  const host = useRef<HTMLDivElement>(null);
+  const [scale, setScale] = useState(1);
+  useLayoutEffect(() => {
+    if (!active || !host.current || typeof ResizeObserver === "undefined") return;
+    const total = widths.reduce((sum, d) => sum + d.width, 0);
+    const observer = new ResizeObserver(([entry]) => {
+      setScale(Math.max(0.1, Math.min(1, (entry.contentRect.width - 16) / total)));
+    });
+    observer.observe(host.current);
+    return () => observer.disconnect();
+  }, [active]);
+  return (
+    <div ref={host} className={active ? "flex h-full gap-2 overflow-auto bg-base p-2" : "contents"}>
+      {widths.map(({ width, height }, i) => {
+        const desktop = i === widths.length - 1;
+        if (!active && !desktop) return null;
+        return (
+          <div key={width} className={active ? "shrink-0" : "contents"}
+            style={active ? { width: width * scale } : undefined}>
+            {active && <p className="pb-2 text-center font-mono text-xs text-neutral-300">{width}px</p>}
+            <div className={active ? "relative overflow-hidden" : "contents"}
+              style={active ? { height: height * scale } : undefined}>
+              <div className={active ? "absolute origin-top-left bg-white" : "contents"}
+                style={active ? { width, height, transform: `scale(${scale})` } : undefined}>
+                {desktop ? children :
+                  <ExtraFrame src={src} width={width} height={height} onRuntimeError={onRuntimeError} />}
+                {overlay}
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
   );
 }

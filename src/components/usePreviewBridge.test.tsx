@@ -616,3 +616,46 @@ describe("usePreviewBridge のルート・スクロール同期", () => {
     }
   });
 });
+
+describe("uim:selected", () => {
+  afterEach(() => { cleanup(); vi.useRealTimers(); });
+
+  function setup() {
+    vi.useFakeTimers();
+    const onSelect = vi.fn();
+    const { result } = renderHook(() => usePreviewBridge({
+      url: EXPECTED_ORIGIN, selectMode: false, acceptSelect: true, onSelect,
+    }));
+    const reply = (domPath: string) => dispatchMessage(EXPECTED_ORIGIN, {
+      type: "uim:selected", payload: { ...PAYLOAD, domPath },
+    });
+    return { onSelect, reply, selectPath: result.current.selectPath };
+  }
+
+  it("要求なし・不一致・重複の応答を無視し、一致した応答だけを一度受理する", () => {
+    const { onSelect, reply, selectPath } = setup();
+    reply("main");
+    selectPath("main");
+    reply("aside");
+    expect(onSelect).not.toHaveBeenCalled();
+    reply("main");
+    reply("main");
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith({ ...PAYLOAD, domPath: "main" });
+  });
+
+  it("最後の要求だけを3秒間待つ", () => {
+    const { onSelect, reply, selectPath } = setup();
+    selectPath("main");
+    vi.advanceTimersByTime(2000);
+    selectPath("aside");
+    vi.advanceTimersByTime(1000);
+    reply("main");
+    reply("aside");
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    selectPath("main");
+    vi.advanceTimersByTime(3000);
+    reply("main");
+    expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+});

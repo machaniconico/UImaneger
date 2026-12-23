@@ -153,8 +153,8 @@
     return overlay;
   }
 
-  function moveOverlay(el) {
-    var o = ensureOverlay();
+  function moveOverlay(el, frame) {
+    var o = frame || ensureOverlay();
     var r = el.getBoundingClientRect();
     o.style.display = "block";
     o.style.left = r.left + "px";
@@ -168,15 +168,18 @@
   }
 
   // --- 層A: React fiber から source を辿る ---
-  function getReactSource(node) {
+  function getReactFiber(node) {
     var key = Object.keys(node).find(function (k) {
       return (
         k.indexOf("__reactFiber$") === 0 ||
         k.indexOf("__reactInternalInstance$") === 0
       );
     });
-    if (!key) return null;
-    var fiber = node[key];
+    return key ? node[key] : null;
+  }
+
+  function getReactSource(node) {
+    var fiber = getReactFiber(node);
     while (fiber) {
       if (fiber._debugSource) {
         return {
@@ -296,12 +299,15 @@
   }
 
   function cssPath(el) {
+    if (el === document.body) return "body";
+    var root = el.getRootNode && el.getRootNode();
+    var prefix = root && root.host ? cssPath(root.host) + " >>> " : "";
     var parts = [];
     var node = el;
     while (node && node.nodeType === 1 && node !== document.body) {
       var sel = node.nodeName.toLowerCase();
-      if (node.id) {
-        sel = "#" + node.id;
+      if (typeof node.id === "string" && node.id) {
+        sel = "#" + (window.CSS && window.CSS.escape ? window.CSS.escape(node.id) : node.id);
         parts.unshift(sel);
         break;
       }
@@ -317,7 +323,10 @@
       parts.unshift(sel);
       node = node.parentNode;
     }
-    return parts.join(" > ");
+    // 同じタグの子孫が先に現れる場合も body 直下の要素を再選択できるようにする。
+    if (node === document.body && document.querySelector(parts.join(" > ")) !== el) parts.unshift("body");
+    if (prefix && node === root) parts.unshift(":scope");
+    return prefix + parts.join(" > ");
   }
 
   // className が文字列でない(SVGAnimatedString 等)場合もクラス列を取り出す。
@@ -432,7 +441,7 @@
       var text = textWithBoundaries(el).trim().replace(/\s+/g, " ").slice(0, 120);
       return {
         tag: el.nodeName.toLowerCase(),
-        id: el.id || undefined,
+        id: typeof el.id === "string" && el.id || undefined,
         classes: getClasses(el),
         attrs: {},
         textSnippet: text || undefined,
@@ -451,6 +460,85 @@
         source: undefined,
       };
     }
+  }
+
+  function ancestorsOf(el) {
+    var result = [];
+    var n = parentOf(el);
+    for (var depth = 0; n && depth < 6; depth++, n = parentOf(n)) {
+      var item = {
+        tag: n.nodeName.toLowerCase().slice(0, 128),
+        classes: getClasses(n).slice(0, 5).map(function (c) { return c.slice(0, 256); }),
+        domPath: cssPath(n),
+      };
+      if (item.domPath.length > 2048) continue;
+      if (typeof n.id === "string" && n.id) item.id = n.id.slice(0, 256);
+      try {
+        var vue = getVueInfo(n);
+        var name = n.getAttribute("data-component") || (vue && vue.name);
+        var fiber = getReactFiber(n);
+        for (var i = 0; !name && fiber && i < 64; i++, fiber = fiber.return) {
+          var type = fiber.type;
+          if (type) name = type.displayName || type.name;
+        }
+        if (typeof name === "string" && name) item.componentName = name.slice(0, 256);
+      } catch (e) {}
+      result.push(item);
+    }
+    return result;
+  }
+
+  function rgb(value) {
+    var m = /^rgba?\(([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\)$/.exec(value);
+    return m && [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]];
+  }
+
+  // 不透明な下地への source-over。合成途中では丸めない。
+  function sourceOver(src, base) {
+    return base.map(function (channel, i) {
+      return src[i] * src[3] + channel * (1 - src[3]);
+    });
+  }
+
+  function luminance(color) {
+    function linear(v) {
+      v /= 255;
+      return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * linear(color[0]) + 0.7152 * linear(color[1]) + 0.0722 * linear(color[2]);
+  }
+
+  function snapshot(el) {
+    var style = window.getComputedStyle(el);
+    var out = {};
+    ["width", "height", "display", "fontSize", "fontWeight", "color", "backgroundColor",
+      "padding", "margin", "borderRadius", "gap"].forEach(function (key) {
+      if (typeof style[key] === "string") out[key] = style[key].slice(0, 256);
+    });
+    var fg = rgb(out.color);
+    if (!fg) return out;
+    var layers = [];
+    var bg = [255, 255, 255];
+    for (var n = el; n; n = parentOf(n)) {
+      var current = n === el ? style : window.getComputedStyle(n);
+      if (current.backgroundImage !== "none") return out;
+      var layer = rgb(current.backgroundColor);
+      if (!layer) return out;
+      if (layer[3] === 1) {
+        bg = layer.slice(0, 3);
+        break;
+      }
+      if (layer[3] > 0) layers.push(layer);
+    }
+    while (layers.length) bg = sourceOver(layers.pop(), bg);
+    fg = sourceOver(fg, bg);
+    var a = luminance(fg), b = luminance(bg);
+    var ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    var size = parseFloat(out.fontSize);
+    var bold = out.fontWeight === "bold" || parseFloat(out.fontWeight) >= 700;
+    out.contrastRatio = Math.round(ratio * 10) / 10;
+    out.contrastPassAA = ratio >= (size >= 24 || (bold && size >= 14 * 96 / 72) ? 3 : 4.5);
+    return out;
   }
 
   function describe(el) {
@@ -475,7 +563,7 @@
       }
       var d = {
         tag: el.nodeName.toLowerCase(),
-        id: el.id || undefined,
+        id: typeof el.id === "string" && el.id || undefined,
         classes: getClasses(el),
         attrs: attrs,
         textSnippet: text || undefined,
@@ -484,6 +572,8 @@
         // 層A: React を最優先、無ければ Svelte の source を昇格 (resolver は d.source を見る)
         source: source,
       };
+      try { d.styles = snapshot(el); } catch (e) {}
+      try { d.ancestors = ancestorsOf(el); } catch (e) {}
       if (vue) d.vue = vue;
       if (svelte) d.svelte = svelte;
       if (hints) d.hints = hints;
@@ -673,11 +763,11 @@
     focusCandidate(next);
   }
 
-  function selectElement(el) {
+  function selectElement(el, responseType) {
     if (!el || el === overlay) return false;
     try {
       var payload = describe(el);
-      return postToParent({ type: "uim:select", payload: payload });
+      return postToParent({ type: responseType || "uim:select", payload: payload });
     } catch (e) {
       // describe/postMessage が投げても選択イベントごと失われないよう握る
       return false;
@@ -928,15 +1018,102 @@
   hookHistory("pushState");
   hookHistory("replaceState");
 
+  function queryPath(root, selector) {
+    // ShadowRoot 自体は :scope にマッチしないため、直下の要素を起点にする。
+    if (!root.host || !selector.startsWith(":scope > ")) return root.querySelector(selector);
+    var parts = selector.split(" > ");
+    var node = root;
+    for (var i = 1; i < parts.length; i++) {
+      node = Array.prototype.find.call(node.children, function (child) {
+        return child.matches(parts[i]);
+      });
+      if (!node) return null;
+    }
+    return node;
+  }
+
+  function findPath(path) {
+    if (typeof path !== "string" || !path || path.length > 2048) return null;
+    try {
+      var parts = path.split(" >>> ");
+      var root = document;
+      for (var i = 0; i < parts.length; i++) {
+        var el = root && queryPath(root, parts[i]);
+        if (!el || el === overlay) return null;
+        root = el.shadowRoot;
+      }
+      return el;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  var stopHighlight;
+  function highlight(el) {
+    if (stopHighlight) stopHighlight();
+    var reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (el.scrollIntoView) el.scrollIntoView({ block: "nearest", behavior: reduced ? "auto" : "smooth" });
+    // 独立した枠を使い、対象の inline style と選択中の overlay を変更しない。
+    var frame = document.createElement("div");
+    frame.style.cssText = "position:fixed;pointer-events:none;z-index:2147483647;outline:3px solid #f59e0b;";
+    document.documentElement.appendChild(frame);
+    function follow() { moveOverlay(el, frame); }
+    follow();
+    window.addEventListener("scroll", follow, true);
+    window.addEventListener("resize", follow);
+    if (!reduced && frame.animate) frame.animate([{opacity: 1}, {opacity: 0.15}, {opacity: 1}],
+      { duration: 500, iterations: 3 });
+    stopHighlight = function () {
+      clearTimeout(timer);
+      window.removeEventListener("scroll", follow, true);
+      window.removeEventListener("resize", follow);
+      frame.remove();
+      stopHighlight = null;
+    };
+    var timer = setTimeout(stopHighlight, 1500);
+  }
+
+  var recentErrors = new Map();
+  function reportError(kind, reason, source, line) {
+    if (!trustedParentOrigin) return;
+    try {
+      var message = String((reason && reason.message) || reason).slice(0, 400);
+      var now = Date.now();
+      recentErrors.forEach(function (timestamp, key) {
+        if (now - timestamp >= 1000) recentErrors.delete(key);
+      });
+      if (recentErrors.has(message) || recentErrors.size >= 5) return;
+      recentErrors.set(message, now);
+      var payload = { kind: kind, message: message, timestamp: now };
+      if (source) payload.source = source.slice(0, 2048);
+      if (line) payload.line = line;
+      postToParent({ type: "uim:runtime-error", payload: payload });
+    } catch (e) {}
+  }
+  window.addEventListener("error", function (e) {
+    reportError("error", e.message || e.error, e.filename, e.lineno);
+  });
+  window.addEventListener("unhandledrejection", function (e) {
+    reportError("unhandledrejection", e.reason);
+  });
+
   window.addEventListener("message", function (e) {
     if (e.source !== window.parent) return;
     if (!isTrustedOrigin(e.origin)) return;
     if (trustedParentOrigin && e.origin !== trustedParentOrigin) return;
+    var d = e.data || {};
+    if (d.type === "uim:select-path" || d.type === "uim:highlight") {
+      if (!trustedParentOrigin) return;
+      var el = findPath((d.payload || d).domPath);
+      if (!el) return;
+      if (d.type === "uim:select-path") selectElement(el, "uim:selected");
+      else highlight(el);
+      return;
+    }
     trustedParentOrigin = e.origin;
     sendReady();
     // 読込直後の現在地を伝える(history を経由しない変化もここで拾う)
     reportRoute();
-    var d = e.data || {};
     if (d.type === "uim:setEnabled") setEnabled(!!d.value);
     else if (d.type === "uim:previewCss") applyPreviewCss(d.css);
     else if (d.type === "uim:navigate") navigateTo(d.path);

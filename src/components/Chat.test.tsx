@@ -81,6 +81,126 @@ describe("Chat", () => {
     vi.mocked(api.status).mockReturnValue(new Promise<never>(() => {}));
   });
   afterEach(cleanup);
+  it("広域ドックに承認操作を集約し、最小化中の初回ショートカットでは展開だけ行う", async () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    const dock = document.body.appendChild(document.createElement("div"));
+    try {
+      vi.mocked(api.editStream).mockResolvedValueOnce(goodProposal());
+      const { unmount } = render(<Chat selected={descriptor} hasKey dock={dock} />);
+      await sendInstruction(userEvent.setup(), "変更");
+      expect(dock.contains(screen.getByText("承認して適用"))).toBe(true);
+      fireEvent.click(screen.getByText("最小化"));
+      fireEvent.keyDown(screen.getByLabelText("編集指示"), { key: "Enter", ctrlKey: true });
+      expect(api.applyEdit).not.toHaveBeenCalled();
+      expect(screen.getByText("最小化")).toBeTruthy();
+      unmount();
+      expect(dock.children.length).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+      dock.remove();
+    }
+  });
+  it.each([
+    ["STALE_PROPOSAL", "最新の内容から再提案"],
+    ["PROPOSAL_EXPIRED", "指示を復元して再生成"],
+  ])("%s で古い提案を破棄し同じ対象に指示を再送する", async (code, label) => {
+    const user = userEvent.setup();
+    vi.mocked(api.editStream).mockResolvedValueOnce(goodProposal({ summary: "見出しを修正" }))
+      .mockResolvedValueOnce(goodProposal({ proposalId: "fresh" }));
+    vi.mocked(api.applyEdit).mockRejectedValueOnce(Object.assign(new Error("競合"), { code }));
+    render(<Chat selected={descriptor} hasKey root="/demo" />);
+    await sendInstruction(user, "赤に変更");
+    expect(screen.getByText("見出しを修正")).toBeTruthy();
+    await user.click(screen.getByText("承認して適用"));
+    expect(screen.queryByText("承認して適用")).toBeNull();
+    await user.click(await screen.findByText(label));
+    const body = vi.mocked(api.editStream).mock.calls[1][0];
+    expect(body).toMatchObject({ instruction: "赤に変更", descriptor, expectedRoot: "/demo" });
+    expect(body.previousProposalId).toBeUndefined();
+    expect(api.applyEdit).toHaveBeenCalledOnce();
+    expect(screen.getByText("承認して適用")).toBeTruthy();
+  });
+
+  it("追い込みの再試行でも元の提案を送り、再度429でも復元する", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.editStream)
+      .mockResolvedValueOnce(goodProposal({ summary: "提案A" }))
+      .mockResolvedValueOnce({ ok: false, editCode: "RATE_LIMITED" })
+      .mockRejectedValueOnce(Object.assign(new Error("429"), { code: "RATE_LIMITED" }));
+    render(<Chat selected={descriptor} hasKey />);
+    await sendInstruction(user, "赤に変更");
+    await sendInstruction(user, "もっと大きく");
+    expect(screen.getByText("提案A")).toBeTruthy();
+    await user.click(screen.getByText("再試行"));
+    expect(vi.mocked(api.editStream).mock.calls[2][0]).toMatchObject({
+      previousProposalId: "p1", instruction: "もっと大きく",
+    });
+    expect(screen.getByText("提案A")).toBeTruthy();
+
+    // 成功するまでの再試行回数にかかわらず、追い込み指示は一度だけ含める。
+    vi.mocked(api.editStream)
+      .mockResolvedValueOnce(goodProposal({ proposalId: "p2" }))
+      .mockResolvedValueOnce(goodProposal({ proposalId: "fresh" }));
+    vi.mocked(api.applyEdit).mockResolvedValueOnce({ ok: false, editCode: "STALE_PROPOSAL" });
+    await user.click(screen.getByText("再試行"));
+    await user.click(screen.getByText("承認して適用"));
+    await user.click(screen.getByText("最新の内容から再提案"));
+    expect(vi.mocked(api.editStream).mock.calls[4][0].instruction).toBe("赤に変更\nもっと大きく");
+  });
+
+  it.each([
+    ["STALE_PROPOSAL", "最新の内容から再提案"],
+    ["PROPOSAL_EXPIRED", "指示を復元して再生成"],
+  ])("追い込み後の承認で %s なら全指示を最新ファイルに再送する", async (code, label) => {
+    const user = userEvent.setup();
+    vi.mocked(api.editStream)
+      .mockResolvedValueOnce(goodProposal())
+      .mockResolvedValueOnce(goodProposal({ proposalId: "p2" }))
+      .mockResolvedValueOnce(goodProposal({ proposalId: "fresh" }));
+    vi.mocked(api.applyEdit).mockRejectedValueOnce(Object.assign(new Error("409"), { code }));
+    render(<Chat selected={descriptor} hasKey />);
+    await sendInstruction(user, "赤に変更");
+    await sendInstruction(user, "もっと大きく");
+    await user.click(screen.getByText("承認して適用"));
+    await user.click(screen.getByText(label));
+    const body = vi.mocked(api.editStream).mock.calls[2][0];
+    expect(body.previousProposalId).toBeUndefined();
+    expect(body.instruction).toBe("赤に変更\nもっと大きく");
+  });
+
+  it.each(["undo", "redo"] as const)("%s 成功で回復アラートを消す", async (action) => {
+    const user = userEvent.setup();
+    vi.mocked(api.status).mockResolvedValueOnce({
+      info: null, hasKey: true, logs: [], undoDepth: 1, redoDepth: 1,
+    });
+    vi.mocked(api[action === "undo" ? "undoEdit" : "redoEdit"]).mockResolvedValueOnce({
+      ok: true, relFile: "src/App.tsx", undoDepth: 0, redoDepth: 0,
+    });
+    vi.mocked(api.editStream).mockResolvedValueOnce({ ok: false, editCode: "RATE_LIMITED" });
+    render(<Chat selected={descriptor} hasKey />);
+    await sendInstruction(user, "変更");
+    expect(screen.getByText("再試行")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: new RegExp(action) }));
+    expect(screen.queryByText("再試行")).toBeNull();
+  });
+
+  it("ストリームの editCode に従って再試行を案内する", async () => {
+    vi.mocked(api.editStream).mockResolvedValueOnce({ ok: false, editCode: "RATE_LIMITED" });
+    render(<Chat selected={descriptor} hasKey />);
+    await sendInstruction(userEvent.setup(), "青に変更");
+    expect(screen.getByText("再試行")).toBeTruthy();
+    expect((screen.getByLabelText("編集指示") as HTMLTextAreaElement).value).toBe("青に変更");
+  });
+
+  it("事前検証でブロックされた差分はショートカットでも承認できない", async () => {
+    vi.mocked(api.editStream).mockResolvedValueOnce(goodProposal({
+      validation: { ok: false, blocking: true, issues: [] },
+    }));
+    render(<Chat selected={descriptor} hasKey />);
+    await sendInstruction(userEvent.setup(), "変更");
+    fireEvent.keyDown(screen.getByLabelText("編集指示"), { key: "Enter", ctrlKey: true });
+    expect(api.applyEdit).not.toHaveBeenCalled();
+  });
 
   it("ログ領域と入力欄にアクセシブル名/ライブリージョンを持つ", () => {
     render(<Chat selected={descriptor} hasKey={true} />);
@@ -747,6 +867,275 @@ describe("Chat", () => {
     expect(screen.queryByText("+added line")).toBeNull();
     expect(screen.queryByText("提案対象: <button #btn> \"Click me\"")).toBeNull();
     expect(screen.queryByRole("button", { name: "承認して適用" })).toBeNull();
+  });
+
+  describe("レビュー指摘の再現", () => {
+    const candidate = { file: "src/App.tsx", line: 10, preview: "const x = 1" };
+    const stale = () => Object.assign(new Error("409"), { code: "STALE_PROPOSAL" });
+    const sentBody = (call: number) => vi.mocked(api.editStream).mock.calls[call][0];
+
+    /** content を中身に持つ画像を添付し、送信される形式を返す。 */
+    async function attach(user: ReturnType<typeof userEvent.setup>, content: string) {
+      const name = `${content}.png`;
+      await user.upload(
+        screen.getByLabelText("添付する画像ファイル"),
+        new File([content], name, { type: "image/png" })
+      );
+      await screen.findByRole("button", { name: new RegExp(`${name}.*を削除`) });
+      return { mediaType: "image/png", data: btoa(content) };
+    }
+
+    it("追い込みが候補を返したら、候補確定後の再提案に破棄済みの指示と画像を含めない", async () => {
+      const user = userEvent.setup();
+      vi.mocked(api.editStream)
+        .mockResolvedValueOnce(goodProposal())
+        .mockResolvedValueOnce({ ok: false, candidates: [candidate] })
+        .mockResolvedValueOnce(goodProposal({ proposalId: "fresh" }));
+      vi.mocked(api.editCandidate).mockResolvedValueOnce(goodProposal({ proposalId: "p2" }));
+      vi.mocked(api.applyEdit).mockRejectedValueOnce(stale());
+      render(<Chat selected={descriptor} hasKey />);
+      await attach(user, "a");
+      await sendInstruction(user, "赤に変更");
+      const imageB = await attach(user, "b");
+      await sendInstruction(user, "もっと大きく");
+      await user.click(await screen.findByRole("button", { name: /const x = 1/ }));
+      await user.click(await screen.findByText("承認して適用"));
+      await user.click(await screen.findByText("最新の内容から再提案"));
+      expect(sentBody(2).instruction).toBe("もっと大きく");
+      expect(sentBody(2).images).toEqual([imageB]);
+    });
+
+    it.each([
+      ["提案できた", "success"],
+      ["失効で失敗した", "stale"],
+    ])("候補付きで成功した追い込みから別候補を選んで%sら、再提案は直近の指示と画像だけにする", async (_name, outcome) => {
+      const user = userEvent.setup();
+      vi.mocked(api.editStream)
+        .mockResolvedValueOnce(goodProposal())
+        .mockResolvedValueOnce(goodProposal({ proposalId: "p2", candidates: [candidate] }))
+        .mockResolvedValueOnce(goodProposal({ proposalId: "fresh" }));
+      if (outcome === "success") {
+        vi.mocked(api.editCandidate).mockResolvedValueOnce(goodProposal({ proposalId: "p3" }));
+        vi.mocked(api.applyEdit).mockRejectedValueOnce(stale());
+      } else {
+        vi.mocked(api.editCandidate).mockRejectedValueOnce(stale());
+      }
+      render(<Chat selected={descriptor} hasKey />);
+      await attach(user, "a");
+      await sendInstruction(user, "赤に変更");
+      const imageB = await attach(user, "b");
+      await sendInstruction(user, "もっと大きく");
+      await user.click(await screen.findByRole("button", { name: /const x = 1/ }));
+      if (outcome === "success") await user.click(await screen.findByText("承認して適用"));
+      await user.click(await screen.findByText("最新の内容から再提案"));
+      expect(sentBody(2).instruction).toBe("もっと大きく");
+      expect(sentBody(2).images).toEqual([imageB]);
+    });
+
+    it("別候補の選択が通信エラーで失敗し元の提案が残る場合は、指示と画像の連鎖も保つ", async () => {
+      const user = userEvent.setup();
+      vi.mocked(api.editStream)
+        .mockResolvedValueOnce(goodProposal())
+        .mockResolvedValueOnce(goodProposal({ proposalId: "p2", candidates: [candidate] }))
+        .mockResolvedValueOnce(goodProposal({ proposalId: "fresh" }));
+      vi.mocked(api.editCandidate).mockRejectedValueOnce(new Error("network"));
+      vi.mocked(api.applyEdit).mockRejectedValueOnce(stale());
+      render(<Chat selected={descriptor} hasKey />);
+      const imageA = await attach(user, "a");
+      await sendInstruction(user, "赤に変更");
+      const imageB = await attach(user, "b");
+      await sendInstruction(user, "もっと大きく");
+      await user.click(await screen.findByRole("button", { name: /const x = 1/ }));
+      await screen.findByText(/network/);
+      await user.click(screen.getByText("承認して適用"));
+      expect(api.applyEdit).toHaveBeenCalledWith("p2");
+      await user.click(await screen.findByText("最新の内容から再提案"));
+      expect(sentBody(2).instruction).toBe("赤に変更\nもっと大きく");
+      expect(sentBody(2).images).toEqual([imageA, imageB]);
+    });
+
+    const located: DomDescriptor = {
+      ...descriptor,
+      source: { fileName: "src/A.tsx", lineNumber: 10 },
+    };
+    it.each<[string, DomDescriptor]>([
+      ["source.fileName", { ...located, source: { fileName: "src/B.tsx", lineNumber: 10 } }],
+      ["source.lineNumber", { ...located, source: { fileName: "src/A.tsx", lineNumber: 20 } }],
+      ["textSnippet", { ...located, textSnippet: "別の文言" }],
+    ])("%s だけが異なる要素には 429 後の再試行で旧指示を送らない", async (_field, other) => {
+      const user = userEvent.setup();
+      vi.mocked(api.editStream).mockResolvedValueOnce({ ok: false, editCode: "RATE_LIMITED" });
+      const { rerender } = render(<Chat selected={located} hasKey />);
+      await sendInstruction(user, "赤に変更");
+      const retry = () => screen.getByText("再試行") as HTMLButtonElement;
+      expect(retry().disabled).toBe(false);
+
+      rerender(<Chat selected={other} hasKey />);
+      expect(retry().disabled).toBe(true);
+      await user.click(retry());
+      expect(api.editStream).toHaveBeenCalledOnce();
+
+      // 同じ内容の別オブジェクトなら同じ要素として再試行できる
+      rerender(<Chat selected={{ ...located, source: { ...located.source! } }} hasKey />);
+      expect(retry().disabled).toBe(false);
+    });
+
+    it("source だけが異なる要素への指示は前の提案への追い込みにしない", async () => {
+      const user = userEvent.setup();
+      vi.mocked(api.editStream).mockResolvedValue(goodProposal());
+      const { rerender } = render(<Chat selected={located} hasKey />);
+      await sendInstruction(user, "赤に変更");
+      rerender(
+        <Chat selected={{ ...located, source: { fileName: "src/B.tsx", lineNumber: 10 } }} hasKey />
+      );
+      expect(screen.getByText("この差分は別の選択要素のものです")).toBeTruthy();
+      await sendInstruction(user, "青に変更");
+      expect(sentBody(1).previousProposalId).toBeUndefined();
+    });
+
+    it.each([
+      ["STALE_PROPOSAL", "最新の内容から再提案"],
+      ["PROPOSAL_EXPIRED", "指示を復元して再生成"],
+    ])("画像なしの追い込み後に %s になっても初回の参考画像を再送する", async (code, label) => {
+      const user = userEvent.setup();
+      vi.mocked(api.editStream).mockResolvedValue(goodProposal());
+      vi.mocked(api.applyEdit).mockRejectedValue(Object.assign(new Error("409"), { code }));
+      render(<Chat selected={descriptor} hasKey />);
+      const image = await attach(user, "a");
+      await sendInstruction(user, "赤に変更");
+      await sendInstruction(user, "もっと大きく");
+      expect(sentBody(1).images).toBeUndefined();
+      // 再提案後にもう一度失効しても失わない
+      for (const call of [2, 3]) {
+        await user.click(screen.getByText("承認して適用"));
+        await user.click(await screen.findByText(label));
+        expect(sentBody(call)).toMatchObject({
+          instruction: "赤に変更\nもっと大きく",
+          images: [image],
+        });
+      }
+    });
+
+    it("追い込み自体が失効しても、初回の参考画像を再提案に引き継ぐ", async () => {
+      const user = userEvent.setup();
+      vi.mocked(api.editStream)
+        .mockResolvedValueOnce(goodProposal())
+        .mockRejectedValueOnce(stale())
+        .mockResolvedValueOnce(goodProposal({ proposalId: "fresh" }));
+      render(<Chat selected={descriptor} hasKey />);
+      const image = await attach(user, "a");
+      await sendInstruction(user, "赤に変更");
+      await sendInstruction(user, "もっと大きく");
+      await user.click(await screen.findByText("最新の内容から再提案"));
+      expect(sentBody(2).images).toEqual([image]);
+    });
+
+    it("画像の連鎖は重複を除き、初回から最大3枚を引き継ぐ", async () => {
+      const user = userEvent.setup();
+      vi.mocked(api.editStream).mockResolvedValue(goodProposal());
+      vi.mocked(api.applyEdit).mockRejectedValueOnce(stale());
+      render(<Chat selected={descriptor} hasKey />);
+      const a = await attach(user, "a");
+      await sendInstruction(user, "指示1");
+      await attach(user, "a");
+      const b = await attach(user, "b");
+      await sendInstruction(user, "指示2");
+      const c = await attach(user, "c");
+      await attach(user, "d");
+      await sendInstruction(user, "指示3");
+      await user.click(screen.getByText("承認して適用"));
+      await user.click(await screen.findByText("最新の内容から再提案"));
+      expect(sentBody(3).images).toEqual([a, b, c]);
+    });
+
+    it("再提案の失敗で入力欄へ戻した画像を消したら、次の再提案では送らない", async () => {
+      const user = userEvent.setup();
+      vi.mocked(api.editStream)
+        .mockResolvedValueOnce(goodProposal())
+        .mockRejectedValueOnce(stale())
+        .mockResolvedValueOnce(goodProposal({ proposalId: "fresh" }));
+      vi.mocked(api.applyEdit).mockRejectedValueOnce(stale());
+      render(<Chat selected={descriptor} hasKey />);
+      await attach(user, "a");
+      await sendInstruction(user, "赤に変更");
+      await user.click(screen.getByText("承認して適用"));
+      await user.click(await screen.findByText("最新の内容から再提案"));
+      await user.click(await screen.findByRole("button", { name: /a\.png.*を削除/ }));
+      await user.click(screen.getByText("最新の内容から再提案"));
+      expect(sentBody(2).images).toBeUndefined();
+    });
+
+    it.each(["承認", "却下", "要素変更"])("%s 後の新しい提案には以前の画像を引き継がない", async (action) => {
+      const user = userEvent.setup();
+      vi.mocked(api.editStream).mockResolvedValue(goodProposal());
+      vi.mocked(api.rejectEdit).mockResolvedValue({ ok: true });
+      const { rerender } = render(<Chat selected={descriptor} hasKey />);
+      await attach(user, "a");
+      await sendInstruction(user, "赤に変更");
+      if (action === "承認") {
+        vi.mocked(api.applyEdit).mockResolvedValueOnce({ ok: true, relFile: "src/App.tsx" });
+        await user.click(screen.getByText("承認して適用"));
+      } else if (action === "却下") {
+        await user.click(screen.getByRole("button", { name: "却下" }));
+      } else {
+        rerender(<Chat selected={otherDescriptor} hasKey />);
+      }
+      await sendInstruction(user, "青に変更");
+      vi.mocked(api.applyEdit).mockRejectedValueOnce(stale());
+      await user.click(screen.getByText("承認して適用"));
+      await user.click(await screen.findByText("最新の内容から再提案"));
+      expect(sentBody(2).instruction).toBe("青に変更");
+      expect(sentBody(2).images).toBeUndefined();
+    });
+
+    it.each([
+      ["hidden クラス", { className: "hidden" }],
+      ["hidden 属性", { hidden: true }],
+      ["display: none", { style: { display: "none" } }],
+      ["visibility: hidden", { style: { visibility: "hidden" } }],
+      ["visibility: collapse", { style: { visibility: "collapse" } }],
+    ])("祖先が %s で非表示の間は Ctrl/Cmd+Enter で承認しない", async (_name, hiddenProps) => {
+      const user = userEvent.setup();
+      vi.mocked(api.editStream).mockResolvedValue(goodProposal());
+      vi.mocked(api.applyEdit).mockResolvedValue({ ok: true, relFile: "src/App.tsx" });
+      const view = (props: object) => (
+        <aside {...props}><div><Chat selected={descriptor} hasKey /></div></aside>
+      );
+      const { rerender } = render(view({}));
+      await sendInstruction(user, "赤に変更");
+      rerender(view(hiddenProps));
+      fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+      fireEvent.keyDown(document.body, { key: "Enter", metaKey: true });
+      fireEvent.keyDown(screen.getByLabelText("編集指示"), { key: "Enter", ctrlKey: true });
+      expect(api.applyEdit).not.toHaveBeenCalled();
+
+      rerender(view({}));
+      fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+      await waitFor(() => expect(api.applyEdit).toHaveBeenCalledOnce());
+    });
+
+    it("広域ドックでは祖先の hidden クラス(lg:flex で表示中)があっても承認できる", async () => {
+      vi.stubGlobal("matchMedia", () => ({ matches: true }));
+      const pane = document.body.appendChild(document.createElement("div"));
+      pane.className = "hidden lg:flex";
+      const dock = pane.appendChild(document.createElement("div"));
+      try {
+        vi.mocked(api.editStream).mockResolvedValue(goodProposal());
+        vi.mocked(api.applyEdit).mockResolvedValue({ ok: true, relFile: "src/App.tsx" });
+        render(<Chat selected={descriptor} hasKey dock={dock} />);
+        await sendInstruction(userEvent.setup(), "赤に変更");
+        pane.style.display = "none";
+        fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+        expect(api.applyEdit).not.toHaveBeenCalled();
+        pane.style.display = "flex";
+        fireEvent.keyDown(document.body, { key: "Enter", ctrlKey: true });
+        await waitFor(() => expect(api.applyEdit).toHaveBeenCalledOnce());
+      } finally {
+        cleanup();
+        vi.unstubAllGlobals();
+        pane.remove();
+      }
+    });
   });
 });
 

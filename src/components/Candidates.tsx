@@ -16,7 +16,7 @@ function splitPathSegments(file: string): string[] {
  * root が指定されている場合、file の先頭から root プレフィックスを除去した
  * プロジェクト相対パス（`/` 区切り）を返す。一致しない場合は元の file を返す。
  */
-function toRelativePath(file: string, root?: string): string {
+export function toRelativePath(file: string, root?: string): string {
   if (!root) return file;
   const normFile = file.replace(/\\/g, "/");
   const normRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");

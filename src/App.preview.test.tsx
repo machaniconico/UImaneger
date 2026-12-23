@@ -75,6 +75,7 @@ const sentOfType = (post: { mock: { calls: unknown[][] } }, type: string) =>
 
 describe("App: 2 ペインの選択と同期", () => {
   beforeEach(() => {
+    localStorage.clear();
     vi.mocked(api.status).mockResolvedValue({ info, hasKey: true, logs: [] } as any);
   });
   afterEach(() => {
@@ -86,6 +87,18 @@ describe("App: 2 ペインの選択と同期", () => {
   const mode = () => screen.getByLabelText("比較表示") as HTMLSelectElement;
   const slider = () => screen.getByRole("slider") as HTMLInputElement;
   const change = (value: string) => fireEvent.change(mode(), { target: { value } });
+  it("単キーで比較モードを選び、再マウント後もサイズと同期状態を復元する", async () => {
+    await renderApp();
+    fireEvent.keyDown(document.body, { key: "2" });
+    expect(mode().value).toBe("wipe");
+    fireEvent.change(screen.getByLabelText("ビューポートサイズ"), { target: { value: "tablet" } });
+    fireEvent.click(screen.getByRole("switch"));
+    cleanup();
+    await renderApp();
+    expect(mode().value).toBe("wipe");
+    expect((screen.getByLabelText("ビューポートサイズ") as HTMLSelectElement).value).toBe("tablet");
+    expect(screen.getByRole("switch").getAttribute("aria-checked")).toBe("false");
+  });
   const adjust = (value: number) => fireEvent.change(slider(), { target: { value } });
   const pong = (title: string, origin: string) => fromFrame(title, origin, { type: "uim:pong" });
   function confirmFrames() {

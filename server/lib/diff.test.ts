@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { diffLines, createUnifiedDiff } from "./diff.ts";
+import { diffLines, createUnifiedDiff, applySelectedHunks } from "./diff.ts";
 
 describe("diffLines", () => {
   it("returns all-context lines for identical content", () => {
@@ -442,3 +442,33 @@ describe("createUnifiedDiff", () => {
 function diffLinesToUnified(original: string, proposed: string): string {
   return createUnifiedDiff(original, proposed, "f.txt");
 }
+
+describe("applySelectedHunks", () => {
+  it.each([
+    ["", "new"], ["old\n", ""], ["a\nb", "a\nb\n"], ["a\nb\n", "a\nb"],
+    ["a", "a\nb\n"], ["a\nb\n", "a"], ["\uFEFFa\r\nb\r\n", "\uFEFFA\r\nb\r\n"],
+    ["a\r\nb", "a\r\nB"], ["x\nlast\n", "y\nlast"],
+  ])("round-trips %j to %j", (before, after) => {
+    const diff = createUnifiedDiff(before, after);
+    expect(applySelectedHunks(before, diff, [0])).toBe(after);
+    expect(applySelectedHunks(before, diff, [])).toBe(before);
+  });
+
+  it("uses original offsets even when an earlier insertion is skipped", () => {
+    const before = "\uFEFF" + Array.from({ length: 20 }, (_, i) => String(i)).join("\r\n");
+    const after = before.replace("0", "a\r\n0").replace("19", "last");
+    const diff = createUnifiedDiff(before, after);
+    expect(applySelectedHunks(before, diff, [1])).toBe(before.replace("19", "last"));
+    expect(applySelectedHunks(before, diff, [0, 1])).toBe(after);
+  });
+
+  it("rejects invalid indices, content, counts, markers and ranges", () => {
+    const diff = createUnifiedDiff("a\nb\n", "z\nb\n");
+    for (const indices of [[-1], [1], [0.1], [0, 0]])
+      expect(() => applySelectedHunks("a\nb\n", diff, indices)).toThrow(/index/);
+    expect(() => applySelectedHunks("a\nc\n", diff, [0])).toThrow(/context/);
+    for (const bad of ["bad", diff.replace("+1,2", "+1,3"), diff.replace("-1,2", "-2,2"),
+      diff.replace("+z", "+z\n\\ No newline at end of file")])
+      expect(() => applySelectedHunks("a\nb\n", bad, [0])).toThrow();
+  });
+});

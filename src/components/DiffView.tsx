@@ -1,7 +1,14 @@
+import type { EditSelection } from "../lib/api.ts";
+import { diffRows, hunkHeader } from "../lib/diff-rows.ts";
+import type { EditProposal } from "../lib/types.ts";
 import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
-type Props = {
+type Props = Pick<EditProposal, "validation" | "usage" | "evidence"> & {
+  partial?: boolean;
+  selections?: EditSelection[];
+  onSelections?: (next: EditSelection[] | undefined) => void;
+  onDerive?: (next: EditSelection[]) => void;
   diff: string;
   relFile?: string;
   /** 複数ファイル提案。2 件以上ならファイルごとのタブで表示し、承認/却下は全ファイル一括。 */
@@ -23,6 +30,16 @@ export function splitDiffLines(diff: string): string[] {
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   return lines;
 }
+
+const evidenceLabel = {
+  "framework-source": "ソース位置",
+  "tag-match": "タグ一致",
+  "text-match": "テキスト一致",
+  "attribute-match": "属性一致",
+  "component-match": "コンポーネント一致",
+  "llm-selection": "モデルの選択",
+  "source-mismatch": "ソース不一致",
+};
 
 const confLabel: Record<string, string> = {
   high: "確度: 高",
@@ -53,9 +70,16 @@ function fileBaseName(path: string): string {
 /** unified diff を色分け表示し、承認/却下する。複数ファイルはタブで切り替える。 */
 export const DiffView = memo(function DiffView({
   diff,
+  partial,
+  selections,
+  onSelections,
+  onDerive,
   relFile,
   files,
   confidence,
+  validation,
+  usage,
+  evidence,
   busy,
   expanded,
   onExpand,
@@ -83,8 +107,29 @@ export const DiffView = memo(function DiffView({
         : [{ name: relFile ?? "", lines: splitDiffLines(diff) }],
     [isMulti, files, relFile, diff]
   );
+  const [local, setLocal] = useState<EditSelection[]>();
+  const choices = onSelections ? selections : local;
+  const indices = useMemo(() => sections.map(({ lines }) =>
+    lines.filter(line => hunkHeader.test(line)).map((_, index) => index)), [sections]);
+  const included = (i: number) => choices?.[i]?.include !== false;
+  const checked = (i: number) => included(i) ? choices?.[i]?.hunkIndices ?? indices[i] : [];
+  const mixed = (i: number) => included(i) && checked(i).length < indices[i].length;
+  function toggle(i: number, hunk?: number) {
+    const next = sections.map(({ name: file }, index): EditSelection => {
+      if (index !== i) return choices?.[index] ?? { file };
+      if (hunk == null) return { file, include: !included(i) || mixed(i) };
+      const current = new Set(checked(i));
+      if (current.has(hunk)) current.delete(hunk);
+      else current.add(hunk);
+      if (current.size === 0) return { file, include: false };
+      if (current.size === indices[i].length) return { file };
+      return { file, hunkIndices: indices[i].filter(n => current.has(n)) };
+    });
+    (onSelections ?? setLocal)(next.some(s => s.include === false || s.hunkIndices) ? next : undefined);
+  }
   const active = Math.min(activeIndex, sections.length - 1);
   const allLines = sections[active].lines;
+  const activeHunks = new Set(checked(active));
   const totalLines = sections.reduce((sum, section) => sum + section.lines.length, 0);
   // 未表示の行は全ファイル分を数える(承認は全ファイルに効くため)
   const hidden = isExpanded
@@ -93,15 +138,14 @@ export const DiffView = memo(function DiffView({
         (sum, section) => sum + Math.max(0, section.lines.length - DIFF_LINE_LIMIT),
         0
       );
-  const lines =
-    !isExpanded && allLines.length > DIFF_LINE_LIMIT
-      ? allLines.slice(0, DIFF_LINE_LIMIT)
-      : allLines;
-  const hasHiddenInActive = lines.length < allLines.length;
+  const rows = useMemo(() => diffRows(isExpanded ? allLines : allLines.slice(0, DIFF_LINE_LIMIT)),
+    [isExpanded, allLines]);
+  const hasHiddenInActive = rows.length < allLines.length;
 
   useEffect(() => {
     setActiveIndex(0);
-  }, [files]);
+    setLocal(undefined);
+  }, [files, relFile, diff]);
 
   function onTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const last = sections.length - 1;
@@ -181,6 +225,38 @@ export const DiffView = memo(function DiffView({
         </div>
       </div>
 
+      {partial && <span className="self-start rounded bg-accent-950 px-2 py-1 text-xs text-accent-300">部分適用</span>}
+      {validation && (
+        <div role={validation.blocking ? "alert" : undefined}
+          className={`rounded px-2 py-1 text-xs leading-relaxed [overflow-wrap:anywhere] ${
+            validation.blocking ? "border border-danger bg-red-950 text-danger"
+            : validation.issues.length || !validation.ok ? "bg-amber-950 text-warning" : "bg-green-950 text-success"
+          }`}>
+          <strong>{validation.blocking ? "事前検証エラー・適用不可"
+            : validation.issues.length || !validation.ok ? "事前検証・要確認" : "事前検証済み"}</strong>
+          {validation.issues.map((issue, i) => (
+            <p key={i}>{issue.severity === "error" ? "エラー" : "警告"}　{issue.file}
+              {issue.line != null && `:${issue.line}`} {issue.message}</p>
+          ))}
+        </div>
+      )}
+      {!!evidence?.length && (
+        <ul aria-label="解決根拠" className="flex flex-wrap gap-1 text-xs">
+          {evidence.map(({ kind, detail }, i) => (
+            <li key={i} className={`rounded bg-raised px-2 py-1 [overflow-wrap:anywhere] ${kind === "source-mismatch" ? "text-warning" : "text-info"}`}>
+              {evidenceLabel[kind]}　<span>{detail}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {usage && (
+        <div className="flex flex-wrap gap-x-3 text-xs tabular-nums text-neutral-400">
+          {usage.inputTokens != null && <span>入力 {usage.inputTokens} トークン</span>}
+          {usage.outputTokens != null && <span>出力 {usage.outputTokens} トークン</span>}
+          <span>所要時間 {usage.durationMs / 1000} 秒</span>
+        </div>
+      )}
+
       {isMulti && (
         <div
           role="tablist"
@@ -191,38 +267,45 @@ export const DiffView = memo(function DiffView({
             const { added, removed } = countChanges(section.lines);
             const selected = i === active;
             return (
-              <button
-                key={section.name}
-                ref={(el) => {
-                  tabRefs.current[i] = el;
-                }}
-                type="button"
-                role="tab"
-                id={`${tabsId}-tab-${i}`}
-                aria-selected={selected}
-                aria-controls={`${tabsId}-panel`}
-                tabIndex={selected ? 0 : -1}
-                title={section.name}
-                onClick={() => setActiveIndex(i)}
-                onKeyDown={(event) => onTabKeyDown(event, i)}
-                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors duration-150 ${
-                  selected
-                    ? "border-accent-500 bg-accent-950 font-semibold text-accent-300"
-                    : "border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-neutral-600 hover:bg-neutral-700"
-                }`}
-              >
-                <span className="max-w-32 truncate font-mono">{fileBaseName(section.name)}</span>
-                <span className="font-mono text-[10px] tabular-nums">
-                  <span className="text-green-400">+{added}</span>{" "}
-                  <span className="text-red-400">-{removed}</span>
-                </span>
-              </button>
+              <div key={section.name} className="flex shrink-0 items-center">
+                {!readOnly && <label className="flex min-h-8 min-w-7 cursor-pointer justify-center">
+                  <input type="checkbox" aria-label={section.name + " を含める"} disabled={busy}
+                    className="w-4 accent-accent-400" checked={included(i) && !mixed(i)}
+                    ref={node => { if (node) node.indeterminate = mixed(i); }}
+                    onChange={() => toggle(i)} />
+                </label>}
+                <button
+                  ref={(el) => {
+                    tabRefs.current[i] = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  id={`${tabsId}-tab-${i}`}
+                  aria-selected={selected}
+                  aria-controls={`${tabsId}-panel`}
+                  tabIndex={selected ? 0 : -1}
+                  title={section.name}
+                  onClick={() => setActiveIndex(i)}
+                  onKeyDown={(event) => onTabKeyDown(event, i)}
+                  className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors duration-150 ${
+                    selected
+                      ? "border-accent-500 bg-accent-950 font-semibold text-accent-300"
+                      : "border-neutral-700 bg-neutral-800 text-neutral-300 hover:border-neutral-600 hover:bg-neutral-700"
+                  }`}
+                >
+                  <span className="max-w-32 truncate font-mono">{fileBaseName(section.name)}</span>
+                  <span className="font-mono text-[10px] tabular-nums">
+                    <span className="text-green-400">+{added}</span>{" "}
+                    <span className="text-red-400">-{removed}</span>
+                  </span>
+                </button>
+              </div>
             );
           })}
         </div>
       )}
       {isMulti && (
-        <div className="truncate font-mono text-[11px] text-neutral-500" title={sections[active].name}>
+        <div className="truncate font-mono text-[11px] text-neutral-400" title={sections[active].name}>
           {sections[active].name}
         </div>
       )}
@@ -240,28 +323,44 @@ export const DiffView = memo(function DiffView({
         aria-label={isMulti ? `差分プレビュー: ${sections[active].name}` : "差分プレビュー"}
         className="max-h-72 overflow-auto rounded-md border border-neutral-800 bg-neutral-950 p-1.5 text-[11px] leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500"
       >
-        {lines.map((ln, i) => {
+        {rows.map(({ text: ln, old, next, parts, hunk }, i) => {
           let cls = "text-neutral-400";
-          if (ln.startsWith("+") && !ln.startsWith("+++"))
+          if (next != null && old == null)
             cls = "bg-green-950 text-green-300";
-          else if (ln.startsWith("-") && !ln.startsWith("---"))
+          else if (old != null && next == null)
             cls = "bg-red-950 text-red-300";
-          else if (ln.startsWith("@@")) cls = "text-cyan-400";
+          else if (ln.startsWith("@@")) cls = "text-info";
           else if (ln.startsWith("+++") || ln.startsWith("---"))
-            cls = "text-neutral-500";
+            cls = "text-neutral-400";
           return (
             <div
               key={i}
               ref={i === DIFF_LINE_LIMIT ? firstRevealedLineRef : undefined}
-              className={`${cls} rounded-sm px-1 transition-colors duration-150 hover:bg-neutral-800/80`}
+              className={`${cls} w-max min-w-full rounded-sm px-1 transition-colors duration-150 hover:bg-neutral-800/80`}
             >
-              {ln || " "}
+              {!readOnly && hunk != null && (
+                <input type="checkbox" aria-label={`ハンク ${hunk + 1} を含める`}
+                  className="mr-2 h-7 w-4 align-middle accent-accent-400" disabled={busy}
+                  checked={activeHunks.has(hunk)} onChange={() => toggle(active, hunk)} />
+              )}
+              <span className="diff-gutter" data-old={old ?? ""} data-new={next ?? ""}
+                aria-hidden="true" />
+              {(old != null || next != null) && (
+                <span className="sr-only select-none">
+                  {[old != null && `旧 ${old} 行`, next != null && `新 ${next} 行`].filter(Boolean).join("、")}：
+                </span>
+              )}
+              <span className="diff-code">
+                {parts ? <>{ln[0]}{parts.map((part, j) => part.changed
+                  ? <mark key={j} className={old == null ? "bg-green-700 text-white" : "bg-red-700 text-white"}>{part.text}</mark>
+                  : part.text)}</> : ln || " "}
+              </span>
             </div>
           );
         })}
       </pre>
       {isMulti && !hasHiddenInActive && hidden > 0 && (
-        <p className="text-[11px] text-amber-300">
+        <p className="text-[11px] text-warning">
           他のファイルに未表示の差分があります。
         </p>
       )}
@@ -275,25 +374,33 @@ export const DiffView = memo(function DiffView({
           >
             残り {hidden} 行を表示
           </button>
-          {!readOnly && <p id={hiddenNoticeId} className="text-[11px] text-amber-300">
+          {!readOnly && !choices && <p id={hiddenNoticeId} className="text-[11px] text-warning">
             未表示の {hidden} 行を含め、全 {totalLines} 行の差分が適用されます。
           </p>}
         </>
       )}
 
+      {!readOnly && choices && !choices.some(s => s.include !== false) &&
+        <p role="status" className="text-xs text-warning">変更を1つ以上選択してください。</p>}
       {!readOnly && <div className="flex gap-2">
-        <button
+        {choices ? (
+          <button type="button" disabled={busy || !onDerive || !choices.some(s => s.include !== false)}
+            onClick={() => onDerive?.(choices)}
+            className="flex-1 rounded-md bg-accent-600 px-2 py-1.5 text-sm text-white hover:bg-accent-500 disabled:opacity-50">
+            選択部分で派生提案を作成
+          </button>
+        ) : <button
           onClick={onApply}
-          disabled={busy}
+          disabled={busy || validation?.blocking}
           aria-describedby={hidden > 0 ? hiddenNoticeId : undefined}
           className="flex-1 rounded-md bg-accent-600 py-1.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-accent-500 disabled:opacity-50"
         >
           {hidden > 0
-            ? `全 ${totalLines} 行を承認して適用（うち ${hidden} 行は未表示）`
+            ? `${isMulti ? sections.length + " ファイル・" : ""}全 ${totalLines} 行を承認して適用（うち ${hidden} 行は未表示）`
             : isMulti
             ? `全 ${sections.length} ファイルを承認して適用`
             : "承認して適用"}
-        </button>
+        </button>}
         <button
           onClick={onReject}
           disabled={busy}

@@ -7,7 +7,7 @@ import {
   useState,
   type Ref,
 } from "react";
-import type { DomDescriptor, ProjectInfo } from "../lib/types.ts";
+import type { DomDescriptor, InspectorRuntimeError, ProjectInfo } from "../lib/types.ts";
 import {
   DEFAULT_VIEWPORT,
   resolveViewportDimensions,
@@ -15,7 +15,7 @@ import {
 } from "../lib/viewport.ts";
 import { PreviewOverlay } from "./PreviewOverlay.tsx";
 import { createPortal } from "react-dom";
-import { ComparisonContext } from "./PreviewComparison.tsx";
+import { ComparisonContext, MultiPreview } from "./PreviewComparison.tsx";
 import type { FrameStatus } from "../lib/comparison.ts";
 import { usePreviewBridge } from "./usePreviewBridge.ts";
 import { INITIAL_NAVIGATION, useFramePath, type PreviewNavigation } from "./useFramePath.ts";
@@ -24,6 +24,10 @@ import type { PreviewPeer, ScrollPosition } from "../lib/preview-sync.ts";
 export const LOAD_TIMEOUT_MS = 15000;
 
 export interface PreviewProps {
+  onRuntimeError?: (error: InspectorRuntimeError) => void;
+  onEditFiles?: () => void;
+  onReady?: () => void;
+  reference?: { src: string; opacity: number };
   onStatus?: (status: FrameStatus) => void;
   reloadKey?: number;
   info: ProjectInfo | null;
@@ -46,6 +50,10 @@ export interface PreviewProps {
 
 export function PreviewPane({
   pane,
+  onRuntimeError,
+  onEditFiles,
+  onReady,
+  reference,
   onStatus,
   info,
   reloadKey = 0,
@@ -66,7 +74,10 @@ export function PreviewPane({
   const stacked = comparison?.stacked ?? false;
   const headerHost = comparison?.[pane];
   const port = before ? info?.beforeProxyPort : info?.afterProxyPort;
-  const dims = resolveViewportDimensions(viewport);
+  const multi = !before && !!comparison?.multi;
+  const dims = multi ? null : resolveViewportDimensions(viewport);
+  const [diagnose, setDiagnose] = useState(false);
+  const handshake = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [candidate, setCandidate] = useState("");
   const [manualReload, setManualReload] = useState(0);
   const url = port != null ? `http://localhost:${port}/` : "";
@@ -75,7 +86,7 @@ export function PreviewPane({
   );
   const [loadId, setLoadId] = useState(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const { frameKey, framePath, trackPath } = useFramePath(
+  const { frameKey, framePath, currentPath, trackPath } = useFramePath(
     navigation,
     `${url}-${reloadKey}-${manualReload}-${info?.running}`
   );
@@ -87,14 +98,18 @@ export function PreviewPane({
       ? "対象アプリに接続できません — 起動ログを確認してください"
       : null;
   const idleStopped = info?.running === false && !errorMessage;
-  const { iframeRef, navigate, scrollTo, ping } = usePreviewBridge({
+  const { iframeRef, navigate, scrollTo, ping, selectPath, highlight } = usePreviewBridge({
     url,
     selectMode,
     acceptSelect: true,
+    onRuntimeError,
     onPong: () => {
+      if (handshake.current != null) clearTimeout(handshake.current);
+      setDiagnose(false);
       if (phase !== "checking" && phase !== "timeout") return;
       clearTimer();
       setPhase("ready");
+      onReady?.();
     },
     onSelect,
     onCancel,
@@ -110,7 +125,19 @@ export function PreviewPane({
     },
     onScroll: onScrollChange,
   });
-  useImperativeHandle(peerRef, () => ({ navigate, scrollTo }), [navigate, scrollTo]);
+  useImperativeHandle(peerRef, () => ({ navigate, scrollTo, selectPath, highlight }),
+    [navigate, scrollTo, selectPath, highlight]);
+
+  const loaded = phase === "checking" || phase === "ready" || phase === "timeout";
+  useEffect(() => {
+    setDiagnose(false);
+    if (!loaded || !selectMode || !url || idleStopped) return;
+    handshake.current = setTimeout(() => setDiagnose(true), 5000);
+    ping();
+    return () => {
+      if (handshake.current != null) clearTimeout(handshake.current);
+    };
+  }, [loaded, selectMode, frameKey, loadId, ping, url, idleStopped]);
 
   useEffect(() => {
     if (!selectMode) setCandidate("");
@@ -163,6 +190,32 @@ export function PreviewPane({
     return () => onStatus?.("unavailable");
   }, [onStatus, status]);
 
+  const overlay = reference && (
+    <img alt="参考画像" src={reference.src} style={{ opacity: reference.opacity / 100 }}
+      className="pointer-events-none absolute inset-0 h-full w-full object-contain object-top" />
+  );
+  const frame = (
+    <iframe
+      key={frameKey}
+      ref={iframeRef}
+      src={src}
+      title={`${label}プレビュー`}
+      tabIndex={stacked && !multi ? -1 : undefined}
+      style={{ pointerEvents: comparison?.blocked[pane] ? "none" : undefined }}
+      onLoad={() => {
+        if (idleStopped) return;
+        setLoadId((id) => id + 1);
+        if (!onStatus) {
+          clearTimer();
+          setPhase("ready");
+          return;
+        }
+        if (timer.current == null) startTimer();
+        setPhase("checking");
+      }}
+      className="block h-full w-full border-0"
+    />
+  );
   const header = (
     <>
       <div className="flex min-h-11 flex-wrap shrink-0 items-center justify-between border-b border-neutral-800 bg-surface px-2 text-[11px] font-medium text-neutral-300">
@@ -177,7 +230,7 @@ export function PreviewPane({
           {info?.running && <span className="sr-only">稼働中</span>}
           <span>{before ? "編集前 (HEAD)" : "変更後 (ライブ)"}</span>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1">
           {url && info?.running && !selectMode && onRequestSelect && (
             <button
               type="button"
@@ -197,7 +250,7 @@ export function PreviewPane({
             </button>
           )}
           {before && info?.gitMode && (
-            <span className="text-[10px] text-neutral-500">
+            <span className="cursor-default select-none rounded-full bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-300">
               {info.gitMode === "worktree"
                 ? "git worktree"
                 : info.gitMode === "snapshot"
@@ -215,7 +268,17 @@ export function PreviewPane({
           {info.previewNote}
         </div>
       )}
-      {phase === "timeout" && onStatus && (
+      {selectMode && diagnose && (
+        <div role="status" className="space-y-1 bg-amber-950 px-3 py-2 text-xs leading-relaxed text-warning">
+          <strong>Inspector 接続診断（{label}）</strong>
+          <p>応答がありません。CSP 制限、読み込みエラー、非対応の描画方式が考えられます。</p>
+          <div className="flex flex-wrap gap-2">
+            <button className="uim-chip" onClick={() => setManualReload(n => n + 1)}>再接続</button>
+            {onEditFiles && <button className="uim-chip" onClick={onEditFiles}>ファイルから編集</button>}
+          </div>
+        </div>
+      )}
+      {phase === "timeout" && onStatus && !diagnose && (
         <p className="bg-amber-950 px-3 py-1 text-xs text-amber-200">
           {label}の比較用の接続を確認できません。再読込してください。
         </p>
@@ -246,28 +309,14 @@ export function PreviewPane({
           <div
             data-testid={dims ? `${pane}-device-frame` : undefined}
             style={dims ?? undefined}
-            className={dims ? "mx-auto overflow-hidden bg-white ring-2 ring-neutral-700" : "h-full"}
+            className={dims ? "relative mx-auto overflow-hidden bg-white ring-2 ring-neutral-700" : "relative h-full"}
           >
-            <iframe
-              key={frameKey}
-              ref={iframeRef}
-              src={src}
-              title={`${label}プレビュー`}
-              tabIndex={stacked ? -1 : undefined}
-              style={{ pointerEvents: comparison?.blocked[pane] ? "none" : undefined }}
-              onLoad={() => {
-                if (idleStopped) return;
-                if (!onStatus) {
-                  clearTimer();
-                  setPhase("ready");
-                  return;
-                }
-                if (timer.current == null) startTimer();
-                setPhase("checking");
-                setLoadId((id) => id + 1);
-              }}
-              className="block h-full w-full border-0"
-            />
+            {before ? frame : (
+              <MultiPreview key={frameKey} active={multi} src={multi ? new URL(currentPath, url).href : src}
+                overlay={overlay} onRuntimeError={onRuntimeError}>
+                {frame}
+              </MultiPreview>
+            )}
           </div>
         ) : (
           <div className="flex h-full items-center justify-center bg-neutral-950 p-6">

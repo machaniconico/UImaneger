@@ -29,5 +29,5 @@ export function useFramePath(navigation: PreviewNavigation, reloadToken: string)
   const trackPath = useCallback((path: string) => {
     currentRef.current = path;
   }, []);
-  return { frameKey, framePath: srcRef.current.path, trackPath };
+  return { frameKey, framePath: srcRef.current.path, currentPath: currentRef.current, trackPath };
 }

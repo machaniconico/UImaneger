@@ -51,7 +51,7 @@ describe("HistoryPanel", () => {
     openPanel();
 
     await waitFor(() => expect(api.editHistory).toHaveBeenCalledTimes(1));
-    expect(screen.getByText("まだ編集はありません")).not.toBeNull();
+    expect(await screen.findByText("まだ編集はありません")).not.toBeNull();
   });
 
   const entry = (id: string, relFile: string) => ({

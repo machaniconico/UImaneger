@@ -34,17 +34,23 @@ export function StatusPanel({ status: st, offline }: Props) {
   };
 
   return (
-    <div className="border-t border-neutral-800 bg-neutral-950 px-3 py-2 text-[11px] text-neutral-400">
+    <div className="border-t border-neutral-800 bg-neutral-950 px-3 pb-2.5 pt-2 text-[11px] text-neutral-400">
       <div className="mb-1 flex items-center justify-between">
         <span className="text-[10px] font-semibold uppercase tracking-wide text-neutral-400">ステータス</span>
         {offline ? (
           <span className="rounded-full bg-red-500/10 px-2 py-0.5 text-[10px] font-medium text-red-400 ring-1 ring-inset ring-red-500/20">
             接続不可
           </span>
+        ) : st?.hasKey ? (
+          // 上部の ProjectBar に同じバッジがあるので、ここは控えめな補助表示にする
+          <span className="inline-flex items-center gap-1 text-[10px] text-neutral-400">
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-green-500" />
+            API key OK
+          </span>
         ) : (
-        <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ring-1 ring-inset ${st?.hasKey ? "bg-green-500/10 text-green-400 ring-green-500/20" : "bg-red-500/10 text-red-400 ring-red-500/20"}`}>
-          {st?.hasKey ? "API key OK" : "API key 未設定"}
-        </span>
+          <span className="rounded-full bg-red-500/10 px-2 py-0.5 text-[10px] font-medium text-red-400 ring-1 ring-inset ring-red-500/20">
+            API key 未設定
+          </span>
         )}
       </div>
 
@@ -64,13 +70,13 @@ export function StatusPanel({ status: st, offline }: Props) {
           </div>
           <div>
             前: {info.beforeProxyPort ?? "—"} / 後: {info.afterProxyPort ?? "—"}{" "}
-            <span className={info.running ? "text-green-400" : "text-neutral-500"}>
+            <span className={info.running ? "text-green-400" : "text-neutral-400"}>
               {info.running ? "● running" : "○ stopped"}
             </span>
           </div>
         </div>
       ) : (
-        <div className="text-neutral-600">プロジェクト未オープン</div>
+        <div className="text-neutral-400">プロジェクト未オープン</div>
       )}
 
       {hint && (
@@ -84,7 +90,7 @@ export function StatusPanel({ status: st, offline }: Props) {
           <summary className="cursor-pointer text-[10px] font-semibold uppercase tracking-wide text-neutral-400 transition-colors duration-150 hover:text-neutral-300">
             起動ログ ({logs.length})
           </summary>
-          <pre className="mt-1 max-h-28 overflow-auto rounded bg-black/40 p-1 text-[10px] text-neutral-500">
+          <pre className="mt-1 max-h-28 overflow-auto rounded bg-black/40 p-1 text-[10px] text-neutral-400">
             {logs.slice(-12).join("\n")}
           </pre>
         </details>

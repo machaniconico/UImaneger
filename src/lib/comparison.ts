@@ -1,4 +1,4 @@
-export type CompareMode = "side-by-side" | "wipe" | "opacity";
+export type CompareMode = "side-by-side" | "wipe" | "opacity" | "multi";
 export type FrameStatus = "unavailable" | "loading" | "ready" | "error";
 
 export interface CompareState {

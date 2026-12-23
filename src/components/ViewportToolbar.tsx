@@ -122,14 +122,14 @@ export function ViewportToolbar({
 
   return (
     <div
-      className="shrink-0 border-b border-neutral-800 bg-surface px-3 py-1.5 text-[11px] text-neutral-300"
+      className="[&_button]:min-h-11 [&_input]:min-h-11 [&_select]:min-h-11 lg:[&_button]:min-h-7 lg:[&_input]:min-h-7 lg:[&_select]:min-h-7 shrink-0 border-b border-neutral-800 bg-surface px-3 py-1.5 text-[11px] text-neutral-300"
       aria-label="プレビュー表示設定"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
         <div className="flex flex-wrap items-center gap-1.5">
           {badge && (
             <span
-              className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${badge.className}`}
+              className={`inline-flex min-h-11 items-center rounded-md border px-2 text-xs font-medium lg:min-h-7 ${badge.className}`}
             >
               {badge.label}
             </span>
@@ -138,6 +138,7 @@ export function ViewportToolbar({
             ビューポートサイズ
           </label>
           <select
+            disabled={comparison?.mode === "multi"}
             id="uim-viewport-preset"
             aria-label="ビューポートサイズ"
             value={value.preset}
@@ -155,7 +156,7 @@ export function ViewportToolbar({
               </option>
             ))}
           </select>
-          {dims && (
+          {dims && comparison?.mode !== "multi" && (
             <>
               <button
                 type="button"
@@ -167,28 +168,30 @@ export function ViewportToolbar({
                   })
                 }
                 title="縦横を回転"
-                className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-[10px] text-neutral-300 hover:bg-raised hover:text-white"
+                className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-xs text-neutral-300 hover:bg-raised hover:text-white"
               >
                 {value.orientation === "portrait" ? "縦" : "横"} ↻
               </button>
-              <span className="text-[10px] text-neutral-400">
+              <span className="text-xs text-neutral-400">
                 {dims.width}×{dims.height}px
               </span>
             </>
           )}
         </div>
 
+        {comparison && !streamStatus?.connected && <CompareControls {...comparison} />}
+
         {onConnectStream && (
-          <div className="flex items-center gap-1.5">
+          <div className="ml-auto flex items-center gap-1.5">
             {streamStatus?.connected ? (
               <>
-                <span className="rounded-full border border-emerald-800 bg-emerald-950/70 px-2 py-0.5 text-[10px] text-emerald-300">
+                <span className="rounded-full border border-emerald-800 bg-emerald-950/70 px-2 py-0.5 text-xs text-emerald-300">
                   接続中: {streamStatus.label}
                 </span>
                 <button
                   type="button"
                   onClick={() => onDisconnectStream?.()}
-                  className="rounded-md border border-neutral-700 px-2 py-0.5 text-[10px] text-neutral-300 hover:bg-neutral-800"
+                  className="rounded-md border border-neutral-700 px-2 py-0.5 text-xs text-neutral-300 hover:bg-neutral-800"
                 >
                   切断
                 </button>
@@ -197,7 +200,7 @@ export function ViewportToolbar({
               <button
                 type="button"
                 onClick={() => setDrawerOpen((v) => !v)}
-                className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-[10px] text-neutral-300 hover:bg-raised hover:text-white"
+                className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-xs text-neutral-300 hover:bg-raised hover:text-white"
               >
                 ネイティブ接続
               </button>
@@ -209,7 +212,7 @@ export function ViewportToolbar({
       {onNavigate && !streamStatus?.connected && (
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
           <form onSubmit={handleNavigate} className="flex min-w-[200px] flex-1 items-center gap-1.5">
-            <label htmlFor="uim-preview-path" className="shrink-0 text-[10px] text-neutral-400">
+            <label htmlFor="uim-preview-path" className="shrink-0 text-xs text-neutral-400">
               ルートパス
             </label>
             <input
@@ -246,7 +249,7 @@ export function ViewportToolbar({
             <button
               type="submit"
               disabled={navigationDisabled}
-              className="shrink-0 rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-[10px] text-neutral-300 hover:bg-raised hover:text-white disabled:opacity-50"
+              className="shrink-0 rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-xs text-neutral-300 hover:bg-raised hover:text-white disabled:opacity-50"
             >
               移動
             </button>
@@ -259,12 +262,16 @@ export function ViewportToolbar({
               aria-label="Before↔After 同期"
               title="移動とスクロールを編集前と変更後で揃えます"
               onClick={() => onSyncChange(!syncEnabled)}
-              className={`shrink-0 rounded-md border px-2 py-0.5 text-[10px] ${
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs ${
                 syncEnabled
-                  ? "border-accent-500 bg-accent-600 text-white hover:bg-accent-500"
+                  ? "border-accent-500/50 bg-accent-500/10 text-accent-300 hover:bg-accent-500/20"
                   : "border-neutral-700 bg-neutral-900 text-neutral-400 hover:bg-raised hover:text-white"
               }`}
             >
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${syncEnabled ? "bg-accent-400" : "border border-neutral-500"}`}
+              />
               Before↔After 同期 {syncEnabled ? "ON" : "OFF"}
             </button>
           )}
@@ -275,8 +282,6 @@ export function ViewportToolbar({
           )}
         </div>
       )}
-
-      {comparison && !streamStatus?.connected && <CompareControls {...comparison} />}
 
       {drawerOpen && !streamStatus?.connected && (
         <form
@@ -351,7 +356,7 @@ function CompareControls({ mode, reason, selecting, ready, value, onMode, onValu
   }, [ready, reason, selecting]);
 
   return (
-    <div className="mt-2 flex flex-wrap items-center gap-x-3 border-t border-neutral-800 pt-1 text-xs">
+    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
       <label className="flex items-center gap-2">
         比較表示
         <select
@@ -362,15 +367,16 @@ function CompareControls({ mode, reason, selecting, ready, value, onMode, onValu
           value={mode}
           disabled={!!reason}
           aria-describedby={hint ? "comparison-hint" : undefined}
-          className="h-11 cursor-pointer rounded-md border border-neutral-700 bg-neutral-900 px-2 focus-visible:ring-2 focus-visible:ring-accent-400 disabled:cursor-default disabled:opacity-50"
+          className="cursor-pointer rounded-md border border-neutral-700 bg-neutral-900 px-2 disabled:cursor-default disabled:opacity-50"
           onChange={e => onMode(e.target.value as CompareMode)}
         >
           <option value="side-by-side">左右並列</option>
-          <option value="wipe">境界スライダー</option>
+          <option value="wipe">ワイプ（境界スライダー）</option>
           <option value="opacity">透過オーバーレイ</option>
+          <option value="multi">マルチ幅 (390/768/1280)</option>
         </select>
       </label>
-      {mode !== "side-by-side" && (
+      {(mode === "wipe" || mode === "opacity") && (
         <label className="flex min-w-0 flex-wrap items-center gap-x-2">
           {label}
           <input
@@ -383,7 +389,7 @@ function CompareControls({ mode, reason, selecting, ready, value, onMode, onValu
             onFocus={() => { focused.current = true; }}
             onBlur={e => { if (!e.currentTarget.disabled) focused.current = false; }}
             onChange={e => onValue(e.target.valueAsNumber)}
-            className="h-11 w-32 cursor-pointer accent-accent-400 disabled:cursor-default disabled:opacity-50"
+            className="w-32 cursor-pointer accent-accent-400 disabled:cursor-default disabled:opacity-50"
           />
           <span className="w-9 text-right tabular-nums text-accent-300">{value}%</span>
         </label>

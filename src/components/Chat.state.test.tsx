@@ -229,7 +229,7 @@ describe("Chat instruction draft", () => {
       const pre = container.querySelector("pre");
       expect(pre).not.toBeNull();
       expect(document.activeElement).toBe(pre);
-      expect(scrolled.some((el) => el.textContent === "+line 400")).toBe(true);
+      expect(scrolled.some((el) => el.querySelector(".diff-code")?.textContent === "+line 400")).toBe(true);
 
       // 長押しによる自動リピート(repeat: true)では適用しない
       fireEvent.keyDown(document, { key: "Enter", ctrlKey: true, repeat: true });

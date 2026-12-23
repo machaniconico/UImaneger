@@ -1,3 +1,4 @@
+import type { GenerationUsage } from "./types.ts";
 import Anthropic from "@anthropic-ai/sdk";
 import type { LlmProviderId, VerifyInput } from "../../src/lib/types.ts";
 import { labels, resolveActiveLlm, validModel } from "./llm-settings.ts";
@@ -116,7 +117,9 @@ export interface CompleteOpts {
   provider?: LlmProviderId;
   model?: string;
   system?: string;
+  // Anthropic のみ。OpenAI / Gemini は出力上限と推論枠をモデル既定に委ねる。
   maxTokens?: number;
+  onUsage?: (usage: GenerationUsage) => void;
   allowTruncated?: boolean;
   /** 中断シグナル。発火したら SDK のストリームを abort する。 */
   signal?: AbortSignal;
@@ -226,7 +229,7 @@ function requestBody(
   provider: LlmProviderId,
   model: string,
   prompt: string,
-  { images = [], system }: CompleteOpts,
+  { images = [], system, onUsage }: CompleteOpts,
   stream: boolean,
 ) {
   if (provider === "openai") {
@@ -242,6 +245,7 @@ function requestBody(
     return {
       model,
       ...(stream ? { stream: true } : {}),
+      ...(stream && onUsage ? { stream_options: { include_usage: true } } : {}),
       messages: [
         ...(system ? [{ role: "system", content: system }] : []),
         { role: "user", content },
@@ -320,7 +324,21 @@ async function* events(
   }
 }
 
+function reportUsage(
+  opts: CompleteOpts, start: number, finishReason?: string | null,
+  inputTokens?: number, outputTokens?: number,
+) {
+  opts.onUsage?.({
+    durationMs: Math.round(performance.now() - start),
+    ...(typeof finishReason === "string" && { finishReason }),
+    ...(typeof inputTokens === "number" && { inputTokens }),
+    ...(typeof outputTokens === "number" && { outputTokens }),
+  });
+}
+
 interface Payload {
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
+  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
   error?: unknown;
   choices?: Array<{
     finish_reason?: string;
@@ -334,6 +352,7 @@ interface Payload {
   }>;
 }
 async function decode(
+  start: number,
   response: Response,
   provider: LlmProviderId,
   stream: boolean,
@@ -344,16 +363,23 @@ async function decode(
 ) {
   const output = progress(onProgress);
   let finish: string | undefined;
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
   function accept(data: Payload) {
     if (!data || data.error) throw new LlmProviderError(provider, "UPSTREAM");
     let text;
     if (provider === "openai") {
+      inputTokens = data.usage?.prompt_tokens ?? inputTokens;
+      outputTokens = data.usage?.completion_tokens ?? outputTokens;
       const choice = data.choices?.[0];
+      if (stream && !choice && data.usage) return;
       if (!choice || (!stream && !choice.message))
         throw new LlmProviderError(provider, "UPSTREAM");
       finish = choice.finish_reason ?? finish;
       text = stream ? choice.delta?.content : choice.message?.content;
     } else {
+      inputTokens = data.usageMetadata?.promptTokenCount ?? inputTokens;
+      outputTokens = data.usageMetadata?.candidatesTokenCount ?? outputTokens;
       if (data.promptFeedback?.blockReason)
         throw new LlmProviderError(provider, "CONTENT_BLOCKED");
       const candidate = data.candidates?.[0];
@@ -394,6 +420,7 @@ async function decode(
       stream && !(e instanceof SyntaxError) ? "STREAM_INTERRUPTED" : "UPSTREAM",
     );
   }
+  reportUsage(opts, start, finish, inputTokens, outputTokens);
   if ((finish === "length" || finish === "MAX_TOKENS") && !opts.allowTruncated)
     throw new TruncatedError(TRUNCATED_MESSAGE);
   return output.text;
@@ -407,6 +434,7 @@ async function request(
   onProgress?: Progress,
 ) {
   const { provider, model, apiKey } = config;
+  const start = performance.now();
   const verify = prompt === undefined;
   const timer = new AbortController();
   const signal = opts.signal
@@ -472,6 +500,7 @@ async function request(
       return "";
     }
     return await decode(
+      start,
       response,
       provider,
       stream,
@@ -530,6 +559,7 @@ export async function complete(
   const config = snapshot(opts);
   check(config);
   if (config.provider !== "anthropic") return request(config, opts, prompt);
+  const start = performance.now();
   const c = anthropic(config.apiKey);
   const res = await c.messages.create(
     {
@@ -544,6 +574,7 @@ export async function complete(
   ).catch((error: unknown) => {
     throw normalizeAbort(error);
   });
+  reportUsage(opts, start, res.stop_reason, res.usage?.input_tokens, res.usage?.output_tokens);
   return extractText(res.content, res.stop_reason, opts.allowTruncated);
 }
 
@@ -559,6 +590,7 @@ export async function streamComplete(
   check(config);
   if (config.provider !== "anthropic")
     return request(config, opts, prompt, true, onProgress);
+  const start = performance.now();
   const c = anthropic(config.apiKey);
   const stream = c.messages.stream(
     {
@@ -586,5 +618,6 @@ export async function streamComplete(
     signal?.removeEventListener("abort", onAbort);
   }
   output.flush();
+  reportUsage(opts, start, final.stop_reason, final.usage?.input_tokens, final.usage?.output_tokens);
   return extractText(final.content, final.stop_reason, opts.allowTruncated);
 }

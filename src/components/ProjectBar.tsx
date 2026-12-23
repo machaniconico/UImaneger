@@ -324,7 +324,7 @@ export function ProjectBar({
           </ul>
         </section>
       )}
-      <details className="group border-t border-neutral-800 pt-2">
+      <details id="project-settings" className="group border-t border-neutral-800 pt-2">
         <summary className="cursor-pointer select-none text-xs text-neutral-400 hover:text-neutral-200">
           起動設定
         </summary>
@@ -368,7 +368,7 @@ export function ProjectBar({
           </div>
           <span
             title={`${info.name} · ${info.framework}`}
-            className="truncate px-0.5 text-[10px] text-neutral-500"
+            className="truncate px-0.5 text-[11px] text-neutral-400"
           >
             {info.name} · {info.framework}
           </span>

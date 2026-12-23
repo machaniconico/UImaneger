@@ -1,12 +1,20 @@
+import { CommandPalette } from "./components/CommandPalette.tsx";
+import { ResizeHandle } from "./components/ResizeHandle.tsx";
+import { SidebarTabs } from "./components/SidebarTabs.tsx";
+import { comparisonCommands, shortcut, sidebarTabs, type Command, type SidebarTab } from "./lib/shortcuts.ts";
+import {
+  readSidebarWidth, saveSidebarWidth, SIDEBAR_MIN, SIDEBAR_MAX, readViewPrefs, saveViewPrefs,
+} from "./lib/view-prefs.ts";
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { useEffect, useRef, useState } from "react";
-import type { DomDescriptor, ProjectInfo } from "./lib/types.ts";
+import { imageDataUrl, type AttachedImage } from "./lib/image-attach.ts";
+import type { DomDescriptor, InspectorRuntimeError, ProjectInfo } from "./lib/types.ts";
 import { api, getErrorMessage, type StatusResp } from "./lib/api.ts";
 import { pruneInstructionDrafts } from "./lib/draft.ts";
 import { SERVER_UNREACHABLE_MESSAGE, isNetworkError } from "./lib/network.ts";
 import {
   DEFAULT_VIEWPORT,
-  recommendedViewportForPlatform,
+  VIEWPORT_PRESETS,
   type ViewportState,
 } from "./lib/viewport.ts";
 import { ProjectBar } from "./components/ProjectBar.tsx";
@@ -58,6 +66,13 @@ export function hasDevServerHmr(framework: string | undefined, runCommand = ""):
 
 export function App() {
   const [info, setInfo] = useState<ProjectInfo | null>(null);
+  const [tab, setTab] = useState<SidebarTab>("編集");
+  const [count, setCount] = useState(0);
+  const [width, setWidth] = useState(readSidebarWidth);
+  const [dock, setDock] = useState<HTMLDivElement | null>(null);
+  const [palette, setPalette] = useState(false);
+  const [prefsRoot, setPrefsRoot] = useState<string>();
+  useEffect(() => saveSidebarWidth(width), [width]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsRef = useRef<HTMLButtonElement>(null);
   const openSettings = () => setSettingsOpen(true);
@@ -70,10 +85,18 @@ export function App() {
   const [loadNonce, setLoadNonce] = useState(0);
   const [selectMode, setSelectMode] = useState(false);
   // 選択中の要素と、どちらのペインから選んだか(ネイティブ接続からの選択は pane が null)
-  const [selection, setSelection] = useState<{
+  const [elements, setElements] = useState<Array<{
     descriptor: DomDescriptor;
     pane: PaneId | null;
-  } | null>(null);
+  }>>([]);
+  const selection = elements.at(-1);
+  const [adding, setAdding] = useState(false);
+  const [runtimeError, setRuntimeError] = useState<InspectorRuntimeError | null>(null);
+  const [openFiles, setOpenFiles] = useState(0);
+  const [reference, setReference] = useState<AttachedImage | null>(null);
+  const [referenceOpacity, setReferenceOpacity] = useState(50);
+  const lastPath = selection?.pane ? selection.descriptor.domPath : "";
+  const pendingHighlight = useRef("");
   const selected = selection?.descriptor ?? null;
   // 選択モード開始時にキーボードフォーカスを置くペイン
   const [selectFocusPane, setSelectFocusPane] = useState<PaneId>("before");
@@ -229,25 +252,7 @@ export function App() {
     };
     // 初回取得は下の loadStatus(リトライ付き)が行うので、ここは 3 秒後から
     const t = setInterval(tick, STATUS_POLL_MS);
-    async function handleConnectStream(params: {
-    kind: "cdp" | "flutter" | "android";
-    endpoint?: string;
-    serial?: string;
-  }) {
-    const res = await api.streamConnect(params);
-    if (!res.ok || !res.status?.connected) {
-      throw new Error(res.error || "ネイティブプレビューに接続できませんでした");
-    }
-    setStreamStatus(res.status);
-    setMobileTab("before");
-  }
-
-  async function handleDisconnectStream() {
-    await api.streamDisconnect().catch(() => {});
-    setStreamStatus({ connected: false });
-  }
-
-  return () => {
+    return () => {
       alive = false;
       clearInterval(t);
     };
@@ -324,38 +329,36 @@ export function App() {
     }
 
     loadStatus();
-    async function handleConnectStream(params: {
-    kind: "cdp" | "flutter" | "android";
-    endpoint?: string;
-    serial?: string;
-  }) {
-    const res = await api.streamConnect(params);
-    if (!res.ok || !res.status?.connected) {
-      throw new Error(res.error || "ネイティブプレビューに接続できませんでした");
-    }
-    setStreamStatus(res.status);
-    setMobileTab("before");
-  }
-
-  async function handleDisconnectStream() {
-    await api.streamDisconnect().catch(() => {});
-    setStreamStatus({ connected: false });
-  }
-
-  return () => {
+    return () => {
       alive = false;
       if (retryTimer) clearTimeout(retryTimer);
     };
   }, [loadNonce]);
 
   useEffect(() => {
-    setSelection(null);
+    setElements([]);
+    setAdding(false);
+    setRuntimeError(null);
+    setReference(null);
+    setOpenFiles(0);
+    pendingHighlight.current = "";
     setSelectMode(false);
     setSelectFocusPane("before");
-    setComparison(DEFAULT_COMPARISON);
     previewSync.reset();
-    setViewport(recommendedViewportForPlatform(info?.platform));
+    const prefs = readViewPrefs(info?.root, info?.platform);
+    setPrefsRoot(info?.root);
+    setComparison(prefs.comparison);
+    setViewport(prefs.viewport);
+    setSyncEnabled(prefs.syncEnabled);
+    setTab("編集");
   }, [info?.root]);
+
+  // 切替直後は前のプロジェクトの表示設定が残るため、復元後だけ保存する。
+  useEffect(() => {
+    if (prefsRoot && prefsRoot === info?.root) {
+      saveViewPrefs(prefsRoot, { viewport, comparison, syncEnabled });
+    }
+  }, [prefsRoot, info?.root, viewport, comparison, syncEnabled]);
 
   // 編集適用・undo 時に右(After)を更新するための合図 (US-005 が dispatch)。
   // HMR のある dev server では iframe を作り直さず、既に接続済みの HMR に更新を任せる。
@@ -365,39 +368,37 @@ export function App() {
   const hmrRef = useRef(false);
   hmrRef.current = hasDevServerHmr(info?.framework, info?.runCommand);
   useEffect(() => {
+    pendingHighlight.current = "";
     const onApplied = () => {
+      setRuntimeError(null);
+      if (lastPath) afterPeerRef.current?.highlight(lastPath);
       if (hmrRef.current) return;
+      pendingHighlight.current = lastPath;
       setReloadKey((n) => n + 1);
     };
     window.addEventListener("uim:applied", onApplied);
-    async function handleConnectStream(params: {
-    kind: "cdp" | "flutter" | "android";
-    endpoint?: string;
-    serial?: string;
-  }) {
-    const res = await api.streamConnect(params);
-    if (!res.ok || !res.status?.connected) {
-      throw new Error(res.error || "ネイティブプレビューに接続できませんでした");
-    }
-    setStreamStatus(res.status);
-    setMobileTab("before");
-  }
-
-  async function handleDisconnectStream() {
-    await api.streamDisconnect().catch(() => {});
-    setStreamStatus({ connected: false });
-  }
-
-  return () => window.removeEventListener("uim:applied", onApplied);
-  }, []);
+    return () => window.removeEventListener("uim:applied", onApplied);
+  }, [lastPath]);
 
   function onSelect(d: DomDescriptor, pane: PaneId | null) {
-    setSelection({ descriptor: d, pane });
+    setTab("編集");
+    setElements(prev => {
+      const retained = adding ? prev : !selectMode ? prev.slice(0, -1) : [];
+      return [...retained.filter(item => item.descriptor.domPath !== d.domPath), { descriptor: d, pane }].slice(-5);
+    });
+    setAdding(false);
     setSelectMode(false);
     setMobileTab("controls");
   }
 
-  function startSelect(pane: PaneId) {
+  function editFiles() {
+    setElements([]);
+    setTab("編集");
+    handleSetSelectMode(false);
+    setOpenFiles(n => n + 1);
+  }
+  function startSelect(pane: PaneId, append = false) {
+    setAdding(append);
     setMobileTab(pane);
     setSelectFocusPane(pane);
     setSelectMode(true);
@@ -407,6 +408,7 @@ export function App() {
     // 続けて編集するときは、直前に選んだペインから始める
     if (next) startSelect(selection?.pane ?? "before");
     else {
+      setAdding(false);
       setSelectMode(false);
       setMobileTab("controls");
     }
@@ -449,8 +451,47 @@ export function App() {
     setStreamStatus({ connected: false });
   }
 
+  const commands: Command[] = [
+    { label: "プロジェクト設定　起動コマンド", run: () => {
+      setMobileTab("controls");
+      const details = document.querySelector<HTMLDetailsElement>("#project-settings");
+      if (details) {
+        details.open = true;
+        requestAnimationFrame(() => details.querySelector("input")?.focus());
+      }
+    } },
+    { label: "LLM 設定", run: () => { setMobileTab("controls"); openSettings(); } },
+    ...sidebarTabs.map(name => ({
+      label: "サイドバー　" + name,
+      run: () => {
+        setMobileTab("controls");
+        setTab(name);
+        requestAnimationFrame(() => document.getElementById("tab-" + name)?.focus());
+      },
+    })),
+    { label: "要素選択を切り替え", key: "s", disabled: busy || (!info?.running && !streamStatus.connected),
+      run: () => handleSetSelectMode(!selectMode) },
+    ...comparisonCommands.map(({ label, mode, key }) => ({
+      label, key, disabled: !!reason || streamStatus.connected,
+      run: () => setComparison(prev => ({ ...prev, requestedMode: mode })),
+    })),
+    ...VIEWPORT_PRESETS.map(({ label, id }) => ({
+      label: "ビューポート　" + label,
+      run: () => setViewport(prev => ({ ...prev, preset: id })),
+    })),
+  ];
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (!settingsOpen) shortcut(event, commands, () => setPalette(v => !v));
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  });
+
   return (
     <div className="flex h-full flex-col bg-base text-neutral-200 lg:min-w-[1000px] lg:flex-row">
+      {palette && <CommandPalette commands={commands} onClose={() => setPalette(false)} />}
       {/* モバイル幅用タブ切替バー (lg 以上では非表示) */}
       <nav
         aria-label="ペイン切替"
@@ -479,9 +520,10 @@ export function App() {
 
       {/* 左: GUI 操作パネル */}
       <aside
+        style={{ "--sidebar-width": width + "px" } as React.CSSProperties}
         className={`${
           mobileTab === "controls" ? "flex" : "hidden"
-        } min-h-0 flex-1 flex-col overflow-y-auto border-r border-neutral-800 bg-surface lg:flex lg:w-[340px] lg:flex-none lg:shrink-0`}
+        } min-h-0 flex-1 flex-col overflow-y-auto border-r border-neutral-800 bg-surface lg:flex lg:w-(--sidebar-width) [&>*]:shrink-0 lg:flex-none lg:shrink-0`}
       >
         <SettingsModal
           open={settingsOpen}
@@ -538,8 +580,14 @@ export function App() {
             {warning}
           </div>
         )}
-        <div className="min-h-[420px] flex-1">
+        <SidebarTabs active={tab} onChange={setTab} count={count} openPalette={() => setPalette(true)} />
+        <div role="tabpanel" id="panel-編集" aria-labelledby="tab-編集" hidden={tab !== "編集"}
+          className={`min-h-[420px] flex-auto flex-col ${tab === "編集" ? "flex" : "hidden"}`}>
           <Chat
+            active={tab === "編集"}
+            dock={dock}
+            onShowEdit={() => { setTab("編集"); setMobileTab("controls"); }}
+            onShowGit={() => { setTab("Git"); setMobileTab("controls"); }}
             provider={provider}
             providerLabel={providerLabel}
             llmModel={status?.model}
@@ -549,28 +597,48 @@ export function App() {
             clearDraftNonce={stopGen}
             projectBusy={busy}
             selected={selected}
+            descriptors={elements.map(item => item.descriptor)}
+            onAddElement={() => startSelect(selection?.pane ?? "before", true)}
+            onRemoveElement={index => {
+              const remaining = elements.filter((_, i) => i !== index);
+              setElements(remaining);
+            }}
+            onSelectPath={selection?.pane && !streamStatus.connected ? path =>
+              (selection.pane === "before" ? beforePeerRef : afterPeerRef).current?.selectPath(path) : undefined}
+            runtimeError={runtimeError}
+            onDismissError={() => setRuntimeError(null)}
+            openFiles={openFiles}
+            referenceId={reference?.id}
+            onReference={setReference}
             selectedFrom={selection?.pane}
             hasKey={hasKey}
             selectionModeActive={selectMode}
             streamConnected={streamStatus.connected}
             onDeselect={() => {
-              setSelection(null);
-              setSelectMode(false);
+              if (!adding) setElements([]);
+              handleSetSelectMode(false);
             }}
           />
         </div>
-        <GitPanel
-          info={info}
-          projectBusy={busy}
-          onBeforeResynced={(next) => {
-            if (busyRef.current || next.root !== info?.root) return;
-            setBeforeReloadKey((key) => key + 1);
-            if (JSON.stringify(next) !== JSON.stringify(info)) handleInfo(next);
-          }}
-        />
-        <HistoryPanel root={info?.root} />
+        <div role="tabpanel" id="panel-Git" aria-labelledby="tab-Git" hidden={tab !== "Git"} className="flex-1 bg-base">
+          <GitPanel
+            active={tab === "Git"}
+            onCountChange={setCount}
+            info={info}
+            projectBusy={busy}
+            onBeforeResynced={(next) => {
+              if (busyRef.current || next.root !== info?.root) return;
+              setBeforeReloadKey((key) => key + 1);
+              if (JSON.stringify(next) !== JSON.stringify(info)) handleInfo(next);
+            }}
+          />
+        </div>
+        <div role="tabpanel" id="panel-履歴" aria-labelledby="tab-履歴" hidden={tab !== "履歴"} tabIndex={0} className="flex-1 bg-base">
+          {tab === "履歴" && <HistoryPanel root={info?.root} standalone />}
+        </div>
         <StatusPanel status={status} offline={offline} />
       </aside>
+      <ResizeHandle vertical label="サイドバーの幅" value={width} min={SIDEBAR_MIN} max={SIDEBAR_MAX} onChange={setWidth} />
 
       {/* 右側プレビュー領域 (ツールバー + 編集前 / 変更後) */}
       <div
@@ -597,6 +665,18 @@ export function App() {
             onValue: changePercent,
           }}
         />
+        {reference && !streamStatus.connected && (
+          <div className="flex flex-wrap items-center gap-2 border-b border-raised bg-surface px-3 py-1 text-xs">
+            <label className="flex flex-wrap items-center gap-2">
+              参考画像の不透明度
+              <input type="range" min="0" max="100" aria-label="参考画像の不透明度"
+                className="accent-accent-400" value={referenceOpacity}
+                onChange={event => setReferenceOpacity(event.currentTarget.valueAsNumber)} />
+              <span className="w-10 tabular-nums">{referenceOpacity}%</span>
+            </label>
+            <button className="uim-chip" aria-label="参考画像を解除" onClick={() => setReference(null)}>×</button>
+          </div>
+        )}
         {streamStatus.connected ? (
           <div className="min-h-0 flex-1">
             <StreamPreview
@@ -619,6 +699,7 @@ export function App() {
             onCommit={changePercent}
           >
             <BeforePreview
+              onEditFiles={editFiles}
               onStatus={setBeforeStatus}
               reloadKey={beforeReloadKey}
               key={info?.root ?? "none"}
@@ -637,6 +718,13 @@ export function App() {
               peerRef={beforePeerRef}
             />
             <AfterPreview
+              onRuntimeError={setRuntimeError}
+              onEditFiles={editFiles}
+              reference={reference ? { src: imageDataUrl(reference), opacity: referenceOpacity } : undefined}
+              onReady={() => {
+                if (pendingHighlight.current) afterPeerRef.current?.highlight(pendingHighlight.current);
+                pendingHighlight.current = "";
+              }}
               onStatus={setAfterStatus}
               key={info?.root ?? "none"}
               info={info}
@@ -656,6 +744,7 @@ export function App() {
             />
           </PreviewComparison>
         )}
+        <div ref={setDock} className="contents" />
       </div>
     </div>
   );

@@ -1,3 +1,6 @@
+import { createPortal } from "react-dom";
+import { ReviewDock } from "./ReviewDock.tsx";
+import { recoveryCode, recoveryHints, invalidatesProposal, type Recovery } from "../lib/edit-recovery.ts";
 import type { LlmProviderId } from "../lib/types.ts";
 import { useEffect, useRef, useState } from "react";
 import type {
@@ -12,10 +15,11 @@ import {
   readDraft,
   writeDraft,
 } from "../lib/draft.ts";
-import type { EditModel } from "../lib/api.ts";
+import type { InspectorRuntimeError } from "../lib/types.ts";
+import type { EditModel, EditSelection } from "../lib/api.ts";
 import { DIFF_LINE_LIMIT, DiffView, splitDiffLines } from "./DiffView.tsx";
-import { Candidates } from "./Candidates.tsx";
-import { FilePicker } from "./FilePicker.tsx";
+import { Candidates, toRelativePath } from "./Candidates.tsx";
+import { FilePicker, FILE_PICKER_MAX } from "./FilePicker.tsx";
 import {
   IMAGE_ACCEPT,
   IMAGE_MAX_BYTES_EACH,
@@ -37,6 +41,19 @@ interface Msg {
 }
 
 interface Props {
+  descriptors?: DomDescriptor[];
+  onAddElement?: () => void;
+  onRemoveElement?: (index: number) => void;
+  onSelectPath?: (path: string) => void;
+  runtimeError?: InspectorRuntimeError | null;
+  onDismissError?: () => void;
+  referenceId?: string;
+  onReference?: (image: AttachedImage | null) => void;
+  openFiles?: number;
+  active?: boolean;
+  dock?: HTMLElement | null;
+  onShowEdit?: () => void;
+  onShowGit?: () => void;
   selected: DomDescriptor | null;
   /** 要素を選んだプレビューペイン */
   selectedFrom?: "before" | "after" | null;
@@ -76,13 +93,64 @@ function sameDescriptor(a: DomDescriptor, b: DomDescriptor) {
   return (
     a.domPath === b.domPath &&
     a.tag === b.tag &&
-    (a.id ?? "") === (b.id ?? "")
+    (a.id ?? "") === (b.id ?? "") &&
+    (a.textSnippet ?? "") === (b.textSnippet ?? "") &&
+    a.source?.fileName === b.source?.fileName &&
+    a.source?.lineNumber === b.source?.lineNumber
   );
 }
 
+/** 提案に紐づく参考画像へ追加分を足す。同じ内容は除き、添付上限(枚数・合計バイト数)内で古い順に残す。 */
+function mergeImages(chain: AttachedImage[], added: AttachedImage[]) {
+  const merged = [...chain];
+  for (const image of added) {
+    if (merged.some((m) => m.mediaType === image.mediaType && m.data === image.data)) continue;
+    const problem = checkNewImage(merged, {
+      name: image.name,
+      type: image.mediaType,
+      bytes: image.bytes,
+    });
+    if (!problem) merged.push(image);
+  }
+  return merged;
+}
+
+/**
+ * 要素が画面に出ているか。jsdom では offsetParent が使えないため祖先をたどって判定する。
+ * ignoreHiddenClass: 広域幅では `hidden lg:flex` の祖先が表示されているので、クラス名では判定しない。
+ */
+function isShown(el: HTMLElement | null, ignoreHiddenClass: boolean) {
+  if (!el || el.closest("[hidden]")) return false;
+  if (!ignoreHiddenClass && el.closest(".hidden")) return false;
+  for (let node: HTMLElement | null = el; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.visibility === "collapse"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function Chat({
+  active = true,
+  dock,
+  onShowEdit,
+  onShowGit,
   selected,
   selectedFrom,
+  descriptors = selected ? [selected] : [],
+  onAddElement,
+  onRemoveElement,
+  onSelectPath,
+  runtimeError,
+  onDismissError,
+  referenceId,
+  onReference,
+  openFiles,
   hasKey,
   provider = "anthropic",
   providerLabel = "Anthropic",
@@ -95,6 +163,17 @@ export function Chat({
   clearDraftNonce = 0,
   streamConnected = false,
 }: Props) {
+  const [wide, setWide] = useState(false);
+  const [minimized, setMinimized] = useState(false);
+  const [recovery, setRecovery] = useState<Recovery>();
+  useEffect(() => {
+    if (!dock || !window.matchMedia) return;
+    const media = window.matchMedia("(min-width: 64rem)");
+    const change = () => setWide(media.matches);
+    change();
+    media.addEventListener?.("change", change);
+    return () => media.removeEventListener?.("change", change);
+  }, [dock]);
   const draftKey = root ? instructionDraftKey(root) : "";
   const [instruction, setInstruction] = useState(() =>
     draftKey ? readDraft(draftKey) : ""
@@ -125,9 +204,17 @@ export function Chat({
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [busy, setBusy] = useState(false);
   const [proposal, setProposal] = useState<EditProposal | null>(null);
+  const [selectionDraft, setSelectionDraft] = useState<{ id?: string; selections: EditSelection[] }>();
+  const selections = selectionDraft?.id === proposal?.proposalId ? selectionDraft?.selections : undefined;
+  const [editTargets, setEditTargets] = useState<DomDescriptor[]>([]);
+  const sameElements = descriptors.length === editTargets.length &&
+    descriptors.every((d, i) => sameDescriptor(d, editTargets[i]));
   const [diffExpanded, setDiffExpanded] = useState(false);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [lastInstruction, setLastInstruction] = useState("");
+  const [instructionChain, setInstructionChain] = useState<string[]>([]);
+  /** instructionChain の各指示に添付した参考画像。失効後の再提案で送り直す */
+  const [imageChain, setImageChain] = useState<AttachedImage[]>([]);
   // 参考画像(Vision)・ファイル直接指定
   const [images, setImages] = useState<AttachedImage[]>([]);
   const imagesRef = useRef<AttachedImage[]>([]);
@@ -157,6 +244,7 @@ export function Chat({
   // 実行中の生成・適用・undo/redo を中止するためのコントローラ
   const abortRef = useRef<AbortController | null>(null);
   const [cancellable, setCancellable] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [generation, setGeneration] = useState<{
@@ -177,7 +265,7 @@ export function Chat({
     hasPendingSuggestion &&
       editDescriptor &&
       selected &&
-      !sameDescriptor(editDescriptor, selected)
+      !sameElements
   );
 
   useEffect(() => {
@@ -402,19 +490,36 @@ export function Chat({
   }
 
   function removeImage(id: string) {
+    if (referenceId === id) onReference?.(null);
     replaceImages(imagesRef.current.filter((image) => image.id !== id));
     // 失敗で戻した画像を消した場合、候補の再選択で再送しない
     lastImagesRef.current = lastImagesRef.current.filter(
       (image) => image.id !== id
     );
+    setImageChain((chain) => chain.filter((image) => image.id !== id));
     setImageError("");
+  }
+
+  function reportFailure(value: unknown) {
+    const code = recoveryCode(value);
+    setRecovery(code);
+    if (code === "ROLLBACK_INCOMPLETE") {
+      window.dispatchEvent(new CustomEvent("uim:applied"));
+    }
+    if (invalidatesProposal(code)) {
+      setProposal(null);
+      setCandidates([]);
+    }
+    return code;
   }
 
   function handleProposal(
     res: EditProposal,
     originalText?: string,
-    restoreImages?: AttachedImage[]
+    restoreImages?: AttachedImage[],
+    multipleElements = false
   ) {
+    if (!res.ok) reportFailure(res);
     if (res.ok && res.proposalId && res.diff) {
       setProposal(res);
       setCandidates(res.candidates ?? []);
@@ -425,7 +530,13 @@ export function Chat({
     } else if (res.candidates && res.candidates.length) {
       setProposal(null);
       setCandidates(res.candidates);
-      log({ role: "system", ok: false, text: "候補から選んでください。" });
+      if (multipleElements && originalText) {
+        setInstruction(originalText);
+        if (restoreImages) restoreSentImages(restoreImages);
+      }
+      log({ role: "system", ok: false, text: multipleElements
+        ? "複数要素の一部を特定できませんでした。要素を1つに絞るか、下の候補ファイルを直接指定して編集してください"
+        : "候補から選んでください。" });
     } else {
       setProposal(null);
       setCandidates([]);
@@ -441,8 +552,9 @@ export function Chat({
     }
   }
 
-  async function send() {
-    const text = instruction.trim();
+  async function send(retry = false) {
+    const regenerate = retry && (recovery === "STALE_PROPOSAL" || recovery === "PROPOSAL_EXPIRED");
+    const text = regenerate ? instructionChain.join("\n") : retry ? lastInstruction : instruction.trim();
     if (!text || !canEdit || busy || projectBusy) return;
     // 画像の読み込み中は送らない(読込中の画像が送信から漏れ、失敗時の復元で消えるのを防ぐ)
     if (attachingCountRef.current > 0) return;
@@ -450,7 +562,17 @@ export function Chat({
     const previousProposal = proposal;
     const previousEditDescriptor = editDescriptor;
     const previousEditFiles = editFiles;
-    const sentImages = imagesRef.current;
+    function restorePreviousProposal() {
+      setProposal(previousProposal);
+      setInstructionChain(instructionChain);
+      setImageChain(imageChain);
+      setEditTargets(editTargets);
+      setEditDescriptor(previousEditDescriptor);
+      setEditFiles(previousEditFiles);
+    }
+    setRecovery(undefined);
+    const sentImages = regenerate ? imageChain
+      : retry && !lastImagesRestoredRef.current ? lastImagesRef.current : imagesRef.current;
     // 要素を選んでいれば要素編集を優先し、無ければ直接指定したファイルを編集する
     const fileMode = !selected;
     const sentFiles = fileMode ? targetFiles : [];
@@ -460,19 +582,24 @@ export function Chat({
     lastImagesRef.current = sentImages;
     lastImagesRestoredRef.current = false;
     setLastInstruction(text);
+    setEditTargets(descriptors);
     setEditDescriptor(fileMode ? null : selected);
     setEditFiles(sentFiles);
     // 追い込みは同じ要素、または同じ 1 ファイルへの単一ファイル提案に限る
     const previousProposalId =
-      proposal?.proposalId &&
-      !proposal.files &&
+      !regenerate && proposal?.proposalId &&
+      descriptors.length < 2 && !proposal.files &&
       (fileMode
         ? !editDescriptor &&
           sentFiles.length === 1 &&
           sameList(editFiles, sentFiles)
-        : editDescriptor && sameDescriptor(editDescriptor, selected))
+        : editDescriptor && sameElements)
         ? proposal.proposalId
         : undefined;
+    // 元の提案がない再送では、再生成用に保持した連鎖をそのまま使う。
+    if (previousProposalId) setInstructionChain([...instructionChain, text]);
+    else if (!retry) setInstructionChain([text]);
+    setImageChain(previousProposalId ? mergeImages(imageChain, sentImages) : sentImages);
     setProposal(null);
     setCandidates([]);
     log({ role: "user", text });
@@ -482,7 +609,7 @@ export function Chat({
     try {
       const result = await api.editStream(
         {
-          ...(fileMode ? { targetFiles: sentFiles } : { descriptor: selected }),
+          ...(fileMode ? { targetFiles: sentFiles } : descriptors.length > 1 ? { descriptors } : { descriptor: selected }),
           instruction: text,
           ...(previousProposalId ? { previousProposalId } : {}),
           ...(editModelRef.current ? { model: editModelRef.current } : {}),
@@ -517,24 +644,27 @@ export function Chat({
       handleProposal(
         result,
         clearDraftNonceRef.current === startClearNonce ? text : undefined,
-        sentImages
+        sentImages,
+        !fileMode && descriptors.length > 1
       );
       // 前の提案を戻すのは同じ要素への追い込み失敗だけ。別要素への指示や候補選択待ち
       // (low) では前の提案を破棄し、候補確定がこの指示の descriptor を使うようにする
-      if (!result.ok && previousProposalId && !result.candidates?.length) {
-        setProposal(previousProposal);
-        setEditDescriptor(previousEditDescriptor);
-        setEditFiles(previousEditFiles);
+      if (!result.ok && previousProposalId && !result.candidates?.length && !invalidatesProposal(recoveryCode(result))) {
+        restorePreviousProposal();
+      }
+      // 候補選択待ちでは前の提案を破棄したので、その指示と画像も再提案に含めない
+      if (!result.ok && result.candidates?.length) {
+        setInstructionChain([text]);
+        setImageChain(sentImages);
       }
     } catch (e) {
       if (clearDraftNonceRef.current === startClearNonce) {
         setInstruction(text);
         restoreSentImages(sentImages);
       }
-      if (previousProposalId) {
-        setProposal(previousProposal);
-        setEditDescriptor(previousEditDescriptor);
-        setEditFiles(previousEditFiles);
+      const code = reportFailure(e);
+      if (previousProposalId && !invalidatesProposal(code)) {
+        restorePreviousProposal();
       }
       if (ac.signal.aborted) log({ role: "system", text: "中止しました" });
       else log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
@@ -546,8 +676,24 @@ export function Chat({
   }
 
   async function pickCandidate(c: Candidate) {
+    if (busy || projectBusy) return;
+    // 送信後に選択が変わっても、複数要素の候補を単一要素として再送しない。
+    if (editTargets.length > 1) {
+      const file = toRelativePath(c.file, root);
+      if (!targetFiles.includes(file)) {
+        if (targetFiles.length >= FILE_PICKER_MAX) {
+          log({ role: "system", ok: false, text: "ファイルの選択上限です。追加するには他のファイルを外してください。" });
+          return;
+        }
+        setTargetFiles([...targetFiles, file]);
+      }
+      onDeselect?.();
+      setCandidates(prev => prev.filter(item => toRelativePath(item.file, root) !== file));
+      return;
+    }
     const desc = editDescriptor ?? selected;
-    if (!desc || busy || projectBusy) return;
+    if (!desc) return;
+    setRecovery(undefined);
     setBusy(true);
     const ac = beginAbortable();
     const startClearNonce = clearDraftNonceRef.current;
@@ -559,6 +705,11 @@ export function Chat({
       : lastImagesRef.current;
     lastImagesRef.current = sentImages;
     const sentInstruction = lastInstruction;
+    // 候補の選択は別ファイルへの新規提案なので、破棄した提案の指示と画像を再提案に含めない
+    function resetChains() {
+      setInstructionChain([sentInstruction]);
+      setImageChain(sentImages);
+    }
     try {
       const candidateImages = sentImages.map(({ mediaType, data }) => ({
         mediaType,
@@ -578,7 +729,10 @@ export function Chat({
         clearDraftNonceRef.current === startClearNonce ? sentInstruction : undefined,
         sentImages
       );
+      resetChains();
     } catch (e) {
+      // 失効しない失敗では元の提案が残るため、その連鎖も保つ
+      if (invalidatesProposal(reportFailure(e))) resetChains();
       if (clearDraftNonceRef.current === startClearNonce && sentInstruction) {
         setInstruction(sentInstruction);
         restoreSentImages(sentImages);
@@ -591,9 +745,36 @@ export function Chat({
     }
   }
 
-  async function apply() {
-    if (!proposal?.proposalId || busy || projectBusy) return;
+  async function derive(choices: EditSelection[]) {
+    if (!proposal?.proposalId || !root || busy || projectBusy) return;
     setBusy(true);
+    setRecovery(undefined);
+    onShowEdit?.();
+    try {
+      const result = await api.editDerive({ proposalId: proposal.proposalId, expectedRoot: root, selections: choices });
+      if (!aliveRef.current) return;
+      if (result.ok && result.proposalId && result.diff) {
+        handleProposal(result);
+        setSelectionDraft(undefined);
+      } else {
+        reportFailure(result);
+        log({ role: "system", ok: false, text: result.error || "派生提案を作成できませんでした" });
+      }
+    } catch (error) {
+      if (!aliveRef.current) return;
+      reportFailure(error);
+      log({ role: "system", ok: false, text: getErrorMessage(error) });
+    } finally {
+      if (aliveRef.current) setBusy(false);
+    }
+  }
+
+  async function apply() {
+    if (selections) return;
+    if (!proposal?.proposalId || proposal.validation?.blocking || busy || projectBusy) return;
+    setBusy(true);
+    setRecovery(undefined);
+    onShowEdit?.();
     try {
       const res = await (root
         ? api.applyEdit(proposal.proposalId, root)
@@ -610,15 +791,17 @@ export function Chat({
         setRedoDepth(0);
         window.dispatchEvent(new CustomEvent("uim:applied"));
         setProposal(null);
+        setInstructionChain([]);
+      setImageChain([]);
         setCandidates([]);
       } else {
+        reportFailure(res);
         log({ role: "system", ok: false, text: "✗ " + (res.error || "適用失敗") });
-        // proposal を保持したまま → 再試行可能
       }
     } catch (e) {
       if (!aliveRef.current) return;
+      reportFailure(e);
       log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
-      // proposal を保持したまま → 再試行可能
     } finally {
       setBusy(false);
     }
@@ -627,6 +810,8 @@ export function Chat({
   async function reject() {
     if (busy || projectBusy) return; // apply とのレースを防ぐ
     setBusy(true);
+    setRecovery(undefined);
+    onShowEdit?.();
     try {
       if (proposal?.proposalId) {
         const res = await (root
@@ -634,20 +819,30 @@ export function Chat({
           : api.rejectEdit(proposal.proposalId));
         if (!aliveRef.current) return;
         if (!res.ok) {
+          reportFailure(res);
           log({ role: "system", ok: false, text: "✗ " + (res.error || "却下失敗") });
           return;
         }
       }
       if (!aliveRef.current) return;
       setProposal(null);
+      setInstructionChain([]);
+      setImageChain([]);
       setCandidates([]);
       log({ role: "system", text: "提案を却下しました" });
     } catch (e) {
       if (!aliveRef.current) return;
+      reportFailure(e);
       log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
     } finally {
       setBusy(false);
     }
+  }
+
+  // 履歴操作の競合では、直前の指示を別の対象に再送しない。
+  function reportHistoryFailure(error: unknown) {
+    const code = recoveryCode(error);
+    if (code === "ROLLBACK_INCOMPLETE" || code === "PROJECT_CHANGED") reportFailure(error);
   }
 
   async function undo() {
@@ -657,6 +852,7 @@ export function Chat({
       const res = await (root ? api.undoEdit(root) : api.undoEdit());
       if (!aliveRef.current) return;
       if (res.ok) {
+        setRecovery(undefined);
         log({
           role: "system",
           ok: true,
@@ -667,6 +863,7 @@ export function Chat({
         setUndoDepth(res.undoDepth ?? 0);
         setRedoDepth((depth) => res.redoDepth ?? depth + 1);
       } else {
+        reportHistoryFailure(res);
         log({ role: "system", ok: false, text: "✗ " + (res.error || "undo失敗") });
         if (res.undoDepth != null) {
           depthVersionRef.current++;
@@ -678,6 +875,8 @@ export function Chat({
         }
       }
     } catch (e) {
+      if (!aliveRef.current) return;
+      reportHistoryFailure(e);
       log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
       await refreshUndoDepth().catch((statusError) => {
         console.error(statusError);
@@ -694,6 +893,7 @@ export function Chat({
       const res = await (root ? api.redoEdit(root) : api.redoEdit());
       if (!aliveRef.current) return;
       if (res.ok) {
+        setRecovery(undefined);
         log({
           role: "system",
           ok: true,
@@ -704,12 +904,15 @@ export function Chat({
         setUndoDepth((depth) => res.undoDepth ?? depth + 1);
         setRedoDepth(res.redoDepth ?? 0);
       } else {
+        reportHistoryFailure(res);
         log({ role: "system", ok: false, text: "✗ " + (res.error || "redo失敗") });
         await refreshDepths().catch((statusError) => {
           console.error(statusError);
         });
       }
     } catch (e) {
+      if (!aliveRef.current) return;
+      reportHistoryFailure(e);
       log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
       await refreshDepths().catch((statusError) => {
         console.error(statusError);
@@ -720,6 +923,7 @@ export function Chat({
   }
 
   useEffect(() => {
+    setMinimized(false);
     setDiffExpanded(false);
   }, [proposal?.proposalId, proposal?.diff]);
 
@@ -730,6 +934,13 @@ export function Chat({
   );
 
   function applyFromShortcut() {
+    // モバイル幅でプレビューのタブを開いている間など、見えていない差分は承認しない
+    const inDock = wide && Boolean(dock);
+    if (!isShown(inDock ? dock! : rootRef.current, inDock)) return;
+    if (wide && minimized) {
+      setMinimized(false);
+      return;
+    }
     if (isDiffCollapsed) {
       setDiffExpanded(true);
       log({
@@ -743,12 +954,15 @@ export function Chat({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || document.querySelector("dialog[open], [role=alertdialog]")) return;
+      if (!active && !(event.target instanceof Node && dock?.contains(event.target))) return;
       if (event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement | null;
       const isTextInput = Boolean(
         target &&
           (target instanceof HTMLInputElement ||
             target instanceof HTMLTextAreaElement ||
+            target instanceof HTMLSelectElement ||
             target.isContentEditable)
       );
       const isModifierEnter =
@@ -781,10 +995,46 @@ export function Chat({
     return () => document.removeEventListener("keydown", onKeyDown);
   });
 
+  const sameTarget = editDescriptor
+    ? selected && sameElements
+    : !selected && editFiles.length > 0 && sameList(editFiles, targetFiles);
+  const hasDraft = Boolean((instruction && instruction !== lastInstruction) ||
+    images.some(image => !lastImagesRef.current.includes(image)));
+  const canRetry = recovery === "STALE_PROPOSAL" || recovery === "PROPOSAL_EXPIRED" || recovery === "RATE_LIMITED";
+  function appendInstruction(text: string) {
+    setInstruction(prev => prev ? prev + "\n" + text : text);
+    textareaRef.current?.focus();
+  }
+  const errorText = runtimeError && [
+    runtimeError.message,
+    runtimeError.source && runtimeError.source + (runtimeError.line != null ? ":" + runtimeError.line : ""),
+  ].filter(Boolean).join(" ");
+  const review = proposal?.diff && (
+    <DiffView
+      key={proposal.proposalId}
+      partial={proposal.partial}
+      selections={selections}
+      onSelections={next => setSelectionDraft(next ? { id: proposal.proposalId, selections: next } : undefined)}
+      onDerive={root ? derive : undefined}
+      diff={proposal.diff}
+      relFile={proposal.relFile ?? proposal.file}
+      files={proposal.files}
+      confidence={proposal.confidence}
+      validation={proposal.validation}
+      usage={proposal.usage}
+      evidence={proposal.evidence}
+      busy={busy || projectBusy}
+      expanded={diffExpanded}
+      onExpand={() => setDiffExpanded(true)}
+      onApply={apply}
+      onReject={reject}
+    />
+  );
+
   return (
-    <div className="flex h-full flex-col bg-neutral-950 text-neutral-200">
-      <div className="flex items-center justify-between border-b border-neutral-800 px-3 py-2 text-sm font-semibold">
-        <div className="flex min-w-0 items-center gap-2">
+    <div ref={rootRef} className="flex flex-auto flex-col bg-neutral-950 text-neutral-200">
+      <div className="flex flex-wrap items-center justify-between gap-1 border-b border-neutral-800 px-3 py-2 text-sm font-semibold">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1.5">
           <span className="shrink-0">自然言語で編集</span>
           {editModels.length > 0 && editModel && (
             <select
@@ -796,17 +1046,17 @@ export function Chat({
                 setEditModel(model);
                 if (provider === "anthropic") localStorage.setItem("uim:edit-model", model);
               }}
-              className="h-5 min-w-0 max-w-28 rounded-md border border-neutral-700 bg-neutral-900 px-1.5 text-xs font-normal text-neutral-300 outline-none transition-colors duration-150 hover:border-neutral-600 focus:border-accent-500 focus:ring-1 focus:ring-accent-500/30"
+              className="h-7 min-w-56 max-w-full flex-1 rounded-md border border-neutral-700 bg-neutral-900 px-1 text-xs font-normal text-neutral-300 outline-none transition-colors duration-150 hover:border-neutral-600 focus:border-accent-500 focus:ring-1 focus:ring-accent-500/30"
             >
               {editModels.map((model) => (
                 <option key={model.id} value={model.id}>
-                  {model.label} · {model.note}
+                  {model.note ? `${model.label} · ${model.note}` : model.label}
                 </option>
               ))}
             </select>
           )}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="ml-auto flex items-center gap-1">
           {undoDepth > 0 && (
             <button
               type="button"
@@ -830,10 +1080,36 @@ export function Chat({
         </div>
       </div>
 
+      {runtimeError && (
+        <div role="status" className="flex flex-wrap items-center gap-1 border-b border-amber-900 bg-amber-950/50 px-3 py-2 text-xs text-warning">
+          <strong className="flex-1">プレビューの実行時エラー</strong>
+          <button className="uim-chip" aria-label="実行時エラーを閉じる" onClick={onDismissError}>×</button>
+          <p className="max-h-24 w-full overflow-auto font-mono leading-relaxed [overflow-wrap:anywhere]">{errorText}</p>
+          <button className="uim-chip" disabled={busy || projectBusy} onClick={() => {
+            appendInstruction(`次の実行時エラーを修正してください。\n[${runtimeError.kind}] ${errorText}`);
+            onDismissError?.();
+          }}>エラーを渡して修正案を作成</button>
+        </div>
+      )}
       {/* 選択中の要素 */}
       <div className="border-b border-neutral-800 px-3 py-2 text-xs">
         {selected ? (
           <div className="space-y-1.5 rounded-lg border border-neutral-800 bg-neutral-900 p-2.5 shadow-sm">
+            {!!selected.ancestors?.length && (
+              <nav aria-label="選択要素の階層" className="flex flex-wrap items-center gap-1 font-mono">
+                {[...selected.ancestors].reverse().map((a, i) => (
+                  <span key={i} className="flex min-w-0 items-center gap-1">
+                    <button className="uim-chip truncate" title={a.domPath}
+                      disabled={!onSelectPath || projectBusy || selectionModeActive}
+                      onClick={() => onSelectPath?.(a.domPath)}>
+                      {a.componentName || a.tag}{a.id && "#" + a.id}
+                    </button>
+                    <span aria-hidden="true">›</span>
+                  </span>
+                ))}
+                <span aria-current="true" className="truncate text-accent-300">{selected.tag}</span>
+              </nav>
+            )}
             <div className="flex items-center justify-between gap-2">
               <div className="truncate font-mono text-accent-300" title={descriptorLabel(selected)}>
                 &lt;{selected.tag}
@@ -846,7 +1122,7 @@ export function Chat({
                     : "bg-cyan-500/10 text-cyan-400 ring-1 ring-inset ring-cyan-500/20"
                 }`}
               >
-                {selected.source ? "層A" : "層B"}
+                {selected.source ? "ソース特定済み" : "推定候補"}
               </span>
             </div>
             {selectedFrom && (
@@ -855,25 +1131,45 @@ export function Chat({
               </div>
             )}
             {selected.textSnippet && (
-              <div className="truncate text-neutral-400" title={selected.textSnippet}>
+              <div className="truncate text-neutral-300" title={selected.textSnippet}>
                 “{selected.textSnippet}”
               </div>
             )}
             {selected.classes.length > 0 && (
-              <div className="truncate text-neutral-500" title={`.${selected.classes.join(" .")}`}>
+              <div className="truncate text-neutral-300" title={`.${selected.classes.join(" .")}`}>
                 .{selected.classes.join(" .")}
               </div>
             )}
-            <div className="text-[10px] text-neutral-500">
+            <div className="text-[11px] text-neutral-300">
               {selected.source
-                ? `層A: ${selected.source.fileName
+                ? `${selected.source.fileName
                     .split(/[\\/]/)
                     .slice(-1)}:${selected.source.lineNumber}`
-                : "層B: 特徴検索で解決"}
+                : "要素の特徴からソースを検索します"}
+            </div>
+            {selected.styles && <div className="flex flex-wrap gap-1 font-mono [overflow-wrap:anywhere]">
+              {(["fontSize", "color", "backgroundColor", "padding", "borderRadius", "gap"] as const).map(key =>
+                selected.styles?.[key] && <span key={key} className="rounded bg-raised px-1.5 py-1">
+                  <span className="text-neutral-400">{key}</span> {selected.styles[key]}
+                </span>)}
+              {selected.styles.contrastPassAA === false &&
+                <strong className="rounded bg-amber-950 px-2 py-1 text-warning">
+                  AA 未達 {selected.styles.contrastRatio != null && selected.styles.contrastRatio + ":1"}
+                </strong>}
+            </div>}
+            <div className="flex flex-wrap items-center gap-1">
+              {onRemoveElement && descriptors.map((d, i) => (
+                <button key={i} className="uim-chip max-w-full truncate font-mono" title={descriptorLabel(d)}
+                  aria-label={`選択要素 ${i + 1} ${d.tag} を解除`} disabled={projectBusy || selectionModeActive}
+                  onClick={() => onRemoveElement(i)}>{d.id ? "#" + d.id : d.tag} ×</button>
+              ))}
+              {onAddElement && <button className="uim-chip" onClick={onAddElement}
+                disabled={descriptors.length >= 5 || projectBusy || selectionModeActive}>＋要素を追加</button>}
+              {onAddElement && <span className="tabular-nums text-neutral-400">{descriptors.length}/5</span>}
             </div>
           </div>
         ) : (
-          <div className="text-neutral-500">
+          <div className="text-neutral-400">
             「要素を選択」で対象をクリックするか、下でファイルを直接指定してください
           </div>
         )}
@@ -882,6 +1178,7 @@ export function Chat({
       {/* ファイル直接指定(要素を選ばずに編集) */}
       <div className="border-b border-neutral-800 px-3 py-2">
         <FilePicker
+          openRequest={openFiles}
           selected={targetFiles}
           onChange={setTargetFiles}
           disabled={busy || projectBusy}
@@ -893,7 +1190,7 @@ export function Chat({
       {/* ログ + 提案 */}
       <div
         ref={logRef}
-        className="flex-1 space-y-2 overflow-y-auto px-3 py-2 text-sm"
+        className="min-h-28 h-0 flex-1 space-y-2 overflow-y-auto px-3 py-2 text-sm"
       >
         <div
           role="log"
@@ -921,7 +1218,7 @@ export function Chat({
         {generation ? (
           <div
             role="status"
-            className="mr-8 rounded-lg rounded-bl-sm bg-neutral-900 px-2.5 py-2 text-neutral-500"
+            className="mr-8 rounded-lg rounded-bl-sm bg-neutral-900 px-2.5 py-2 text-neutral-400"
           >
             <div>
               {generation.stage === "resolving"
@@ -939,7 +1236,7 @@ export function Chat({
         ) : busy ? (
           <div
             role="status"
-            className="mr-8 flex items-center gap-1 rounded-lg rounded-bl-sm bg-neutral-900 px-2.5 py-2 text-neutral-500"
+            className="mr-8 flex items-center gap-1 rounded-lg rounded-bl-sm bg-neutral-900 px-2.5 py-2 text-neutral-400"
           >
             <span className="sr-only">処理中…</span>
             {[0, 1, 2].map((index) => (
@@ -963,9 +1260,10 @@ export function Chat({
 
         {hasPendingSuggestion && (editDescriptor || editFiles.length > 0) && (
           <div className="rounded-lg border border-neutral-800 bg-neutral-900 px-2.5 py-2 text-xs text-neutral-400">
+            {proposal?.summary && <p className="mb-1 font-medium text-neutral-200 [overflow-wrap:anywhere]">{proposal.summary}</p>}
             <div className="break-words [overflow-wrap:anywhere]">
               提案対象:{" "}
-              {editDescriptor ? descriptorLabel(editDescriptor) : editFiles.join(", ")}
+              {editDescriptor ? editTargets.map(descriptorLabel).join(", ") : editFiles.join(", ")}
             </div>
             {descriptorMismatch && (
               <div className="mt-1 text-amber-300">
@@ -976,21 +1274,41 @@ export function Chat({
         )}
 
         {candidates.length > 0 && (
-          <Candidates candidates={candidates} busy={busy || projectBusy} onPick={pickCandidate} />
+          <Candidates candidates={candidates} busy={busy || projectBusy || selectionModeActive} onPick={pickCandidate} />
         )}
 
-        {proposal && proposal.diff && (
-          <DiffView
-            diff={proposal.diff}
-            relFile={proposal.relFile}
-            files={proposal.files}
-            confidence={proposal.confidence}
-            busy={busy || projectBusy}
-            expanded={diffExpanded}
-            onExpand={() => setDiffExpanded(true)}
-            onApply={apply}
-            onReject={reject}
-          />
+        {review && (wide && dock ? (
+          <>
+            <button className="w-full rounded border border-accent-500 py-1.5 text-xs text-accent-300 hover:bg-accent-950"
+              onClick={() => {
+                setMinimized(false);
+                requestAnimationFrame(() => dock.querySelector("pre")?.focus());
+              }}>差分を広域レビュー</button>
+            {createPortal(
+              <ReviewDock selecting={!!selections} key={proposal?.proposalId} minimized={minimized} onMinimize={setMinimized} summary={proposal?.summary}>
+                {descriptorMismatch && <p className="text-sm text-warning">この差分は別の選択要素のものです</p>}
+                {review}
+              </ReviewDock>, dock)}
+          </>
+        ) : review)}
+        {recovery && (
+          <div role="alert" className="space-y-2 rounded border border-warning/40 bg-surface p-2 text-xs leading-relaxed text-warning">
+            <p>{recoveryHints[recovery]}</p>
+            {canRetry && (
+              <>
+                {!sameTarget && <p>元の編集対象を選び直してください。</p>}
+                {hasDraft && <p>新しい下書きや添付があるため、内容を確認してから送信してください。</p>}
+                <button disabled={!sameTarget || hasDraft || busy || projectBusy || attachingCount > 0 || !hasKey}
+                  className="rounded bg-accent-600 px-3 py-2 text-white hover:bg-accent-500 disabled:opacity-50"
+                  onClick={() => void send(true)}>
+                  {recovery === "STALE_PROPOSAL" ? "最新の内容から再提案"
+                    : recovery === "PROPOSAL_EXPIRED" ? "指示を復元して再生成" : "再試行"}
+                </button>
+              </>
+            )}
+            {recovery === "OUTPUT_TRUNCATED" && <button className="underline" onClick={() => textareaRef.current?.focus()}>指示を修正</button>}
+            {recovery === "ROLLBACK_INCOMPLETE" && onShowGit && <button className="underline" onClick={onShowGit}>Git で確認</button>}
+          </div>
         )}
       </div>
 
@@ -1003,7 +1321,7 @@ export function Chat({
           </div>
         )}
         {proposal?.diff && (
-          <div className="mb-1 text-xs text-neutral-500">
+          <div className="mb-1 text-xs text-neutral-400">
             続けて指示すると提案を追い込めます（例: もっと大きく）
           </div>
         )}
@@ -1057,10 +1375,20 @@ export function Chat({
                       <path d="M4 4l8 8M12 4l-8 8" />
                     </svg>
                   </button>
+                  {onReference && !streamConnected &&
+                    <button className="uim-chip mt-1" aria-pressed={referenceId === image.id}
+                      onClick={() => onReference(referenceId === image.id ? null : image)}>
+                      プレビューに重ねる
+                    </button>}
                 </li>
               ))}
             </ul>
           )}
+          {selected && <div className="flex flex-wrap gap-1 px-2 pt-2">
+            {["余白を広げる", "文字を大きく", "角を丸く", "コントラスト改善"].map(action =>
+              <button key={action} className="uim-chip" disabled={busy || projectBusy}
+                onClick={() => appendInstruction(action)}>{action}</button>)}
+          </div>}
           <textarea
             ref={textareaRef}
             value={instruction}
@@ -1082,7 +1410,7 @@ export function Chat({
             }
             disabled={!canEdit || busy || projectBusy}
             rows={3}
-            className="w-full resize-none border-0 bg-transparent px-2.5 py-2 text-sm outline-none disabled:opacity-50"
+            className="w-full resize-none border-0 bg-transparent px-2.5 py-2 text-sm outline-none placeholder:text-neutral-400 disabled:text-neutral-400"
           />
           <div className="flex flex-wrap items-center gap-1.5 border-t border-neutral-800 px-2 py-1.5">
             <input
@@ -1127,16 +1455,16 @@ export function Chat({
                 {capturing ? "取得中…" : "画面スクショを添付"}
               </button>
             )}
-            <span className="ml-auto text-[10px] tabular-nums text-neutral-500">
+            <span className="ml-auto text-[11px] tabular-nums text-neutral-300">
               {images.length}/{IMAGE_MAX_COUNT} 枚・ペースト/ドロップも可
             </span>
           </div>
           <button
-            onClick={send}
+            onClick={() => void send()}
             disabled={
               !canEdit || busy || projectBusy || !instruction.trim() || attachingCount > 0
             }
-            className="w-full border-t border-accent-500/30 bg-accent-600 py-1.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-accent-500 disabled:bg-neutral-800 disabled:text-neutral-500 disabled:opacity-70"
+            className="w-full border-t border-accent-500/30 bg-accent-600 py-1.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-accent-500 disabled:cursor-default disabled:bg-neutral-800 disabled:text-neutral-300"
           >
             差分を生成 (⌘/Ctrl+Enter)
           </button>

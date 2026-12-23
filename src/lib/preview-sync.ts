@@ -13,6 +13,8 @@ export interface ScrollPosition {
 
 /** 同期先ペインへ指示を送る口 */
 export interface PreviewPeer {
+  selectPath: (domPath: string) => void;
+  highlight: (domPath: string) => void;
   navigate: (path: string) => void;
   scrollTo: (position: ScrollPosition) => void;
 }
@@ -44,7 +46,7 @@ export const PING_PONG_MAX = 4;
 const otherPane = (pane: PaneId): PaneId => (pane === "before" ? "after" : "before");
 
 export function createPreviewSync(
-  getPeer: (pane: PaneId) => PreviewPeer | null,
+  getPeer: (pane: PaneId) => Pick<PreviewPeer, "navigate" | "scrollTo"> | null,
   now: () => number = Date.now
 ) {
   let paths: Record<PaneId, string | null> = { before: null, after: null };

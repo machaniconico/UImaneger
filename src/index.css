@@ -9,6 +9,11 @@
   --color-base: #0a0a0a;
   --color-surface: #171717;
   --color-raised: #262626;
+  --color-success: #86efac;
+  --color-warning: #fcd34d;
+  --color-danger: #fca5a5;
+  --color-info: #67e8f9;
+  --font-mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", "Noto Sans Mono CJK JP", monospace;
 }
 
 html,
@@ -26,6 +31,7 @@ body {
 
 button,
 input,
+select,
 textarea,
 summary {
   @apply transition-colors duration-150;
@@ -33,7 +39,10 @@ summary {
 
 button,
 input,
-textarea {
+select,
+textarea,
+summary,
+[role="separator"] {
   @apply focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 focus-visible:ring-offset-base;
 }
 
@@ -68,7 +77,31 @@ textarea {
   *::before,
   *::after {
     scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
   }
+}
+
+.diff-gutter {
+  @apply mr-2 inline-flex select-none border-r border-neutral-700 pr-2 text-neutral-400;
+}
+
+.diff-gutter::before,
+.diff-gutter::after {
+  min-width: 4ch;
+  text-align: right;
+}
+
+.diff-gutter::before { content: attr(data-old); }
+.diff-gutter::after { content: attr(data-new); }
+
+.review-content pre {
+  max-height: none;
+  overflow-y: hidden;
+  font-size: 0.8125rem;
+}
+
+.uim-chip {
+  @apply min-h-11 cursor-pointer rounded-md border border-neutral-700 bg-raised px-2 text-xs leading-relaxed text-neutral-200 hover:border-neutral-500 hover:text-white disabled:cursor-default disabled:opacity-50 aria-pressed:border-accent-400 aria-pressed:bg-accent-950 aria-pressed:text-accent-300 lg:min-h-7;
 }

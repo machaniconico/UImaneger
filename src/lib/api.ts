@@ -43,6 +43,7 @@ function httpErrorMessage(status: number, serverError: string): string {
 
 export class ApiError extends Error {
   readonly code?: string;
+  readonly editCode?: string;
   readonly status: number;
   readonly statusText: string;
   readonly serverError: string;
@@ -54,6 +55,7 @@ export class ApiError extends Error {
       status: number;
       statusText: string;
       code?: string;
+      editCode?: string;
       serverError?: string;
       bodyText?: string;
     }
@@ -61,6 +63,7 @@ export class ApiError extends Error {
     super(message);
     this.name = "ApiError";
     this.code = options.code;
+    this.editCode = options.editCode;
     this.status = options.status;
     this.statusText = options.statusText;
     this.serverError = options.serverError ?? "";
@@ -82,6 +85,7 @@ export function getErrorMessage(error: unknown): string {
 async function parseJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let code: string | undefined;
+    let editCode: string | undefined;
     let serverError = "";
     let bodyText = "";
     try {
@@ -89,6 +93,7 @@ async function parseJson<T>(res: Response): Promise<T> {
       try {
         const j = JSON.parse(bodyText);
         if (typeof j?.code === "string") code = j.code;
+        if (typeof j?.editCode === "string") editCode = j.editCode;
         serverError = j && typeof j.error === "string" ? j.error : "";
       } catch {
         // JSON でない、または error フィールドがない場合は status のみを表示する
@@ -99,7 +104,7 @@ async function parseJson<T>(res: Response): Promise<T> {
     throw new ApiError(httpErrorMessage(res.status, serverError), {
       status: res.status,
       statusText: res.statusText,
-      code, serverError,
+      code, editCode, serverError,
       bodyText,
     });
   }
@@ -221,7 +226,14 @@ export interface StatusResp {
   historyCount?: number;
 }
 
+export interface EditSelection {
+  file: string;
+  include?: boolean;
+  hunkIndices?: number[];
+}
+
 export interface EditStreamBody {
+  descriptors?: DomDescriptor[];
   /** 要素選択モード。targetFiles とは同時に指定できない */
   descriptor?: DomDescriptor;
   /** ファイル直接指定モード(project root 相対・1〜5 件) */
@@ -455,13 +467,15 @@ export const api = {
   stop: () => post<{ info: ProjectInfo | null }>("/api/project/stop", {}),
 
   /** 指示 → 提案(差分)を取得。まだ適用しない。 */
-  edit: (descriptor: DomDescriptor, instruction: string, expectedRoot?: string) =>
+  edit: (descriptor: DomDescriptor | DomDescriptor[], instruction: string, expectedRoot?: string) =>
     post<EditProposal>("/api/edit", {
-      descriptor,
+      ...(Array.isArray(descriptor) ? { descriptors: descriptor } : { descriptor }),
       instruction,
       ...(expectedRoot ? { expectedRoot } : {}),
     }),
   editStream,
+  editDerive: (body: { proposalId: string; expectedRoot: string; selections: EditSelection[] }) =>
+    post<EditProposal>("/api/edit/derive", body),
   /** 候補ファイルを指定して提案を作る。 */
   editCandidate: (
     candidate: Candidate,
@@ -500,6 +514,8 @@ export const api = {
   applyEdit: (proposalId: string, expectedRoot?: string) =>
     post<{
       ok: boolean;
+      code?: string;
+      editCode?: string;
       file?: string;
       relFile?: string;
       relFiles?: string[];

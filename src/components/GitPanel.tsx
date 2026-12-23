@@ -4,6 +4,8 @@ import type { GitDiff, GitEntry, ProjectInfo } from "../lib/types.ts";
 import { DiffView } from "./DiffView.tsx";
 
 interface Props {
+  active?: boolean;
+  onCountChange?: (count: number) => void;
   info: ProjectInfo | null;
   projectBusy?: boolean;
   onBeforeResynced?: (info: ProjectInfo) => void;
@@ -30,7 +32,7 @@ export function GitPanel(props: Props) {
   return <ProjectGitPanel key={JSON.stringify([props.info?.root, props.info?.gitMode])} {...props} />;
 }
 
-function ProjectGitPanel({ info, projectBusy, onBeforeResynced }: Props) {
+function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBeforeResynced }: Props) {
   const root = info?.root ?? "";
   const available = Boolean(root && info?.gitMode !== "none");
   const [status, setStatus] = useState<GitStatusResp>({ changes: [] });
@@ -57,6 +59,7 @@ function ProjectGitPanel({ info, projectBusy, onBeforeResynced }: Props) {
       path: line.slice(3),
       protected: true,
     }));
+  useEffect(() => onCountChange?.(entries.length), [entries.length, onCountChange]);
   const busy = Boolean(projectBusy || loading || operation);
   // 差分取得中も別ファイルの選択は許可し、古い応答は diffId で破棄する。
   const blocked = busy || Boolean(pending);
@@ -112,16 +115,21 @@ function ProjectGitPanel({ info, projectBusy, onBeforeResynced }: Props) {
   }, [pending, busy]);
 
   useEffect(() => {
+    if (!active) {
+      origin.current = null;
+      setPending(null);
+      return;
+    }
     if (!pending) return;
     function onEscape(event: KeyboardEvent) {
-      if (event.key !== "Escape") return;
+      if (document.querySelector("dialog[open]") || event.key !== "Escape") return;
       event.stopPropagation();
       event.preventDefault();
       if (!busy) setPending(null);
     }
     window.addEventListener("keydown", onEscape, true);
     return () => window.removeEventListener("keydown", onEscape, true);
-  }, [pending, busy]);
+  }, [active, pending, busy]);
 
   async function showDiff(path: string) {
     const id = ++diffId.current;
@@ -186,7 +194,7 @@ function ProjectGitPanel({ info, projectBusy, onBeforeResynced }: Props) {
   }
 
   return (
-    <section className="border-t border-neutral-800 bg-neutral-950 text-xs text-neutral-300 [overflow-wrap:anywhere] [&_button:focus-visible]:outline-2 [&_button:focus-visible]:-outline-offset-2 [&_button:focus-visible]:outline-blue-400 [&_button:disabled]:opacity-50">
+    <section className="border-t border-neutral-800 bg-neutral-950 text-xs text-neutral-300 [overflow-wrap:anywhere] [&_button:focus-visible]:outline-2 [&_button:focus-visible]:-outline-offset-2 [&_button:focus-visible]:outline-accent-400 [&_button:disabled]:opacity-50">
       <div className="flex items-center justify-between border-b border-neutral-900 px-3 py-1">
         <div className="flex items-center gap-2">
           <h3 ref={heading} tabIndex={-1} className="font-semibold text-neutral-200">Git</h3>
@@ -245,7 +253,7 @@ function ProjectGitPanel({ info, projectBusy, onBeforeResynced }: Props) {
                         aria-label={code.trim() + " " + (origPath ? origPath + " → " : "") + path}
                         aria-pressed={selected === path}
                         onClick={() => showDiff(path)}
-                        className="flex min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left font-mono enabled:hover:bg-neutral-800 aria-pressed:bg-blue-950"
+                        className="flex min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left font-mono enabled:hover:bg-neutral-800 aria-pressed:bg-accent-950"
                       >
                         <span className="whitespace-pre text-amber-300">{code}</span>
                         <span className="truncate">
@@ -337,7 +345,7 @@ function ProjectGitPanel({ info, projectBusy, onBeforeResynced }: Props) {
                 type="button"
                 disabled={writingDisabled}
                 onClick={() => run("resync")}
-                className="w-full rounded border border-blue-800 py-2 text-blue-300 enabled:hover:bg-blue-950"
+                className="w-full rounded border border-accent-600 py-2 text-accent-300 enabled:hover:bg-accent-950"
               >
                 {operation === "resync" ? "最新化中…" : "編集前(HEAD)を最新化"}
               </button>
@@ -350,7 +358,7 @@ function ProjectGitPanel({ info, projectBusy, onBeforeResynced }: Props) {
               value={message}
               onChange={(e) => setMessage(e.target.value)}
               disabled={!entries.length || writingDisabled}
-              className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-2 text-neutral-200 focus:border-blue-500 disabled:opacity-50"
+              className="w-full rounded border border-neutral-700 bg-neutral-900 px-2 py-2 text-neutral-200 focus:border-accent-500 disabled:opacity-50"
             />
             <button
               type="button"

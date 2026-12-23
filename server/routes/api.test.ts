@@ -1305,6 +1305,7 @@ describe("edit proposal API", () => {
     await vi.waitFor(() => expect(started).toBe(2));
     const third = await postJson<{ error: string }>("/api/edit", body);
     expect(third.res.status).toBe(429);
+    expect(third.body).toMatchObject({ code: "RATE_LIMITED", ok: false });
     expect(third.body.error).toContain("生成");
     const streamed = await postSse("/api/edit/stream", body);
     expect(streamed.res.status).toBe(429);
@@ -2644,7 +2645,7 @@ describe("edit proposal API", () => {
     });
 
     expect(proposal.res.status).toBe(200);
-    expect(proposal.body.ok).toBe(false);
+    expect(proposal.body).toMatchObject({ ok: false, code: "OUTPUT_TRUNCATED" });
     expect(proposal.body.proposalId).toBeUndefined();
     expect(proposal.body.error).toBe(
       "ファイルが大きすぎて完全な編集を生成できませんでした。ファイルを分割するか対象箇所を絞ってください。"
@@ -3645,4 +3646,64 @@ describe("expectedRoot guard and git commit serialization", () => {
       rmSync(otherRoot, { recursive: true, force: true });
     }
   }, 15_000);
+});
+
+describe("edit quality metadata", () => {
+  it("returns and stores validation and usage with resolution evidence", async () => {
+    const usage = { durationMs: 12, inputTokens: 43, outputTokens: 21 };
+    claudeMock.complete.mockImplementationOnce(async (_, opts) => {
+      opts.onUsage(usage);
+      return editedContent + "\n// ... existing code";
+    });
+    const { body } = await postJson<ProposalBody>("/api/edit", {
+      descriptor: descriptorFor(filePath), instruction: "Edit",
+    });
+    const validation = { blocking: false, issues: [{ code: "OMISSION_COMMENT" }] };
+    expect(body).toMatchObject({ ok: true, usage, validation,
+      evidence: expect.arrayContaining([expect.objectContaining({ kind: "framework-source" })]),
+    });
+    expect(__stores.proposalStore.get(body.proposalId)).toMatchObject({ usage, validation });
+    expect(readFileSync(filePath, "utf8")).toBe(originalContent);
+  });
+
+  it("merges validation for changed files and leaves both originals untouched", async () => {
+    const css = join(root, "src/app.css");
+    writeFileSync(css, "a {}");
+    claudeMock.complete.mockResolvedValueOnce([
+      '<<<UIM_FILE path="src/App.tsx">>>', editedContent, "// ...", "<<<END_UIM_FILE>>>",
+      '<<<UIM_FILE path="src/app.css">>>', "a {", "<<<END_UIM_FILE>>>",
+    ].join("\n"));
+    const { body } = await postJson<ProposalBody>("/api/edit", {
+      targetFiles: ["src/App.tsx", "src/app.css"], instruction: "Edit both",
+    });
+    const validation = { ok: false, blocking: true, issues: [
+      { code: "OMISSION_COMMENT", file: "src/App.tsx" },
+      { code: "SYNTAX_ERROR", file: "src/app.css" },
+    ] };
+    expect(body).toMatchObject({ validation });
+    expect(__stores.proposalStore.get(body.proposalId)).toMatchObject({ validation });
+    expect(readFileSync(filePath, "utf8")).toBe(originalContent);
+    expect(readFileSync(css, "utf8")).toBe("a {}");
+  });
+
+  it("distinguishes expired, stale and wrong-project requests", async () => {
+    const apply = async (proposalId: string, expectedRoot = root) =>
+      (await postJson("/api/edit/apply", { proposalId, expectedRoot })).body;
+    expect(await apply("missing")).toMatchObject({ code: "PROPOSAL_EXPIRED" });
+    const { proposalId } = await requestProposal();
+    expect(await apply(proposalId, root + "-other")).toMatchObject({ code: "PROJECT_CHANGED" });
+    writeFileSync(filePath, "external");
+    expect(await apply(proposalId)).toMatchObject({ code: "STALE_PROPOSAL" });
+    expect(readFileSync(filePath, "utf8")).toBe("external");
+  });
+});
+
+it("keeps the upstream rate-limit contract without exposing the upstream message", async () => {
+  claudeMock.complete.mockRejectedValueOnce(Object.assign(new Error("private upstream text"), { status: 429 }));
+  const { body, res } = await postJson("/api/edit", {
+    descriptor: descriptorFor(filePath), instruction: "Edit",
+  });
+  expect(res.status).toBe(502);
+  expect(body).toMatchObject({ ok: false, code: "LLM_RATE_LIMITED", editCode: "RATE_LIMITED" });
+  expect(body.error).not.toContain("private upstream text");
 });
