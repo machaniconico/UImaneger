@@ -3,6 +3,7 @@ import type {
   Candidate,
   GitEntry, GitDiff, GitResyncResult,
   DomDescriptor,
+  EditContextPreview,
   EditProposal,
   HistoryEntry,
   ImageAttachment,
@@ -234,7 +235,7 @@ export interface EditSelection {
 
 export interface EditStreamBody {
   descriptors?: DomDescriptor[];
-  /** 要素選択モード。targetFiles とは同時に指定できない */
+  /** 要素と targetFiles は併用可能 */
   descriptor?: DomDescriptor;
   /** ファイル直接指定モード(project root 相対・1〜5 件) */
   targetFiles?: string[];
@@ -552,9 +553,10 @@ export const api = {
     ),
   gitResyncBefore: (expectedRoot: string) =>
     post<GitResyncResult>("/api/git/resync-before", { expectedRoot }),
-  gitCommit: (message: string, expectedRoot?: string) =>
+  gitCommit: (message: string, expectedRoot?: string, files?: string[]) =>
     post<{ ok: boolean }>("/api/git/commit", {
       message,
+      ...(files?.length ? { files } : {}),
       ...(expectedRoot ? { expectedRoot } : {}),
     }),
   redoEdit: (expectedRoot?: string) =>
@@ -569,6 +571,8 @@ export const api = {
       "/api/edit/redo",
       expectedRoot ? { expectedRoot } : {}
     ),
+  editContext: (expectedRoot?: string) =>
+    get<EditContextPreview>("/api/edit/context" + (expectedRoot ? "?" + new URLSearchParams({ expectedRoot }) : "")),
   editHistory: () => get<{ history: HistoryEntry[] }>("/api/edit/history"),
   streamStatus: () =>
     get<{ connected: boolean; kind?: "cdp" | "flutter" | "android"; label?: string }>(

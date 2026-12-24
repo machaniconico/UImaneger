@@ -142,7 +142,7 @@ describe("descriptor resolution", () => {
   it("rejects invalid counts, combinations and malformed snapshots before streaming", async () => {
     const d = descriptor(), descriptors = [d,d];
     for (const body of [{descriptors:[d]}, {descriptors:Array(6).fill(d)}, {descriptors,descriptor:d},
-      {descriptors,targetFiles:["a.ts"]}, {descriptors,files:["a.ts"]},
+      {descriptors,targetFiles:[]}, {descriptors,files:["a.ts"]},
       {descriptors:[d,{...d,styles:{contrastPassAA:1}}]}]) {
       for (const route of ["","/stream"]) await json(route,body,400);
     }

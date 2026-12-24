@@ -1,3 +1,8 @@
+import { applySearchReplacePatches, canPatch, patchInstructions } from "../lib/edit/patch-engine.ts";
+import { collectEditContext, type SentContext } from "../lib/edit/context-collector.ts";
+import { appendHistory, DIFF_LIMIT, readHistory, type HistoryRecord } from "../lib/edit/history-store.ts";
+import { sliceUtf8Bytes } from "../lib/utf8.ts";
+import { withBom, restoreDominantCrLf } from "../lib/edit/text-format.ts";
 import type { LlmProviderId } from "../../src/lib/types.ts";
 import { getLlmSettings, labels, parseVerify, redactSecrets, resolveActiveLlm, saveLlmSettings, SettingsError } from "../lib/llm-settings.ts";
 import { editError, LlmProviderError, verifyConnection } from "../lib/llm-provider.ts";
@@ -55,7 +60,7 @@ import {
   IMAGE_MAX_BYTES_TOTAL,
   validateImageAttachments,
 } from "../lib/image-attachments.ts";
-import { resolveSource } from "../lib/resolver.ts";
+import { resolveSource, sourceFileCandidates } from "../lib/resolver.ts";
 import {
   captureStreamFrame,
   connectStreamAdapter,
@@ -226,6 +231,7 @@ interface ProposalFile {
 }
 
 interface ProposalEntry {
+  sentContext?: SentContext;
   expectedRoot: string;
   validation: OutputValidationResult;
   usage?: GenerationUsage;
@@ -270,15 +276,8 @@ interface UndoEntry {
   files?: UndoFile[];
 }
 
-interface HistoryEntry {
-  id: string;
-  relFile: string;
-  /** 複数ファイル適用のときの全ファイル(相対パス) */
-  relFiles?: string[];
-  summary?: string;
-  instruction?: string;
-  appliedAt: string;
-  kind: "apply" | "undo" | "redo";
+interface HistoryEntry extends HistoryRecord {
+  persisted?: boolean;
 }
 
 const PROPOSAL_TTL_MS = 30 * 60 * 1000;
@@ -824,10 +823,11 @@ function normalizeCommitMessage(
 
 async function hasStagedGitChanges(
   root: string,
-  pathspec: readonly string[]
+  pathspec: readonly string[],
+  literal = false
 ): Promise<boolean> {
   try {
-    await pExecFile("git", ["diff", "--cached", "--quiet", "--exit-code", ...pathspec], {
+    await pExecFile("git", [...(literal ? ["--literal-pathspecs"] : []), "diff", "--cached", "--quiet", "--exit-code", ...pathspec], {
       cwd: root,
       env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
       timeout: GIT_OPERATION_TIMEOUT_MS,
@@ -1130,38 +1130,6 @@ function decodeEditableUtf8(buf: Buffer):
   };
 }
 
-function withBom(content: string, hadBom: boolean): string {
-  const withoutBom = content.startsWith("\uFEFF") ? content.slice(1) : content;
-  return hadBom ? `\uFEFF${withoutBom}` : withoutBom;
-}
-
-function countEols(content: string): { crlf: number; bareLf: number } {
-  let crlf = 0;
-  let bareLf = 0;
-  for (let i = 0; i < content.length; i++) {
-    if (content[i] !== "\n") continue;
-    if (i > 0 && content[i - 1] === "\r") crlf++;
-    else bareLf++;
-  }
-  return { crlf, bareLf };
-}
-
-function restoreDominantCrLf(original: string, edited: string): string {
-  const { crlf, bareLf } = countEols(original);
-  if (crlf <= bareLf) return edited;
-
-  let restored = "";
-  for (let i = 0; i < edited.length; i++) {
-    const ch = edited[i];
-    if (ch === "\n" && (i === 0 || edited[i - 1] !== "\r")) {
-      restored += "\r\n";
-    } else {
-      restored += ch;
-    }
-  }
-  return restored;
-}
-
 function restoreTrailingNewline(original: string, edited: string): string {
   if (!edited || !original.endsWith("\n") || edited.endsWith("\n")) {
     return edited;
@@ -1201,6 +1169,7 @@ const undoEntryBytes = (e: UndoEntry): number =>
     0
   );
 const historyEntryBytes = (e: HistoryEntry): number =>
+  utf8Bytes(e.diff) +
   utf8Bytes(e.summary) +
   utf8Bytes(e.instruction) +
   utf8Bytes(e.relFile) +
@@ -1258,6 +1227,12 @@ function enforceStoreByteLimit(
   const historyLimit = Math.floor(limit * HISTORY_BUDGET_RATIO);
   const needsEvict = () =>
     proposalTotal + historyTotal > limit || historyTotal > historyLimit;
+  // 大きなスナップショットを先に退避し、操作の一覧はできるだけ残す。
+  for (const entry of historyLog) {
+    if (!needsEvict()) break;
+    historyTotal -= utf8Bytes(entry.diff);
+    delete entry.diff;
+  }
   // 表示用 historyLog は復元手段ではないため、redo/undo より先に退避する。
   while (needsEvict() && historyLog.length > 0) {
     historyTotal -= historyEntryBytes(historyLog.shift()!);
@@ -1284,7 +1259,20 @@ function pushRedo(entry: UndoEntry): void {
 }
 
 /** 編集履歴へ記録しつつ件数上限(HISTORY_MAX)・合計バイト上限を維持。古いものから破棄。 */
-function pushHistory(entry: HistoryEntry): void {
+function pushHistory(root: string, change: UndoEntry, entry: HistoryEntry): void {
+  let snapshot = "";
+  for (const f of change.files ?? [change]) {
+    const before = withBom(f.previousContent, false);
+    const after = withBom(f.appliedContent, false);
+    const diff = entry.kind === "undo"
+      ? createUnifiedDiff(after, before, f.relFile)
+      : createUnifiedDiff(before, after, f.relFile);
+    const remaining = DIFF_LIMIT - Buffer.byteLength(snapshot);
+    snapshot += sliceUtf8Bytes(diff, remaining);
+    if (Buffer.byteLength(diff) >= remaining) break;
+  }
+  entry.diff = snapshot;
+  appendHistory(root, entry);
   historyLog.push(entry);
   while (historyLog.length > HISTORY_MAX) historyLog.shift();
   enforceStoreByteLimit();
@@ -1814,7 +1802,7 @@ api.post("/project/stop", async (c) => {
 });
 
 type EditRequestBody = {
-  /** 要素選択モードの対象。targetFiles(直接ファイル指定)と同時には指定できない。 */
+  /** 要素選択モードの対象。targetFiles と併用可能。 */
   descriptor?: DomDescriptor;
   descriptors?: DomDescriptor[];
   instruction: string;
@@ -1840,8 +1828,8 @@ function parseEditExtras(request: EditRequestBody): EditExtras {
     return { ok: false, error: "files と targetFiles は同時に指定できません" };
   const targetFiles = request.targetFiles === undefined ? request.files : request.targetFiles;
   if (request.descriptors !== undefined) {
-    if (request.descriptor !== undefined || targetFiles !== undefined)
-      return { ok: false, error: "descriptors と descriptor / targetFiles は同時に指定できません" };
+    if (request.descriptor !== undefined || request.files !== undefined)
+      return { ok: false, error: "descriptors と descriptor / files は同時に指定できません" };
     if (!Array.isArray(request.descriptors) || request.descriptors.length < 2 ||
         request.descriptors.length > TARGET_FILES_MAX)
       return { ok: false, error: "descriptors は 2〜5 件で指定してください" };
@@ -1849,7 +1837,8 @@ function parseEditExtras(request: EditRequestBody): EditExtras {
       const error = validateDescriptor(d);
       if (error) return { ok: false, error };
     }
-  } else if (request.descriptor?.styles !== undefined || request.descriptor?.ancestors !== undefined) {
+  } else if ((targetFiles !== undefined && request.descriptor != null) ||
+             request.descriptor?.styles !== undefined || request.descriptor?.ancestors !== undefined) {
     const error = validateDescriptor(request.descriptor);
     if (error) return { ok: false, error };
   }
@@ -1881,10 +1870,10 @@ function parseEditExtras(request: EditRequestBody): EditExtras {
     }
     paths.push(path);
   }
-  if (request.descriptor !== undefined && request.descriptor !== null) {
+  if (request.files !== undefined && request.descriptor != null) {
     return {
       ok: false,
-      error: "descriptor と targetFiles は同時に指定できません",
+      error: "descriptor と files は同時に指定できません",
     };
   }
   return { ok: true, images: imageResult.images, targetFiles: paths };
@@ -2011,7 +2000,7 @@ async function runEditFlow(
   const extras = parseEditExtras(request);
   if (!extras.ok) return { status: 400, body: { error: extras.error } };
   const images = extras.images;
-  if (extras.targetFiles) {
+  if (extras.targetFiles && !request.descriptors && !rawDescriptor) {
     return runTargetFileFlow(
       root,
       epoch,
@@ -2024,12 +2013,22 @@ async function runEditFlow(
       hooks
     );
   }
-  if (request.descriptors) {
+  if (request.descriptors || (extras.targetFiles && rawDescriptor)) {
+    const pinned = resolveDirectTargets(root, extras.targetFiles ?? []);
+    if (!pinned.ok) return { status: pinned.status, body: { error: pinned.error } };
     hooks.onResolving?.();
-    const descriptors = request.descriptors.map(d => remapBeforeSource(root, normalizeDescriptor(d)));
+    const descriptors = (request.descriptors ?? [rawDescriptor!]).map(d => remapBeforeSource(root, normalizeDescriptor(d)));
     const resolutions: ResolveResult[] = [];
     const paths = new Map<string, string>();
     for (const descriptor of descriptors) {
+      // /src/... はルート相対のヒントとしても解釈する。拒否対象を層 B で置き換えない。
+      if (extras.targetFiles && descriptor.source?.fileName) {
+        const hints = sourceFileCandidates(root, descriptor.source.fileName);
+        if (hints.some(f => existsSync(f) || isProtectedPath(root, f) ||
+              (!isWithinPath(root, f) && hints.length === 1)) &&
+            !hints.some(f => existsSync(f) && inRoot(root, f) && !isProtectedPath(root, f)))
+          return { status: 403, body: { error: PROTECTED_PATH_ERROR } };
+      }
       const result = await resolveSource(root, descriptor, {
         llm: { provider, model }, signal: hooks.signal,
       });
@@ -2045,6 +2044,12 @@ async function runEditFlow(
       const key = realpathOrNearest(result.file) ?? result.file;
       if (!paths.has(key)) paths.set(key, rel);
     }
+    for (const { abs, rel } of pinned.targets) {
+      const key = realpathOrNearest(abs) ?? abs;
+      if (!paths.has(key)) paths.set(key, rel);
+    }
+    if (paths.size > TARGET_FILES_MAX)
+      return { status: 400, body: { error: "編集対象は合計 5 ファイルまでです" } };
     const uncertain = resolutions.filter(r => !r.file || r.confidence === "low");
     if (uncertain.length) return {
       status: 200,
@@ -2064,7 +2069,7 @@ async function runEditFlow(
       root, epoch, [...paths.values()], instruction, images, provider, chosenModel,
       previousProposalId, hooks, {
         confidence: resolutions.some(r => r.confidence === "medium") ? "medium" : "high",
-        context: promptReference("選択された複数の要素", context),
+        context: promptReference(descriptors.length > 1 ? "選択された複数の要素" : "選択された要素", context),
       }
     );
     return { ...response, body: { ...response.body, resolutions } };
@@ -2191,6 +2196,7 @@ async function runTargetFileFlow(
   const confidence = selection?.confidence ?? "high";
   hooks.onGenerating?.(targets.map((t) => t.rel).join(", "));
   const options = {
+    previousProposalId,
     selectionContext: selection?.context,
     onProgress: hooks.onProgress,
     provider,
@@ -2208,7 +2214,7 @@ async function runTargetFileFlow(
           DIRECT_DESCRIPTOR,
           instruction,
           confidence,
-          { ...options, previousProposalId, direct: true }
+          { ...options, direct: true }
         )
       : await buildMultiFileProposal(root, targets, instruction, confidence, options);
   return finalizeProposalResult(root, epoch, result);
@@ -2300,6 +2306,7 @@ api.post("/edit/stream", async (c) => {
 });
 
 type ProposalSuccess = {
+  sentContext?: SentContext;
   validation: OutputValidationResult;
   usage?: GenerationUsage;
   ok: true;
@@ -2327,6 +2334,7 @@ type ProposalFailure = {
 };
 
 interface GenerationOptions {
+  previousProposalId?: string;
   selectionContext?: string;
   provider: LlmProviderId;
   model: string;
@@ -2372,7 +2380,6 @@ async function buildProposalForFile(
   instruction: string,
   confidence: Confidence,
   options: GenerationOptions & {
-    previousProposalId?: string;
     direct?: boolean;
   }
 ): Promise<ProposalResult> {
@@ -2416,7 +2423,7 @@ async function buildProposalForFile(
     : undefined;
   if (
     hasPreviousProposalId &&
-    (!previous || resolve(previous.file) !== resolve(file))
+    (!previous || previous.files || resolve(previous.file) !== resolve(file))
   ) {
     return {
       ok: false,
@@ -2435,18 +2442,42 @@ async function buildProposalForFile(
       originalBytes.equals(previous.originalBytes)
   );
   const promptContent = previous && isRefinement ? previous.proposed : original;
-  const prompt = buildEditPrompt(
-    relFile,
-    promptContent,
-    descriptor,
-    line,
-    instruction,
-    isRefinement,
-    { direct: options.direct, selectionContext: options.selectionContext, imageCount: options.images?.length ?? 0 }
-  );
-  let raw: string;
+  const { promptAppendix, sentContext } = collectEditContext(root, [relFile]);
+  sentContext.imageCount = options.images?.length ?? 0;
+  sentContext.patchMode = canPatch(original, promptContent);
+  const generate = (patch: boolean) => generateEdit(buildEditPrompt(
+    relFile, promptContent, descriptor, line, instruction, isRefinement, {
+      direct: options.direct, patch, imageCount: sentContext.imageCount,
+      selectionContext: (options.selectionContext ?? "") + promptAppendix,
+    }
+  ), options, info => {
+    const prior = usage;
+    usage = { ...info };
+    if (!prior) return;
+    usage.durationMs += prior.durationMs;
+    if (prior.inputTokens !== undefined) usage.inputTokens = prior.inputTokens + (info.inputTokens ?? 0);
+    if (prior.outputTokens !== undefined) usage.outputTokens = prior.outputTokens + (info.outputTokens ?? 0);
+  });
+  let edited: string | undefined;
   try {
-    raw = await generateEdit(prompt, options, info => { usage = info; });
+    if (sentContext.patchMode) {
+      const raw = await generate(true);
+      try {
+        edited = applySearchReplacePatches(promptContent, raw);
+      } catch { /* 不正なパッチだけを全文生成で再試行する */ }
+      if (edited !== undefined && validateEditOutput(relFile, original, edited).blocking)
+        edited = undefined;
+    }
+    if (edited === undefined) {
+      if (options.projectEpoch !== undefined && !isCurrentProject(root, options.projectEpoch))
+        return { file, relFile, line, confidence, ...editFailure("PROJECT_CHANGED", PROJECT_SWITCHED_ERROR) };
+      sentContext.patchMode = false;
+      options.signal?.throwIfAborted();
+      const raw = await generate(false);
+      edited = restoreTrailingNewline(
+        original, restoreDominantCrLf(original, withBom(stripCodeFence(raw), false))
+      );
+    }
   } catch (e) {
     if (e instanceof TruncatedError) {
       return {
@@ -2463,10 +2494,6 @@ async function buildProposalForFile(
     }
     throw e;
   }
-  const edited = restoreTrailingNewline(
-    original,
-    restoreDominantCrLf(original, withBom(stripCodeFence(raw), false))
-  );
 
   // diff に現れない変更(CR / LF だけの差など、createUnifiedDiff が "" を返すもの)は
   // 表示されないまま書き換わらないよう「変更なし」として扱う
@@ -2499,7 +2526,7 @@ async function buildProposalForFile(
   }
   const target = { file, realFile, relFile, originalBytes, original, proposed: edited, hadBom: decoded.hadBom };
   return storeFileProposal(root, [target], new Map([[relFile, diff]]), {
-    instruction, confidence, usage, line, multi: false,
+    instruction, confidence, usage, line, multi: false, sentContext,
   });
 }
 
@@ -2607,6 +2634,17 @@ async function buildMultiFileProposal(
     error,
   });
 
+  pruneProposals();
+  const previous = options.previousProposalId === undefined
+    ? undefined : proposalStore.get(options.previousProposalId);
+  const priorFiles = previous ? previous.files ?? [previous] : [];
+  const expired = () => fail("前回の提案が期限切れか、対象ファイルが変更されました。", undefined, "PROPOSAL_EXPIRED");
+  if (options.previousProposalId !== undefined) {
+    // 前回の提案には変更されたファイルだけが保存されている。
+    const targetPaths = new Set(targets.map(t => resolve(t.abs)));
+    if (!priorFiles.length || priorFiles.some(f => !targetPaths.has(resolve(f.file)))) return expired();
+  }
+  const working = new Map(priorFiles.map(f => [resolve(f.file), f]));
   const sources: Array<{
     abs: string;
     rel: string;
@@ -2629,6 +2667,8 @@ async function buildMultiFileProposal(
       }
       throw e;
     }
+    const prior = working.get(resolve(target.abs));
+    if (prior && (prior.realFile !== realFile || !originalBytes.equals(prior.originalBytes))) return expired();
     const decoded = decodeEditableUtf8(originalBytes);
     if (!decoded.ok) return fail(`${target.rel}: ${decoded.error}`);
     if (MULTI_FILE_MARKER.test(decoded.text)) {
@@ -2646,11 +2686,14 @@ async function buildMultiFileProposal(
     });
   }
 
+  const { promptAppendix, sentContext } = collectEditContext(root, sources.map(f => f.rel));
+  sentContext.imageCount = options.images?.length ?? 0;
   const prompt = buildMultiFileEditPrompt(
-    sources.map((f) => ({ rel: f.rel, content: f.original })),
+    sources.map((f) => ({ rel: f.rel, content: working.get(resolve(f.abs))?.proposed ?? f.original })),
     instruction,
-    options.images?.length ?? 0,
-    options.selectionContext
+    sentContext.imageCount,
+    (options.selectionContext ?? "") + promptAppendix,
+    Boolean(previous)
   );
   let raw: string;
   try {
@@ -2691,7 +2734,7 @@ async function buildMultiFileProposal(
   const files: ProposalFile[] = [];
   const diffByRel = new Map<string, string>();
   for (const source of sources) {
-    const edited = edits.get(source.rel);
+    const edited = edits.get(source.rel) ?? working.get(resolve(source.abs))?.proposed;
     if (edited === undefined || edited === source.original) continue;
     const diff = createUnifiedDiff(source.original, edited, source.rel);
     if (diff === "") continue;
@@ -2716,7 +2759,7 @@ async function buildMultiFileProposal(
   ) {
     return fail(PROJECT_SWITCHED_ERROR, undefined, "PROJECT_CHANGED");
   }
-  return storeFileProposal(root, files, diffByRel, { instruction, confidence, usage, multi: true });
+  return storeFileProposal(root, files, diffByRel, { instruction, confidence, usage, multi: true, sentContext });
 }
 
 /** 生成・派生で検証とストア容量制限を共有。元のバイト列・実体パスは再取得しない。 */
@@ -2724,7 +2767,7 @@ function storeFileProposal(
   expectedRoot: string,
   files: ProposalFile[],
   diffByRel: Map<string, string>,
-  options: Pick<ProposalEntry, "instruction" | "confidence" | "usage" | "line"> & { multi: boolean }
+  options: Pick<ProposalEntry, "instruction" | "confidence" | "usage" | "line"> & { multi: boolean; sentContext?: SentContext }
 ): ProposalResult {
   const { instruction, confidence, usage, multi, line } = options;
   const fileDiffs = files.map((f) => ({
@@ -2738,6 +2781,7 @@ function storeFileProposal(
     validateEditOutput(f.relFile, f.original, f.proposed).issues
   ));
   const entry: ProposalEntry = {
+    sentContext: options.sentContext,
     expectedRoot,
     validation,
     usage,
@@ -2770,6 +2814,7 @@ function storeFileProposal(
   return {
     ok: true,
     proposalId,
+    sentContext: options.sentContext,
     validation,
     usage,
     file: first.file,
@@ -3097,6 +3142,7 @@ api.post("/edit/derive", async (c) => {
   }
   if (!files.length) return c.json({ error: "変更が選択されていません" }, 400);
   const result = storeFileProposal(parent.expectedRoot, files, diffs, {
+    sentContext: parent.sentContext,
     instruction: parent.instruction, confidence: parent.confidence, multi: !!parent.files, line: parent.line,
   });
   if (!result.ok) return c.json(result, result.status ?? 400);
@@ -3180,7 +3226,7 @@ api.post("/edit/apply", async (c) => {
             const summary = `${relFiles.length} ファイルを適用しました（${relFiles.join(", ")}）。`;
             proposalStore.delete(proposalId);
             redoStack.splice(0);
-            pushUndo({
+            const change: UndoEntry = {
               file: p.file,
               relFile: p.relFile,
               realFile: p.realFile,
@@ -3194,8 +3240,9 @@ api.post("/edit/apply", async (c) => {
                 previousContent: f.originalBytes.toString("utf8"),
                 appliedContent: withBom(f.proposed, f.hadBom),
               })),
-            });
-            pushHistory({
+            };
+            pushUndo(change);
+            pushHistory(root, change, {
               id: randomUUID(),
               relFile: describeFiles(relFiles),
               relFiles,
@@ -3260,15 +3307,16 @@ api.post("/edit/apply", async (c) => {
         // 同期区間内なので順序は挙動に影響しない。バイト上限判定で適用済み提案・破棄予定の redo を計上しない。
         proposalStore.delete(proposalId);
         redoStack.splice(0);
-        pushUndo({
+        const change: UndoEntry = {
           file: p.file,
           relFile: p.relFile,
           realFile: p.realFile,
           previousContent: before,
           appliedContent,
           proposalId,
-        });
-        pushHistory({
+        };
+        pushUndo(change);
+        pushHistory(root, change, {
           id: randomUUID(),
           relFile: p.relFile,
           summary: `${p.relFile} を適用しました。`,
@@ -3385,7 +3433,7 @@ api.post("/edit/undo", async (c) => {
             const relFiles = files.map((f) => f.relFile);
             undoStack.pop();
             pushRedo(entry);
-            pushHistory({
+            pushHistory(root, entry, {
               id: randomUUID(),
               relFile: describeFiles(relFiles),
               relFiles,
@@ -3448,7 +3496,7 @@ api.post("/edit/undo", async (c) => {
         }
         undoStack.pop();
         pushRedo(entry);
-        pushHistory({
+        pushHistory(root, entry, {
           id: randomUUID(),
           relFile: entry.relFile,
           appliedAt: new Date().toISOString(),
@@ -3537,7 +3585,7 @@ api.post("/edit/redo", async (c) => {
             const relFiles = files.map((f) => f.relFile);
             redoStack.pop();
             pushUndo(entry);
-            pushHistory({
+            pushHistory(root, entry, {
               id: randomUUID(),
               relFile: describeFiles(relFiles),
               relFiles,
@@ -3600,7 +3648,7 @@ api.post("/edit/redo", async (c) => {
         }
         redoStack.pop();
         pushUndo(entry);
-        pushHistory({
+        pushHistory(root, entry, {
           id: randomUUID(),
           relFile: entry.relFile,
           appliedAt: new Date().toISOString(),
@@ -3626,7 +3674,24 @@ api.post("/edit/redo", async (c) => {
 /** 編集履歴を新しい順で返す。 */
 api.get("/edit/history", (c) => {
   ensureStoresForCurrentRoot();
-  return c.json({ history: [...historyLog].reverse() });
+  const root = getRoot();
+  const merged = new Map([...historyLog].reverse().map(e => [e.id, { ...e }]));
+  for (const e of root ? readHistory(root) : []) {
+    const current = merged.get(e.id);
+    if (!current) merged.set(e.id, { ...e, persisted: true });
+    else current.diff ??= e.diff;
+  }
+  const history = [...merged.values()].sort((a,b) => b.appliedAt.localeCompare(a.appliedAt));
+  return c.json({ history });
+});
+
+api.get("/edit/context", c => {
+  const root = getRoot();
+  const mismatch = checkExpectedRoot(root, c.req.query("expectedRoot"));
+  if (mismatch) return c.json(editFailure("PROJECT_CHANGED", mismatch.error), 409);
+  if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
+  const { conventions, attachedTokens } = collectEditContext(root, []).sentContext;
+  return c.json({ conventions, attachedTokens });
 });
 
 function codeFenceFor(content: string): string {
@@ -3658,7 +3723,7 @@ function buildEditPrompt(
   line: number | undefined,
   instruction: string,
   isRefinement = false,
-  extra: { direct?: boolean; imageCount?: number; selectionContext?: string } = {}
+  extra: { patch?: boolean; direct?: boolean; imageCount?: number; selectionContext?: string } = {}
 ): string {
   const fence = codeFenceFor(content);
   const fenceNote =
@@ -3678,7 +3743,7 @@ ${line ? `# 対象付近の行: ${line}` : ""}
 - classes: ${d.classes.join(" ") || "(なし)"}
 - text: ${d.textSnippet || "(なし)"}`;
   return `あなたは熟練のフロントエンド開発者です。${intro}
-対象ファイルを編集し、**ファイル全体を1つのコードブロックで** 返してください。説明文は不要です。
+${extra.patch ? patchInstructions : "対象ファイルを編集し、**ファイル全体を1つのコードブロックで** 返してください。説明文は不要です。"}
 
 ${target}${extra.selectionContext ?? ""}${d.styles ? promptReference("計算済みスタイル", d.styles) : ""}
 
@@ -3688,7 +3753,7 @@ ${imageNote(extra.imageCount ?? 0)}
 # 制約
 - 指示に関係する最小限の変更に留め、それ以外の挙動・整形を変えない。
 - 既存のコードスタイル/インデント/フレームワーク作法に合わせる。
-- ファイル全体を完全な形で返す(省略やプレースホルダ禁止)。${fenceNote}
+${extra.patch ? "" : "- ファイル全体を完全な形で返す(省略やプレースホルダ禁止)。" + fenceNote}
 
 # ${
     isRefinement
@@ -3705,7 +3770,8 @@ function buildMultiFileEditPrompt(
   files: Array<{ rel: string; content: string }>,
   instruction: string,
   imageCount: number,
-  selectionContext = ""
+  selectionContext = "",
+  isRefinement = false
 ): string {
   const blocks = files
     .map(
@@ -3730,7 +3796,7 @@ ${imageNote(imageCount)}
 - 変更するファイルは全体を完全な形で返す(省略やプレースホルダ禁止)。
 - 対象ファイル以外のパスは出力しない。
 
-# 対象ファイル(${files.length} 件)
+# ${isRefinement ? "前回の作業版" : "対象ファイル"}(${files.length} 件)
 ${blocks}`;
 }
 
@@ -4065,9 +4131,119 @@ api.get("/git/status", async (c) => {
   }
 });
 
+// GitPanel の表示上限 200 件がすべて rename の場合、新旧 2 パスずつ必要。
+const MAX_SELECTED_GIT_PATHS = 200 * 2;
+
+// Windows のコマンドライン長上限に余裕を持たせる。各パスは検証済みで最大 4096 文字。
+function* gitPathChunks(paths: Iterable<string>) {
+  let chunk: string[] = [];
+  let length = 0;
+  for (const path of paths) {
+    if (length + path.length + 1 > 8000) {
+      yield chunk;
+      chunk = [];
+      length = 0;
+    }
+    chunk.push(path);
+    length += path.length + 1;
+  }
+  if (chunk.length) yield chunk;
+}
+
+async function hasSelectedStagedChanges(root: string, paths: ReadonlySet<string>) {
+  for (const chunk of gitPathChunks(paths)) {
+    if (await hasStagedGitChanges(root, ["--", ...chunk], true)) return true;
+  }
+  return false;
+}
+
+// add / commit は分割せず、選択パスを一度に標準入力で渡す。
+async function runGitWrite(root: string, args: string[], paths?: ReadonlySet<string>) {
+  if (paths?.size === 0)
+    throw new GitRequestError(409, "NO_CHANGES", "コミットする変更がありません");
+  const command = paths
+    ? ["--literal-pathspecs", ...args, "--pathspec-from-file=-", "--pathspec-file-nul"]
+    : args;
+  await runGitWithInput(root, command, paths);
+}
+
+async function runGitWithInput(root: string, command: string[], paths?: ReadonlySet<string>) {
+  const result = pExecFile("git", command, {
+    cwd: root,
+    env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
+    timeout: GIT_OPERATION_TIMEOUT_MS,
+    windowsHide: true,
+    maxBuffer: __limits.gitMaxBuffer,
+  });
+  let inputError: Error | undefined;
+  if (paths) {
+    const stdin = result.child.stdin!;
+    stdin.on("error", error => { inputError = error; });
+    stdin.end([...paths].join("\0") + "\0");
+  }
+  await result;
+  if (inputError) throw inputError;
+}
+
+async function hasIgnoredGitFiles(root: string, paths: ReadonlySet<string>) {
+  if (!paths.size) return false;
+  try {
+    // 先頭の ":" が pathspec magic として解釈されないようにする。
+    const literalPaths = new Set([...paths].map(p => "./" + p));
+    await runGitWithInput(root, ["check-ignore", "-z", "--stdin"], literalPaths);
+    return true; // 1 件以上一致
+  } catch (e) {
+    if ((e as { code?: unknown }).code === 1) return false;
+    throw e;
+  }
+}
+
+async function selectedGitFiles(root: string, files: unknown) {
+  if (!Array.isArray(files) || !files.length || files.length > MAX_SELECTED_GIT_PATHS)
+    throw new GitRequestError(400, "INVALID_FILES", `files は 1〜${MAX_SELECTED_GIT_PATHS} 件の配列で指定してください。`);
+  const paths = new Set<string>();
+  const toStage = new Set<string>();
+  for (const file of files) {
+    validateGitFile(file);
+    if (file.split(/[\\/]/).includes(".."))
+      throw new GitRequestError(403, "OUT_OF_ROOT", "親ディレクトリは指定できません。");
+    if (!file.trim()) throw new GitRequestError(400, "INVALID_FILE", "ファイル名を指定してください。");
+    const { rel, stat } = gitTarget(root, file);
+    if (stat && !stat.isFile()) throw new GitRequestError(400, "NOT_REGULAR_FILE", NOT_REGULAR_FILE_ERROR);
+    paths.add(rel);
+    if (stat) toStage.add(rel);
+  }
+  // 削除済みディレクトリにも pathspec は一致するため、index と HEAD の両方で確認。
+  // index にしかないパス (AD / RD の移動先) は add 後に消えるため commit から除く。
+  const commitPaths = new Set(toStage);
+  // リネーム元が再作成された場合も含め、実在して index にないパスだけを確認する。
+  const untracked = new Set(toStage);
+  const head = await gitHead(root);
+  for (const chunk of gitPathChunks(paths)) {
+    const args = ["--", ...chunk];
+    const index = (await gitBytes(root, "ls-files", "-z", ...args)).toString().split("\0");
+    const tree = head ? (await gitBytes(root, "ls-tree", "-r", "-z", "--name-only", head, ...args)).toString().split("\0") : [];
+    if ([...index, ...tree].some(name => name && !paths.has(name)))
+      throw new GitRequestError(400, "NOT_REGULAR_FILE", NOT_REGULAR_FILE_ERROR);
+    for (const name of index) {
+      if (!name) continue;
+      toStage.add(name);
+      untracked.delete(name);
+    }
+    for (const name of tree) if (name) commitPaths.add(name);
+  }
+  for (const rel of paths) {
+    if (!toStage.has(rel) && !commitPaths.has(rel))
+      throw new GitRequestError(409, "NO_CHANGES", "コミットする変更がありません");
+  }
+  if (await hasIgnoredGitFiles(root, untracked))
+    throw new GitRequestError(409, "IGNORED_FILE", ".gitignore 対象のファイルが含まれるため部分コミットできません。全変更コミットを利用してください。");
+  return { paths, toStage, commitPaths };
+}
+
 api.post("/git/commit", async (c) => {
   const entryRoot = getRoot();
-  const body = await readJsonBody<{ message: string; expectedRoot?: unknown }>(c);
+  const body = await readJsonBody<{ message: string; expectedRoot?: unknown; files?: unknown }>(c);
   if (body instanceof Response) return body;
   const parsedExpectedRoot = parseExpectedRoot(body.expectedRoot);
   if (!parsedExpectedRoot.ok) {
@@ -4090,10 +4266,12 @@ api.post("/git/commit", async (c) => {
     if (mismatch) return c.json({ error: mismatch.error }, 409);
     if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
     try {
-      const pathspec = await gitPathspec(root);
+      const selected = body.files !== undefined ? await selectedGitFiles(root, body.files) : undefined;
+      const pathspec = selected ? [] : await gitPathspec(root);
       // サブディレクトリから pathspec 付きでコミットするとマージ等を完了できず、範囲外の
       // 解決結果も扱えないため、git add の前に止める(副作用なし)。
-      if (pathspec.length > 0 && (await gitOperationInProgress(root))) {
+      if ((selected || pathspec.length > 0) && (await gitOperationInProgress(root))) {
+        if (selected) return c.json({ error: "マージなどの Git 操作中は部分コミットできません。" }, 409);
         return c.json(
           {
             error:
@@ -4102,31 +4280,24 @@ api.post("/git/commit", async (c) => {
           409
         );
       }
-      await pExecFile("git", ["add", "-A", ...pathspec], {
-        cwd: root,
-        env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
-        timeout: GIT_OPERATION_TIMEOUT_MS,
-        windowsHide: true,
-      });
-      if (!(await hasStagedGitChanges(root, pathspec))) {
-        // マージ結果が HEAD と同じ場合も、リポジトリ直下ならマージを完了できる。
-        const isRootMerge =
-          pathspec.length === 0 && (await gitOperationInProgress(root, ["MERGE_HEAD"]));
-        if (!isRootMerge) return c.json({ error: "コミットする変更がありません" }, 409);
-      }
-      await pExecFile(
-        "git",
-        ["commit", "--no-gpg-sign", "-m", commitMessage.message, ...pathspec],
-        {
-          cwd: root,
-          env: buildChildEnv({ GIT_TERMINAL_PROMPT: "0" }),
-          timeout: GIT_OPERATION_TIMEOUT_MS,
-          windowsHide: true,
+      if (selected) {
+        if (selected.toStage.size) await runGitWrite(root, ["add"], selected.toStage);
+        // 空の commitPaths では diff も commit も実行しない。
+        if (!(await hasSelectedStagedChanges(root, selected.commitPaths)))
+          return c.json({ error: "コミットする変更がありません" }, 409);
+      } else {
+        await runGitWrite(root, ["add", "-A", ...pathspec]);
+        if (!(await hasStagedGitChanges(root, pathspec))) {
+          // マージ結果が HEAD と同じ場合も、リポジトリ直下ならマージを完了できる。
+          const isRootMerge =
+            pathspec.length === 0 && (await gitOperationInProgress(root, ["MERGE_HEAD"]));
+          if (!isRootMerge) return c.json({ error: "コミットする変更がありません" }, 409);
         }
-      );
+      }
+      await runGitWrite(root, ["commit", "--no-gpg-sign", "-m", commitMessage.message, ...pathspec], selected?.commitPaths);
       return c.json({ ok: true });
     } catch (e) {
-      return serverError(c, e);
+      return e instanceof GitRequestError ? gitError(c, e) : serverError(c, e);
     }
   });
 });

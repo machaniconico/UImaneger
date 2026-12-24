@@ -154,7 +154,19 @@ export interface ResolveResult {
 }
 
 /** /api/edit が返す提案 (適用はまだ) */
+export interface EditContextPreview {
+  conventions: string[];
+  attachedTokens: string[];
+}
+
+export interface SentContext extends EditContextPreview {
+  targetFiles: string[];
+  imageCount: number;
+  patchMode?: boolean;
+}
+
 export interface EditProposal {
+  sentContext?: SentContext;
   partial?: boolean;
   resolutions?: ResolveResult[];
   evidence?: ResolutionEvidence[];
@@ -178,6 +190,8 @@ export interface EditProposal {
 }
 
 export interface HistoryEntry {
+  diff?: string;
+  persisted?: boolean;
   id: string;
   relFile: string;
   summary?: string;

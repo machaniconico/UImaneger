@@ -17,6 +17,8 @@ vi.mock("../lib/api", () => ({
   api: {
     gitStatus: vi.fn(),
     gitCommit: vi.fn(),
+    editHistory: vi.fn(),
+    gitDiff: vi.fn(),
   },
   getErrorMessage: (error: unknown) =>
     error instanceof Error && error.message ? error.message : String(error),
@@ -161,5 +163,55 @@ describe("GitPanel", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("git が失敗しました");
+  });
+});
+
+describe("Phase 4c 部分コミット", () => {
+  const entries = ["a.ts", "b.ts", ".env"].map(path => ({ path, code: " M", protected: path === ".env" }));
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.gitStatus).mockResolvedValue({ changes: [], entries });
+    vi.mocked(api.gitCommit).mockResolvedValue({ ok: true });
+  });
+  afterEach(cleanup);
+
+  it("保護ファイルを除いて選択し、成功時にチェックを解除する", async () => {
+    render(<GitPanel info={info} />);
+    await screen.findByText("全選択");
+    expect(screen.getAllByRole("checkbox")).toHaveLength(2);
+    expect(screen.getAllByRole("link")).toHaveLength(2);
+    expect(screen.getByTitle("a.ts を IDE で開く").getAttribute("href")).toBe("vscode://file/demo/a.ts");
+    fireEvent.click(screen.getByText("全選択"));
+    expect(screen.getByText("選択した 2 件をコミット")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("a.ts をコミット対象に選択"));
+    fireEvent.change(screen.getByLabelText("Commit message"), { target: { value: "edit" } });
+    fireEvent.click(screen.getByText("選択した 1 件をコミット"));
+    await screen.findByText("コミットしました");
+    expect(api.gitCommit).toHaveBeenCalledWith("edit", "/demo", ["b.ts"]);
+    expect(screen.getByLabelText("b.ts をコミット対象に選択")).toHaveProperty("checked", false);
+  });
+
+  it("更新で消えたファイルとプロジェクト切替前の選択を破棄する", async () => {
+    const { rerender } = render(<GitPanel info={info} />);
+    fireEvent.click(await screen.findByText("全選択"));
+    vi.mocked(api.gitStatus).mockResolvedValueOnce({ changes: [], entries: entries.slice(1) });
+    fireEvent.click(screen.getByText("更新"));
+    await screen.findByText("選択した 1 件をコミット");
+    rerender(<GitPanel info={{ ...info, root: "/new" }} />);
+    expect(await screen.findByLabelText("b.ts をコミット対象に選択")).toHaveProperty("checked", false);
+  });
+
+  it("適用履歴の重複を除いた最新3件を下書きにし、履歴が空なら元の文を残す", async () => {
+    vi.mocked(api.editHistory).mockResolvedValueOnce({ history:
+      ["無視", "A", "B\n変更", "A", "C", "D"].map((instruction, i) => ({
+        id: String(i), relFile: "a.ts", appliedAt: "", kind: i ? "apply" : "undo", instruction,
+      })) }).mockResolvedValueOnce({ history: [] });
+    render(<GitPanel info={info} />);
+    await screen.findByText("全選択");
+    fireEvent.click(screen.getByText("履歴から下書き"));
+    await screen.findByDisplayValue("A / B 変更 / C");
+    fireEvent.click(screen.getByText("履歴から下書き"));
+    await screen.findByText("下書きに使える適用履歴がありません");
+    expect(screen.getByLabelText("Commit message")).toHaveProperty("value", "A / B 変更 / C");
   });
 });

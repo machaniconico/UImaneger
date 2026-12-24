@@ -481,6 +481,7 @@ describe("2-B ファイル直接指定 (単一ファイル)", () => {
     expect(res.status).toBe(200);
     expect(body).toEqual({
       ok: true,
+      sentContext: { targetFiles: ["src/App.tsx"], attachedTokens: [], conventions: [], imageCount: 0, patchMode: false },
       validation: { ok: true, blocking: false, issues: [] },
       proposalId: expect.any(String),
       file: fileA,
@@ -623,7 +624,7 @@ describe("2-B ファイル直接指定 (単一ファイル)", () => {
     ["存在しない", { targetFiles: ["src/nope.tsx"] }, 404, /存在しません/],
     ["ディレクトリ", { targetFiles: ["src"] }, 400, /通常ファイル/],
     ["重複", { targetFiles: ["src/App.tsx", "./src/App.tsx"] }, 400, /重複/],
-    ["descriptor との併用", { targetFiles: ["src/App.tsx"], descriptor: descriptorFor("x") }, 400, /同時/],
+    ["files との併用", { targetFiles: ["src/App.tsx"], files: ["src/App.tsx"] }, 400, /同時/],
   ];
 
   it.each(rejected)("/edit は不正な targetFiles(%s)を拒否し生成を呼ばない", async (_name, extra, status, message) => {

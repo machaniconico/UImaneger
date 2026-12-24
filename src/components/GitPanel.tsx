@@ -1,3 +1,4 @@
+import { IdeLink } from "./IdeLink.tsx";
 import { useEffect, useRef, useState } from "react";
 import { api, getErrorMessage, type GitStatusResp } from "../lib/api.ts";
 import type { GitDiff, GitEntry, ProjectInfo } from "../lib/types.ts";
@@ -9,6 +10,12 @@ interface Props {
   info: ProjectInfo | null;
   projectBusy?: boolean;
   onBeforeResynced?: (info: ProjectInfo) => void;
+}
+
+const MAX_FILES = 200;
+
+function selectablePaths(entries: GitEntry[] = []) {
+  return entries.slice(0, MAX_FILES).filter(entry => !entry.protected).map(entry => entry.path);
 }
 
 function DiffContent({ data, busy }: { data: GitDiff; busy: boolean }) {
@@ -36,9 +43,10 @@ function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBe
   const root = info?.root ?? "";
   const available = Boolean(root && info?.gitMode !== "none");
   const [status, setStatus] = useState<GitStatusResp>({ changes: [] });
+  const [checked, setChecked] = useState<string[]>([]);
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
-  const [operation, setOperation] = useState<"commit" | "discard" | "resync" | null>(null);
+  const [operation, setOperation] = useState<"draft" | "commit" | "discard" | "resync" | null>(null);
   const [committed, setCommitted] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -59,6 +67,7 @@ function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBe
       path: line.slice(3),
       protected: true,
     }));
+  const selectable = selectablePaths(entries);
   useEffect(() => onCountChange?.(entries.length), [entries.length, onCountChange]);
   const busy = Boolean(projectBusy || loading || operation);
   // 差分取得中も別ファイルの選択は許可し、古い応答は diffId で破棄する。
@@ -82,7 +91,11 @@ function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBe
     if (!preserveNotice) setNotice("");
     try {
       const result = await api.gitStatus();
-      if (id === requestId.current) setStatus(result);
+      if (id === requestId.current) {
+        setStatus(result);
+        const remaining = new Set(selectablePaths(result.entries));
+        setChecked(paths => paths.filter(path => remaining.has(path)));
+      }
     } catch (e) {
       if (id === requestId.current) setError(getErrorMessage(e));
     } finally {
@@ -154,10 +167,38 @@ function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBe
     setError("");
     setNotice("");
     try {
-      if (action === "commit") {
-        await api.gitCommit(message.trim(), root);
+      if (action === "draft") {
+        const { history } = await api.editHistory();
+        if (gen !== projectGen.current) return;
+        // /edit/history は新しい順。入力欄に合わせて改行を畳む。
+        const instructions = new Set<string>();
+        for (const entry of history) {
+          const text = entry.instruction?.trim().replace(/\s+/g, " ");
+          if (entry.kind === "apply" && text) instructions.add(text);
+          if (instructions.size === 3) break;
+        }
+        if (instructions.size) {
+          setMessage([...instructions].join(" / ").slice(0, 500).replace(/[\uD800-\uDBFF]$/, ""));
+        } else setNotice("下書きに使える適用履歴がありません");
+      } else if (action === "commit") {
+        if (checked.length) {
+          const selectedSet = new Set(checked);
+          const entryPaths = new Set(entries.map(entry => entry.path));
+          const files = new Set(selectedSet);
+          for (const entry of entries) {
+            if (selectedSet.has(entry.path) && entry.origPath && entry.code.includes("R") && !entry.code.includes("C")) {
+              if (entryPaths.has(entry.origPath) && !selectedSet.has(entry.origPath)) {
+                setError(`リネーム元に別の変更があります。${entry.path} をコミットするには ${entry.origPath} も選択してください。`);
+                return;
+              }
+              files.add(entry.origPath);
+            }
+          }
+          await api.gitCommit(message.trim(), root, [...files]);
+        } else await api.gitCommit(message.trim(), root);
         if (gen !== projectGen.current) return;
         closeDiff();
+        setChecked([]);
         setMessage("");
         setCommitted(true);
         setNotice("コミットしました");
@@ -232,9 +273,18 @@ function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBe
               </p>
             )}
             {!loading && !error && !entries.length && <p>変更なし</p>}
+            {selectable.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1 text-[11px] text-neutral-400">
+                <button className="h-6 rounded px-2 hover:bg-raised" disabled={blocked || checked.length === selectable.length}
+                  onClick={() => setChecked(selectable)}>全選択</button>
+                <button className="h-6 rounded px-2 hover:bg-raised" disabled={blocked || !checked.length}
+                  onClick={() => setChecked([])}>選択解除</button>
+                <span className="ml-auto">{checked.length ? checked.length + " 件選択中" : "未選択時は全変更をコミット"}</span>
+              </div>
+            )}
             {entries.length > 0 && (
               <div className="max-h-48 overflow-auto rounded border border-neutral-800">
-                {entries.slice(0, 200).map((entry, i) => {
+                {entries.slice(0, MAX_FILES).map((entry, i) => {
                   const { code, path, origPath } = entry;
                   const reason = entry.protected
                     ? "保護対象のため差分表示と破棄はできません"
@@ -245,6 +295,13 @@ function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBe
                       key={path + i}
                       className="flex gap-1 border-b border-neutral-800 last:border-0"
                     >
+                      {!entry.protected && <label className="flex w-6 shrink-0 cursor-pointer justify-center">
+                        <input type="checkbox" className="w-4 accent-accent-400 focus-visible:outline-accent-400"
+                          aria-label={path + " をコミット対象に選択"} disabled={blocked}
+                          checked={checked.includes(path)}
+                          onChange={() => setChecked(paths => paths.includes(path)
+                            ? paths.filter(p => p !== path) : [...paths, path])} />
+                      </label>}
                       <button
                         type="button"
                         title={status.entries ? (reason ?? path) : path}
@@ -261,6 +318,7 @@ function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBe
                           {path}
                         </span>
                       </button>
+                      {!entry.protected && <IdeLink compact root={root} file={path} />}
                       <button
                         type="button"
                         disabled={writingDisabled || entry.protected}
@@ -282,7 +340,7 @@ function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBe
                 })}
               </div>
             )}
-            {entries.length > 200 && <p>他 {entries.length - 200} 件</p>}
+            {entries.length > MAX_FILES && <p>他 {entries.length - MAX_FILES} 件</p>}
             {pending && (
               <div
                 role="alertdialog"
@@ -324,6 +382,7 @@ function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBe
                   <span className="truncate font-mono" title={selected}>
                     {diff?.diff ? "HEAD との差分" : selected}
                   </span>
+                  <IdeLink compact root={root} file={selected} />
                   <button
                     type="button"
                     disabled={blocked}
@@ -350,9 +409,13 @@ function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBe
                 {operation === "resync" ? "最新化中…" : "編集前(HEAD)を最新化"}
               </button>
             )}
-            <label className="block text-neutral-400" htmlFor="git-message">
-              Commit message
-            </label>
+            <div className="flex items-center justify-between gap-1">
+              <label className="text-neutral-400" htmlFor="git-message">Commit message</label>
+              <button className="h-7 rounded px-2 text-accent-300 hover:bg-raised"
+                disabled={!entries.length || writingDisabled} onClick={() => run("draft")}>
+                {operation === "draft" ? "取得中…" : "履歴から下書き"}
+              </button>
+            </div>
             <input
               id="git-message"
               value={message}
@@ -366,7 +429,7 @@ function ProjectGitPanel({ active = true, onCountChange, info, projectBusy, onBe
               disabled={!canCommit}
               className="w-full rounded bg-neutral-700 py-2 font-medium text-neutral-100 enabled:hover:bg-neutral-600"
             >
-              {operation === "commit" ? "コミット中…" : "Commit"}
+              {operation === "commit" ? "コミット中…" : checked.length ? `選択した ${checked.length} 件をコミット` : "Commit"}
             </button>
           </>
         )}

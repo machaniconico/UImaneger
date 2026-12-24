@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { DiffView } from "./DiffView.tsx";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api } from "../lib/api.ts";
 import type { HistoryEntry } from "../lib/types.ts";
 
@@ -33,12 +34,15 @@ function formatTime(value: string) {
 }
 
 interface Props {
+  onReuseInstruction?: (instruction: string) => void;
   standalone?: boolean;
   /** 開いているプロジェクトの root。変わったら前の履歴を捨てて取得し直す */
   root?: string;
 }
 
-export function HistoryPanel({ root, standalone }: Props) {
+export function HistoryPanel({ root, standalone, onReuseInstruction }: Props) {
+  const diffId = useId();
+  const [expanded, setExpanded] = useState<string[]>([]);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [loading, setLoading] = useState(!!standalone);
   const [offline, setOffline] = useState(false);
@@ -72,6 +76,7 @@ export function HistoryPanel({ root, standalone }: Props) {
   useEffect(() => {
     if (mountedRoot.current === root) return;
     mountedRoot.current = root;
+    setExpanded([]);
     requestIdRef.current++;
     setHistory([]);
     setOffline(false);
@@ -95,7 +100,7 @@ export function HistoryPanel({ root, standalone }: Props) {
         <div className="text-neutral-400">まだ編集はありません</div>
       ) : (
         history.map((entry) => (
-          <div key={entry.id} className="flex items-start gap-1.5 rounded px-1 py-0.5 transition-colors duration-150 hover:bg-neutral-900">
+          <div key={entry.id} className="flex items-start gap-2 border-l border-neutral-700 px-2 py-1.5 transition-colors duration-150 hover:bg-neutral-900">
             <span
               role="img"
               aria-label={kindLabel[entry.kind]}
@@ -106,8 +111,12 @@ export function HistoryPanel({ root, standalone }: Props) {
             <div className="min-w-0 flex-1">
               <div className="flex items-baseline justify-between gap-2">
                 <span className="truncate text-neutral-300" title={entry.relFile}>
-                  {fileName(entry.relFile)}
+                  {fileName(entry.relFiles?.[0] ?? entry.relFile)}
                 </span>
+                {entry.relFiles && entry.relFiles.length > 1 &&
+                  <span className="shrink-0 text-neutral-400" title={entry.relFiles.join("\n")}>{entry.relFiles.length} ファイル</span>}
+                {entry.persisted && <span className="shrink-0 rounded bg-raised px-1.5 text-[11px] text-amber-300"
+                  title="過去セッションの履歴のため Undo 対象外">記録のみ</span>}
                 <time className="shrink-0 text-neutral-400" dateTime={entry.appliedAt}>
                   {formatTime(entry.appliedAt)}
                 </time>
@@ -115,6 +124,21 @@ export function HistoryPanel({ root, standalone }: Props) {
               {entry.summary && (
                 <div className="truncate text-neutral-400">{entry.summary}</div>
               )}
+              {entry.instruction && <p className="mt-1 whitespace-pre-wrap leading-relaxed text-neutral-200 [overflow-wrap:anywhere]">{entry.instruction}</p>}
+              <div className="flex flex-wrap gap-2 text-accent-300 [&_button]:h-7 [&_button]:rounded [&_button]:px-1 [&_button:hover]:bg-raised [&_button:focus-visible]:outline-accent-400">
+                {entry.instruction && onReuseInstruction &&
+                  <button onClick={() => onReuseInstruction(entry.instruction!)}>指示を再利用</button>}
+                {entry.diff && <button aria-expanded={expanded.includes(entry.id)}
+                  aria-controls={`${diffId}-${entry.id}`}
+                  onClick={() => setExpanded(ids => ids.includes(entry.id)
+                    ? ids.filter(id => id !== entry.id) : [...ids, entry.id])}>
+                  {expanded.includes(entry.id) ? "差分を隠す" : "差分を表示"}
+                </button>}
+              </div>
+              {entry.diff && <div id={`${diffId}-${entry.id}`} hidden={!expanded.includes(entry.id)}>
+                {expanded.includes(entry.id) && <DiffView readOnly diff={entry.diff} relFile={entry.relFile}
+                  projectRoot={entry.relFiles && entry.relFiles.length > 1 ? undefined : root} />}
+              </div>}
             </div>
           </div>
         ))
@@ -131,7 +155,7 @@ export function HistoryPanel({ root, standalone }: Props) {
         if (event.currentTarget.open) refresh();
       }}
     >
-      <summary className="cursor-pointer text-[10px] font-semibold uppercase tracking-wide text-neutral-400 transition-colors duration-150 hover:text-neutral-300">
+      <summary className="cursor-pointer text-[11px] font-semibold uppercase tracking-wide text-neutral-400 transition-colors duration-150 hover:text-neutral-300">
         編集履歴
       </summary>
       {list}

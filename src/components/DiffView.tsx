@@ -1,3 +1,4 @@
+import { IdeLink } from "./IdeLink.tsx";
 import type { EditSelection } from "../lib/api.ts";
 import { diffRows, hunkHeader } from "../lib/diff-rows.ts";
 import type { EditProposal } from "../lib/types.ts";
@@ -11,6 +12,7 @@ type Props = Pick<EditProposal, "validation" | "usage" | "evidence"> & {
   onDerive?: (next: EditSelection[]) => void;
   diff: string;
   relFile?: string;
+  projectRoot?: string;
   /** 複数ファイル提案。2 件以上ならファイルごとのタブで表示し、承認/却下は全ファイル一括。 */
   files?: Array<{ file: string; diff: string }>;
   confidence?: "high" | "medium" | "low";
@@ -75,6 +77,7 @@ export const DiffView = memo(function DiffView({
   onSelections,
   onDerive,
   relFile,
+  projectRoot,
   files,
   confidence,
   validation,
@@ -206,8 +209,9 @@ export const DiffView = memo(function DiffView({
           {isMulti ? `${sections.length} ファイルの変更` : relFile}
         </span>
         <div className="flex shrink-0 items-center gap-2">
+          <IdeLink root={projectRoot} file={sections[active].name} />
           {confidence && (
-            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ring-inset ${confColor[confidence]}`}>
+            <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${confColor[confidence]}`}>
               {confLabel[confidence]}
             </span>
           )}
@@ -294,7 +298,7 @@ export const DiffView = memo(function DiffView({
                   }`}
                 >
                   <span className="max-w-32 truncate font-mono">{fileBaseName(section.name)}</span>
-                  <span className="font-mono text-[10px] tabular-nums">
+                  <span className="font-mono text-[11px] tabular-nums">
                     <span className="text-green-400">+{added}</span>{" "}
                     <span className="text-red-400">-{removed}</span>
                   </span>

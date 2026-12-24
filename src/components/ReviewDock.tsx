@@ -1,3 +1,4 @@
+import { IdeLink } from "./IdeLink.tsx";
 import { useState, type ReactNode } from "react";
 import { ResizeHandle } from "./ResizeHandle.tsx";
 
@@ -5,11 +6,13 @@ interface Props {
   children: ReactNode;
   minimized: boolean;
   onMinimize: (value: boolean) => void;
+  projectRoot?: string;
+  relFile?: string;
   summary?: string;
   selecting?: boolean;
 }
 
-export function ReviewDock({ children, minimized, onMinimize, summary, selecting }: Props) {
+export function ReviewDock({ children, minimized, onMinimize, summary, projectRoot, relFile, selecting }: Props) {
   const [height, setHeight] = useState(340);
   const [large, setLarge] = useState(false);
   const button = "min-h-7 shrink-0 rounded px-2 text-neutral-300 hover:bg-raised hover:text-white";
@@ -24,6 +27,7 @@ export function ReviewDock({ children, minimized, onMinimize, summary, selecting
         <h2 className="shrink-0 font-semibold text-accent-300">変更レビュー</h2>
         {selecting && <span className="shrink-0 text-info">部分選択中</span>}
         <span className="flex-1 truncate" title={summary}>{summary}</span>
+        <IdeLink root={projectRoot} file={relFile} />
         {!minimized && <button className={button} onClick={() => setLarge(!large)}>{large ? "元の高さに戻す" : "拡大"}</button>}
         <button className={button} aria-expanded={!minimized} aria-controls="review-body"
           onClick={() => onMinimize(!minimized)}>{minimized ? "展開" : "最小化"}</button>

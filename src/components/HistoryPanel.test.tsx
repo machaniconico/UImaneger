@@ -134,4 +134,30 @@ describe("HistoryPanel", () => {
     expect(screen.getByRole("img", { name: "元に戻す" })).not.toBeNull();
     expect(screen.getByRole("img", { name: "やり直し" })).not.toBeNull();
   });
+
+  it("過去の複数ファイル履歴から指示全文を再利用し差分を読み取り専用で開閉する", async () => {
+    const instruction = "見出しを変更\n余白を調整";
+    const reuse = vi.fn();
+    vi.mocked(api.editHistory).mockResolvedValue({ history: [{
+      kind: "apply", id: "past", appliedAt: "2026-10-01T12:00:00Z", persisted: true,
+      instruction, relFile: "a.ts ほか1件", relFiles: ["a.ts", "b.ts"], diff: "@@ -1 +1 @@\n-a\n+b",
+    }] });
+    const { container } = render(<HistoryPanel standalone onReuseInstruction={reuse} />);
+    expect((await screen.findByText("記録のみ")).title).toBe("過去セッションの履歴のため Undo 対象外");
+    expect(screen.getByText("2 ファイル")).toBeTruthy();
+    expect(screen.getByText(/見出しを変更/).textContent).toBe(instruction);
+    fireEvent.click(screen.getByText("指示を再利用"));
+    expect(reuse).toHaveBeenCalledWith(instruction);
+    const toggle = screen.getByText("差分を表示");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const diff = document.getElementById(toggle.getAttribute("aria-controls") ?? "");
+    expect(diff?.querySelector("pre")?.textContent).toContain("+b");
+    expect(container.querySelector("pre")?.textContent).toContain("+b");
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByText("承認して適用")).toBeNull();
+    fireEvent.click(screen.getByText("差分を隠す"));
+    expect(container.querySelector("pre")).toBeNull();
+  });
 });

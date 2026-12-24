@@ -1222,7 +1222,7 @@ function isComponentCall(file: string, content: string, line: number, lineText: 
   return false;
 }
 
-function sourceFileCandidates(root: string, fileName: string): string[] {
+export function sourceFileCandidates(root: string, fileName: string): string[] {
   const raw = fileName.trim();
   if (!raw) return [];
   const candidates: string[] = [];

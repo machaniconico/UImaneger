@@ -1,3 +1,4 @@
+import { sliceUtf8Bytes } from "./utf8.ts";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { accessSync, constants, readFileSync, readdirSync, statSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
@@ -1773,17 +1774,6 @@ export const OUTPUT_LINE_MAX_BYTES = 16 * 1024;
 /** 互換エイリアス（実体は UTF-8 バイト上限）。 */
 export const OUTPUT_LINE_MAX_CHARS = OUTPUT_LINE_MAX_BYTES;
 const OUTPUT_LINE_TRUNCATED = "…(省略)";
-
-/** UTF-8 の文字境界を壊さずに maxBytes 以内へ切り詰める。 */
-function sliceUtf8Bytes(line: string, maxBytes: number): string {
-  if (Buffer.byteLength(line, "utf8") <= maxBytes) return line;
-  const buf = Buffer.from(line, "utf8");
-  let end = maxBytes;
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
-    end--;
-  }
-  return buf.subarray(0, end).toString("utf8");
-}
 
 function capLine(line: string): string {
   return Buffer.byteLength(line, "utf8") > OUTPUT_LINE_MAX_BYTES

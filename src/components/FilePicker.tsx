@@ -1,3 +1,4 @@
+import { IdeLink } from "./IdeLink.tsx";
 import { useEffect, useId, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { api, getErrorMessage } from "../lib/api.ts";
@@ -5,6 +6,7 @@ import { api, getErrorMessage } from "../lib/api.ts";
 export const FILE_PICKER_MAX = 5;
 
 interface Props {
+  hideChips?: boolean;
   openRequest?: number;
   selected: string[];
   onChange: (files: string[]) => void;
@@ -22,6 +24,7 @@ function splitPath(path: string): { base: string; dir: string } {
 
 /** 要素を選ばずに編集対象のファイルを直接指定する(インクリメンタル検索・最大 5 件・チップ表示)。 */
 export function FilePicker({
+  hideChips = false,
   openRequest = 0,
   selected,
   onChange,
@@ -46,7 +49,7 @@ export function FilePicker({
   useEffect(() => {
     if (openRequest) setOpen(true);
   }, [openRequest]);
-  const panelOpen = open && !elementSelected;
+  const panelOpen = open && !elementSelected && !disabled;
 
   useEffect(() => {
     if (!panelOpen) return;
@@ -148,7 +151,7 @@ export function FilePicker({
             <path d="M8.5 1.75v4h4" />
           </svg>
           ファイルを直接指定
-          <span className="rounded-full bg-neutral-900 px-1.5 py-px font-mono text-[10px] tabular-nums text-neutral-400">
+          <span className="rounded-full bg-neutral-900 px-1.5 py-px font-mono text-[11px] tabular-nums text-neutral-400">
             {selected.length}/{FILE_PICKER_MAX}
           </span>
         </button>
@@ -160,33 +163,7 @@ export function FilePicker({
         </p>
       )}
 
-      {selected.length > 0 && (
-        <ul aria-label="指定したファイル" className="flex flex-wrap gap-1">
-          {selected.map((path) => (
-            <li
-              key={path}
-              className={`flex max-w-full items-center gap-1 rounded-md border border-accent-500/40 bg-accent-950 py-0.5 pl-2 pr-0.5 text-accent-300 ${
-                elementSelected ? "opacity-60" : ""
-              }`}
-            >
-              <span className="truncate font-mono" title={path}>
-                {path}
-              </span>
-              <button
-                type="button"
-                aria-label={`${path} を指定から外す`}
-                disabled={disabled}
-                onClick={() => onChange(selected.filter((p) => p !== path))}
-                className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-accent-300 transition-colors duration-150 hover:bg-accent-600/30 disabled:cursor-default disabled:opacity-50"
-              >
-                <svg aria-hidden="true" viewBox="0 0 16 16" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
-                  <path d="M4 4l8 8M12 4l-8 8" />
-                </svg>
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
+      {!hideChips && <FileChips selected={selected} onChange={onChange} disabled={disabled} elementSelected={elementSelected} />}
 
       {panelOpen && (
         <div
@@ -210,7 +187,7 @@ export function FilePicker({
             spellCheck={false}
             className="w-full rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-xs text-neutral-200 outline-none transition-colors duration-150 placeholder:text-neutral-500 focus:border-accent-500 focus:ring-1 focus:ring-accent-500/30"
           />
-          <div className="flex items-center justify-between text-[10px] text-neutral-500">
+          <div className="flex items-center justify-between text-[11px] text-neutral-500">
             <span>
               編集するファイルを選択(最大 {FILE_PICKER_MAX} 件)
             </span>
@@ -280,14 +257,14 @@ export function FilePicker({
                     <span className={`truncate font-mono ${checked ? "font-semibold text-accent-300" : "text-neutral-200"}`}>
                       {base}
                     </span>
-                    {dir && <span className="truncate font-mono text-[10px] text-neutral-500">{dir}</span>}
+                    {dir && <span className="truncate font-mono text-[11px] text-neutral-500">{dir}</span>}
                   </li>
                 );
               })}
             </ul>
           )}
           {truncated && status === "ready" && (
-            <p className="text-[10px] text-neutral-500">
+            <p className="text-[11px] text-neutral-500">
               件数が多いため一部のみ表示しています。検索で絞り込んでください。
             </p>
           )}
@@ -303,5 +280,37 @@ export function FilePicker({
         </div>
       )}
     </div>
+  );
+}
+
+export function FileChips({ selected, onChange, disabled, elementSelected, root }: Props) {
+  if (!selected.length) return null;
+  return (
+    <ul aria-label="指定したファイル" className="flex flex-wrap gap-1">
+      {selected.map((path) => (
+        <li
+          key={path}
+          className={`flex max-w-full items-center gap-1 rounded-md border border-accent-500/40 bg-accent-950 py-0.5 pl-2 pr-0.5 text-accent-300 ${
+            elementSelected ? "opacity-60" : ""
+          }`}
+        >
+          <span className="truncate font-mono" title={path}>
+            {path}
+          </span>
+          <IdeLink compact root={root} file={path} />
+          <button
+            type="button"
+            aria-label={`${path} を指定から外す`}
+            disabled={disabled}
+            onClick={() => onChange(selected.filter((p) => p !== path))}
+            className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded text-accent-300 focus-visible:outline-accent-400 transition-colors duration-150 hover:bg-accent-600/30 disabled:cursor-default disabled:opacity-50"
+          >
+            <svg aria-hidden="true" viewBox="0 0 16 16" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round">
+              <path d="M4 4l8 8M12 4l-8 8" />
+            </svg>
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }

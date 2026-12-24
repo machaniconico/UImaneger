@@ -563,18 +563,18 @@ describe("Chat ファイル直接指定 (2-B)", () => {
     expect(screen.getByRole("button", { name: "承認して適用" })).not.toBeNull();
   });
 
-  it("要素を選択中は要素編集が優先され、targetFiles は送らない", async () => {
+  it("要素を選択しても指定した targetFiles を一緒に送る", async () => {
     const user = userEvent.setup();
     vi.mocked(api.editStream).mockResolvedValue(single);
     const { rerender } = render(<Chat selected={null} hasKey />);
     await pickFiles(user, "src/App.tsx");
     await user.keyboard("{Escape}");
     rerender(<Chat selected={descriptor} hasKey />);
-    expect(screen.getByText(/要素を選択中は、その要素が編集対象になります/)).not.toBeNull();
+    expect(screen.getByRole("button", { name: /ファイルを直接指定/ })).toHaveProperty("disabled", false);
     await sendText(user, "赤く");
     const body = vi.mocked(api.editStream).mock.calls[0][0];
     expect(body).toMatchObject({ descriptor });
-    expect(body).not.toHaveProperty("targetFiles");
+    expect(body.targetFiles).toEqual(["src/App.tsx"]);
   });
 
   it("画像つきでもファイル直接指定で送れる", async () => {

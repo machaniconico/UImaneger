@@ -123,6 +123,9 @@ function merge(data: FileData, input: unknown, patch: boolean) {
 function settingsPath() {
   const override = process.env.UIM_LLM_SETTINGS_PATH;
   if (override !== undefined) return isAbsolute(override) ? override : "";
+  return configPath("llm-settings.json");
+}
+export function configPath(name: string) {
   const home = homedir();
   const dir =
     process.platform === "darwin"
@@ -136,7 +139,7 @@ function settingsPath() {
             process.env.XDG_CONFIG_HOME || join(home, ".config"),
             "uimaneger",
           );
-  return isAbsolute(dir) ? join(dir, "llm-settings.json") : "";
+  return isAbsolute(dir) ? join(dir, name) : "";
 }
 const posix = process.platform !== "win32";
 function read(path = settingsPath()): {
@@ -242,10 +245,10 @@ export function redactSecrets(value: unknown) {
   );
 }
 
-function write(path: string, data: FileData) {
+export function writePrivateJson(path: string, data: unknown) {
   const dir = dirname(path);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const temp = join(dir, `.llm-settings.${process.pid}.${randomUUID()}.tmp`);
+  const temp = join(dir, `.private.${process.pid}.${randomUUID()}.tmp`);
   const fd = fs.openSync(
     temp,
     flags.O_WRONLY | flags.O_CREAT | flags.O_EXCL | flags.O_NOFOLLOW,
@@ -291,7 +294,7 @@ export function saveLlmSettings(input: unknown) {
     const target = fs.lstatSync(path, { throwIfNoEntry: false });
     if (target && !target.isFile())
       throw new SettingsError("SETTINGS_NOT_REGULAR_FILE", 500);
-    write(path, merge(data, input, true));
+    writePrivateJson(path, merge(data, input, true));
     return getLlmSettings();
   } catch (e) {
     if (e instanceof SettingsError) throw e;

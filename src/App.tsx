@@ -66,6 +66,7 @@ export function hasDevServerHmr(framework: string | undefined, runCommand = ""):
 
 export function App() {
   const [info, setInfo] = useState<ProjectInfo | null>(null);
+  const [draftRequest, setDraftRequest] = useState<{ instruction: string }>();
   const [tab, setTab] = useState<SidebarTab>("編集");
   const [count, setCount] = useState(0);
   const [width, setWidth] = useState(readSidebarWidth);
@@ -351,6 +352,7 @@ export function App() {
     setViewport(prefs.viewport);
     setSyncEnabled(prefs.syncEnabled);
     setTab("編集");
+    setDraftRequest(undefined);
   }, [info?.root]);
 
   // 切替直後は前のプロジェクトの表示設定が残るため、復元後だけ保存する。
@@ -584,6 +586,7 @@ export function App() {
         <div role="tabpanel" id="panel-編集" aria-labelledby="tab-編集" hidden={tab !== "編集"}
           className={`min-h-[420px] flex-auto flex-col ${tab === "編集" ? "flex" : "hidden"}`}>
           <Chat
+            draftRequest={draftRequest}
             active={tab === "編集"}
             dock={dock}
             onShowEdit={() => { setTab("編集"); setMobileTab("controls"); }}
@@ -634,7 +637,12 @@ export function App() {
           />
         </div>
         <div role="tabpanel" id="panel-履歴" aria-labelledby="tab-履歴" hidden={tab !== "履歴"} tabIndex={0} className="flex-1 bg-base">
-          {tab === "履歴" && <HistoryPanel root={info?.root} standalone />}
+          {tab === "履歴" && <HistoryPanel root={info?.root} standalone
+            onReuseInstruction={instruction => {
+              setDraftRequest({ instruction });
+              setTab("編集");
+              setMobileTab("controls");
+            }} />}
         </div>
         <StatusPanel status={status} offline={offline} />
       </aside>
