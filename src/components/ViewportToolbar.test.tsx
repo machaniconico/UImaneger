@@ -104,6 +104,17 @@ describe("ViewportToolbar のパスバー", () => {
 });
 
 describe("比較表示", () => {
+  it("コールバック指定時のみ接続状態を問わず差分を開ける", async () => {
+    const { rerender } = setup();
+    const onOpenPixelDiff = vi.fn();
+    expect(screen.queryByText("差分ヒートマップ")).toBeNull();
+    for (const connected of [false, true]) {
+      rerender({ onOpenPixelDiff, streamStatus: { connected } });
+      await userEvent.click(screen.getByRole("button", { name: "差分ヒートマップ" }));
+    }
+    expect(onOpenPixelDiff).toHaveBeenCalledTimes(2);
+  });
+
   afterEach(cleanup);
   it("範囲、現在値、読込中の無効状態を伝え、接続中は比較を隠す", async () => {
     const comparison = {

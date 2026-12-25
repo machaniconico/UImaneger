@@ -1,3 +1,4 @@
+import { PixelDiffModal } from "./components/PixelDiffModal.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { ResizeHandle } from "./components/ResizeHandle.tsx";
 import { SidebarTabs } from "./components/SidebarTabs.tsx";
@@ -72,6 +73,7 @@ export function App() {
   const [width, setWidth] = useState(readSidebarWidth);
   const [dock, setDock] = useState<HTMLDivElement | null>(null);
   const [palette, setPalette] = useState(false);
+  const [pixelDiffOpen, setPixelDiffOpen] = useState(false);
   const [prefsRoot, setPrefsRoot] = useState<string>();
   useEffect(() => saveSidebarWidth(width), [width]);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -485,7 +487,7 @@ export function App() {
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
-      if (!settingsOpen) shortcut(event, commands, () => setPalette(v => !v));
+      if (!settingsOpen && !pixelDiffOpen) shortcut(event, commands, () => setPalette(v => !v));
     }
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
@@ -494,6 +496,9 @@ export function App() {
   return (
     <div className="flex h-full flex-col bg-base text-neutral-200 lg:min-w-[1000px] lg:flex-row">
       {palette && <CommandPalette commands={commands} onClose={() => setPalette(false)} />}
+      {pixelDiffOpen && (
+        <PixelDiffModal streamConnected={streamStatus.connected} onClose={() => setPixelDiffOpen(false)} />
+      )}
       {/* モバイル幅用タブ切替バー (lg 以上では非表示) */}
       <nav
         aria-label="ペイン切替"
@@ -655,6 +660,7 @@ export function App() {
         } min-h-0 min-w-0 flex-1 flex-col overflow-y-auto lg:flex`}
       >
         <ViewportToolbar
+          onOpenPixelDiff={() => setPixelDiffOpen(true)}
           value={viewport}
           onChange={setViewport}
           platform={info?.platform}

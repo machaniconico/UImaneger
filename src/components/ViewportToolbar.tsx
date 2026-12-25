@@ -26,6 +26,7 @@ interface ComparisonControls {
 }
 
 interface Props {
+  onOpenPixelDiff?: () => void;
   comparison?: ComparisonControls;
   value: ViewportState;
   onChange: (next: ViewportState) => void;
@@ -67,6 +68,7 @@ export function ViewportToolbar({
   syncEnabled = true,
   onSyncChange,
   comparison,
+  onOpenPixelDiff,
 }: Props) {
   const dims = resolveViewportDimensions(value);
   const badge = platform ? PLATFORM_BADGE[platform] : null;
@@ -180,6 +182,12 @@ export function ViewportToolbar({
         </div>
 
         {comparison && !streamStatus?.connected && <CompareControls {...comparison} />}
+        {onOpenPixelDiff && (
+          <button type="button" aria-haspopup="dialog" onClick={onOpenPixelDiff}
+            className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-xs hover:bg-raised hover:text-white">
+            差分ヒートマップ
+          </button>
+        )}
 
         {onConnectStream && (
           <div className="ml-auto flex items-center gap-1.5">

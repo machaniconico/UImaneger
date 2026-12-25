@@ -87,6 +87,20 @@ describe("App: 2 ペインの選択と同期", () => {
   const mode = () => screen.getByLabelText("比較表示") as HTMLSelectElement;
   const slider = () => screen.getByRole("slider") as HTMLInputElement;
   const change = (value: string) => fireEvent.change(mode(), { target: { value } });
+  it("差分を閉じるとツールバーにフォーカスが戻り、比較モードを維持する", async () => {
+    await renderApp();
+    change("wipe");
+    const opener = screen.getByRole("button", { name: "差分ヒートマップ" });
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = screen.getByRole("dialog", { name: "差分ヒートマップ" });
+    fireEvent.keyDown(dialog, { key: "1" });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "差分ヒートマップ" })).toBeNull();
+    expect(document.activeElement).toBe(opener);
+    expect(mode().value).toBe("wipe");
+  });
+
   it("単キーで比較モードを選び、再マウント後もサイズと同期状態を復元する", async () => {
     await renderApp();
     fireEvent.keyDown(document.body, { key: "2" });
