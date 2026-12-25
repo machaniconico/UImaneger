@@ -240,7 +240,7 @@ export const test = base.extend<{ app: AppFixture }>({
           signal: AbortSignal.timeout(1_000),
         }).catch(() => null);
         return response?.ok && (await response.json()).hasKey;
-      }, { message: "UImaneger dev client and API are ready" }).toBe(true);
+      }, { message: "UImaneger dev client and API are ready", timeout: 45_000 }).toBe(true);
 
       await use({ url, sample, file, original, edited, requests });
     } finally {

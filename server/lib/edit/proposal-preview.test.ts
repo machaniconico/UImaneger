@@ -23,7 +23,7 @@ const start = (proposalId: string, relFile = "a.tsx") => startProposalPreview({
 });
 beforeEach(() => {
   vi.clearAllMocks();
-  root = mkdtempSync(join(tmpdir(), "b5-test-"));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), "b5-test-")));
   writeFileSync(join(root, "a.tsx"), "old");
   writeFileSync(join(root, "b.css"), "one");
   vi.mocked(startTarget).mockResolvedValue({
@@ -47,7 +47,7 @@ it("writes only to the snapshot and isolates dependency caches", async () => {
   expect(readFileSync(join(dir, "b.css"), "utf8")).toBe("\uFEFFtwo");
   expect(readFileSync(join(root, "a.tsx"), "utf8")).toBe("old");
   expect(readFileSync(join(root, "b.css"), "utf8")).toBe("one");
-  expect(realpathSync(join(dir, "node_modules", "pkg"))).toBe(realpathSync(join(root, "node_modules", "pkg")));
+  expect(realpathSync.native(join(dir, "node_modules", "pkg"))).toBe(realpathSync.native(join(root, "node_modules", "pkg")));
   expect(existsSync(join(dir, "node_modules", ".vite"))).toBe(false);
   expect(getProposalPreviewStatus()).toEqual({ active: true, proposalId: "a", previewUrl: result.previewUrl });
   await stopProposalPreview();
@@ -111,12 +111,12 @@ it("remaps workspace dependencies and shares non-Node environments", async () =>
   const dir = vi.mocked(startTarget).mock.calls[0][0];
   for (const name of ["@x/ui", "ui"]) {
     const pkg = join(dir, "node_modules", name);
-    expect(realpathSync(pkg)).toBe(realpathSync(join(dir, "packages/ui")));
+    expect(realpathSync.native(pkg)).toBe(realpathSync.native(join(dir, "packages/ui")));
     expect(readFileSync(join(pkg, "Button.tsx"), "utf8")).toBe("new");
   }
   expect(readFileSync(join(ui, "Button.tsx"), "utf8")).toBe("old");
   for (const name of shared)
-    expect(realpathSync(join(dir, name))).toBe(realpathSync(join(root, name)));
+    expect(realpathSync.native(join(dir, name))).toBe(realpathSync.native(join(root, name)));
 });
 
 it("preserves workspace build output without allowing preview writes through it", async () => {
@@ -150,14 +150,15 @@ it("preserves workspace build output without allowing preview writes through it"
   const previewScript = join(previewDist, "index.js");
   expect(existsSync(previewScript)).toBe(true);
   expect(readFileSync(previewScript, "utf8")).toBe("original script");
-  expect(realpathSync(join(dir, "packages/ui/dist"))).toBe(join(realpathSync(dir), "packages/ui/dist"));
+  const snapshot = realpathSync.native(dir);
+  expect(realpathSync.native(join(dir, "packages/ui/dist"))).toBe(join(snapshot, "packages/ui/dist"));
   writeFileSync(previewScript, "watch build");
   expect(readFileSync(join(dist, "index.js"), "utf8")).toBe("original script");
   expect(existsSync(join(previewDist, "linked"))).toBe(false);
 
   const previewModules = join(dir, "packages/ui/node_modules");
-  expect(realpathSync(previewModules)).toBe(join(realpathSync(dir), "packages/ui/node_modules"));
-  expect(realpathSync(join(previewModules, "pkg"))).toBe(realpathSync(join(uiModules, "pkg")));
+  expect(realpathSync.native(previewModules)).toBe(join(snapshot, "packages/ui/node_modules"));
+  expect(realpathSync.native(join(previewModules, "pkg"))).toBe(realpathSync.native(join(uiModules, "pkg")));
   mkdirSync(join(previewModules, ".vite"));
   expect(existsSync(join(uiModules, ".vite"))).toBe(false);
 
@@ -166,7 +167,7 @@ it("preserves workspace build output without allowing preview writes through it"
     expect(existsSync(join(dir, "node_modules/@x", `${cache.slice(1)}-cache`))).toBe(false);
   }
   const self = join(dir, "node_modules", "self");
-  expect(realpathSync(self)).toBe(realpathSync(dir));
+  expect(realpathSync.native(self)).toBe(snapshot);
   for (const name of [".next", "dist"]) {
     expect(existsSync(join(dir, name))).toBe(false);
     expect(existsSync(join(self, name))).toBe(false);
@@ -197,7 +198,7 @@ it("copies build output targeted directly by a workspace dependency", async () =
   expect(readFileSync(script, "utf8")).toBe("original script");
   writeFileSync(script, "watch build");
   expect(readFileSync(join(dist, "index.js"), "utf8")).toBe("original script");
-  expect(realpathSync(pkg)).toBe(join(realpathSync(dir), "packages/ui/dist"));
+  expect(realpathSync.native(pkg)).toBe(join(realpathSync.native(dir), "packages/ui/dist"));
 });
 
 it("fills in workspace build output after copying a linked subdirectory", async () => {
@@ -213,9 +214,9 @@ it("fills in workspace build output after copying a linked subdirectory", async 
 
   await start("partial-workspace-dist");
   const dir = vi.mocked(startTarget).mock.calls[0][0];
-  const snapshot = realpathSync(dir);
-  expect(realpathSync(join(dir, "node_modules/@x/a-esm/a.js"))).toBe(join(snapshot, "packages/ui/dist/esm/a.js"));
-  expect(realpathSync(join(dir, "node_modules/@x/ui/dist/index.js"))).toBe(join(snapshot, "packages/ui/dist/index.js"));
+  const snapshot = realpathSync.native(dir);
+  expect(realpathSync.native(join(dir, "node_modules/@x/a-esm/a.js"))).toBe(join(snapshot, "packages/ui/dist/esm/a.js"));
+  expect(realpathSync.native(join(dir, "node_modules/@x/ui/dist/index.js"))).toBe(join(snapshot, "packages/ui/dist/index.js"));
 });
 
 it.each(["vendor", "venv", ".venv"])("keeps %s shared when a Node dependency links into it", async name => {
@@ -231,7 +232,7 @@ it.each(["vendor", "venv", ".venv"])("keeps %s shared when a Node dependency lin
   const dir = vi.mocked(startTarget).mock.calls[0][0];
   expect(readFileSync(join(dir, "node_modules/foo/index.js"), "utf8")).toBe("foo script");
   expect(readFileSync(join(dir, name, "bar.js"), "utf8")).toBe("bar script");
-  expect(realpathSync(join(dir, name))).toBe(realpathSync(dependencyDir));
+  expect(realpathSync.native(join(dir, name))).toBe(realpathSync.native(dependencyDir));
 });
 
 it.each(["stop", "replace"])("interrupts stalled startup on %s", async action => {

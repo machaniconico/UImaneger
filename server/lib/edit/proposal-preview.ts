@@ -100,7 +100,7 @@ export function getProposalPreviewStatus() {
 
 export function startProposalPreview(request: PreviewRequest) {
   cancelStartup();
-  const token = generation;
+  const runId = generation;
   const controller = new AbortController();
   const { signal } = controller;
   inFlight = { proposalId: request.proposalId, controller };
@@ -139,7 +139,7 @@ export function startProposalPreview(request: PreviewRequest) {
       throw error;
     }
   }).finally(() => {
-    if (token === generation) inFlight = undefined;
+    if (runId === generation) inFlight = undefined;
   });
 }
 

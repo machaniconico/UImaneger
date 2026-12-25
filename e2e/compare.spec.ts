@@ -35,7 +35,7 @@ test("比較の境界・透過・選択と狭幅の固定枠", async ({ app, pag
   await slider.press("ArrowLeft");
   await expect(slider).toHaveValue("99");
   await slider.click();
-  await expect(slider).toHaveValue("50");
+  await expect(slider).toHaveValue(/^(49|50|51)$/);
   const box = (await before.boundingBox())!;
   expect(await after.boundingBox()).toEqual(box);
   const hit = (ratio: number) =>

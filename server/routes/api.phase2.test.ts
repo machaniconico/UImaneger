@@ -1566,6 +1566,7 @@ describe("Phase 2 レビュー指摘の回帰 (7) 書き込み中の外部編集
 
 describe("Phase 2 レビュー(gpt-6.3-astra)指摘の回帰 [P0-1] 読込直前の symlink 差し替え(TOCTOU)で外部ファイルを送らない", () => {
   const targetFiles = ["src/App.tsx", "src/styles.css"];
+  // nosemgrep: ajinabraham.njsscan.generic.hardcoded_secrets.node_secret -- テスト用のダミー文字列
   const SECRET = "TOP SECRET OUTSIDE CONTENT\n";
   let outsideDir: string;
   let secretFile: string;

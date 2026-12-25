@@ -3,6 +3,8 @@ import { extname } from "node:path";
 import { splitLines } from "./diff.ts";
 import type { OutputValidationIssue, OutputValidationResult } from "./types.ts";
 
+const JS_EXTENSIONS = new Set([".js", ".jsx", ".ts", ".tsx"]);
+
 type Compiler = typeof import("typescript");
 let compiler: Compiler | null | undefined;
 export function optionalCompiler() {
@@ -60,7 +62,7 @@ function balanceErrors(code: string, jsx: boolean): Problem[] {
 
 function inspect(file: string, source: string) {
   const ext = extname(file).toLowerCase();
-  const js = /^\.[jt]sx?$/.test(ext);
+  const js = JS_EXTENSIONS.has(ext);
   const omissions: Problem[] = [];
   const imports: string[] = [];
   let errors: Problem[] = [];

@@ -133,6 +133,7 @@ describe("descriptor resolution", () => {
     expect(generate).not.toHaveBeenCalled();
   });
   it("does not auto-generate from a protected source hint", async () => {
+    // nosemgrep: ajinabraham.njsscan.generic.hardcoded_secrets.node_secret -- テスト用のダミー文字列
     writeFileSync(path(".secret.ts"), "const secret = 1;");
     const result = await json("", { descriptors: [descriptor(), descriptor(".secret.ts")] });
     expect(result.code).toBe("AMBIGUOUS_SOURCE");

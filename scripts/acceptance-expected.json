@@ -8,8 +8,8 @@
     "AC-6-1", "AC-6-2", "AC-6-3"
   ],
   "platforms": {
-    "linux": { "total": 74, "ids": ["AC-4-1", "AC-4-2", "AC-4-3", "AC-4-4"] },
-    "darwin": { "total": 75, "ids": ["AC-2-9", "AC-4-1", "AC-4-2", "AC-4-3", "AC-4-4"] },
-    "win32": { "total": 73, "ids": ["AC-1-7", "AC-2-9", "AC-4-5"] }
+    "linux": { "total": 325, "ids": ["AC-4-1", "AC-4-2", "AC-4-3", "AC-4-4"] },
+    "darwin": { "total": 326, "ids": ["AC-2-9", "AC-4-1", "AC-4-2", "AC-4-3", "AC-4-4"] },
+    "win32": { "total": 319, "ids": ["AC-1-7", "AC-2-9", "AC-4-5"] }
   }
 }
