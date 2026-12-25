@@ -189,6 +189,13 @@ export interface EditProposal {
   files?: EditProposalFile[];
 }
 
+export interface EditRecipe {
+  id: string;
+  title: string;
+  instruction: string;
+  source: "builtin" | "project" | "user";
+}
+
 export interface HistoryEntry {
   diff?: string;
   persisted?: boolean;

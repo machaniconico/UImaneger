@@ -1,3 +1,4 @@
+import { RecipePicker } from "./chat/RecipePicker.tsx";
 import { TargetCard, descriptorLabel } from "./chat/TargetCard.tsx";
 import { EditMessageLog, type Generation, type Msg } from "./chat/EditMessageLog.tsx";
 import { ImageAttachmentTray } from "./chat/ImageAttachmentTray.tsx";
@@ -1176,7 +1177,7 @@ export function Chat({
       </EditMessageLog>
 
       {/* 入力 */}
-      <div className="border-t border-neutral-800 p-2">
+      <div className="relative border-t border-neutral-800 p-2">
         {!hasKey && (
           <div className="mb-1 text-xs text-red-400">
             <span>{providerLabel} の API キーが未設定です</span>{" "}
@@ -1233,11 +1234,13 @@ export function Chat({
             onAddFiles={addImageFiles}
             onCapture={attachStreamFrame}
           >
-            {selected && <div className="flex flex-wrap gap-1 px-2 pt-2">
-              {["余白を広げる", "文字を大きく", "角を丸く", "コントラスト改善"].map(action =>
+            <div className="flex flex-wrap gap-1 px-2 pt-2">
+              <RecipePicker key={root} root={root} instruction={instruction} onPick={appendInstruction}
+                disabled={busy || projectBusy} />
+              {selected && ["余白を広げる", "文字を大きく", "角を丸く", "コントラスト改善"].map(action =>
                 <button key={action} className="uim-chip" disabled={busy || projectBusy}
                   onClick={() => appendInstruction(action)}>{action}</button>)}
-            </div>}
+            </div>
             <div role="group" aria-label="送信コンテキスト"
               className="flex max-h-32 flex-wrap items-center gap-1 overflow-auto px-2 pt-1 text-[11px] text-neutral-400 [&_button:focus-visible]:outline-accent-400">
               {descriptors.map((d, i) => (

@@ -1,7 +1,6 @@
-import fs from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { configPath, writePrivateJson } from "../llm-settings.ts";
-import { realpathOrNearest } from "../path-policy.ts";
+import { privateLocation, readRegularText } from "./private-file.ts";
 import { sliceUtf8Bytes } from "../utf8.ts";
 
 export interface HistoryRecord {
@@ -20,19 +19,8 @@ export const DIFF_LIMIT = 16 * 1024;
 function location(root: string) {
   const override = process.env.UIM_HISTORY_PATH;
   const file = override && isAbsolute(override) ? resolve(override) : configPath("history.json");
-  const project = realpathOrNearest(resolve(root));
-  if (!file || !project) return;
-  const actual = realpathOrNearest(file);
-  if (!actual) return;
-  const rel = relative(project, actual);
-  if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep)) return;
-  for (let dir = dirname(file); dir !== dirname(dir); dir = dirname(dir)) {
-    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
-    if (st && !st.isDirectory()) return;
-  }
-  const st = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (st && !st.isFile()) return;
-  return { file, project };
+  const loc = privateLocation(file, root);
+  if (loc?.project) return { file, project: loc.project };
 }
 
 // 保存・再読込ともに許可したフィールドだけを通す。
@@ -62,20 +50,8 @@ function parseHistory(raw: string): Project[] {
 }
 
 function load(file: string): Project[] {
-  let fd: number;
-  try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > 128 * 1024 * 1024) throw new Error("Invalid history file");
-    return parseHistory(fs.readFileSync(fd, "utf8"));
-  } finally {
-    fs.closeSync(fd);
-  }
+  const raw = readRegularText(file, 128 * 1024 * 1024);
+  return raw === undefined ? [] : parseHistory(raw);
 }
 
 export function readHistory(root: string): HistoryRecord[] {

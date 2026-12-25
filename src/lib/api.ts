@@ -5,6 +5,7 @@ import type {
   DomDescriptor,
   EditContextPreview,
   EditProposal,
+  EditRecipe,
   HistoryEntry,
   ImageAttachment,
   ProjectInfo,
@@ -153,7 +154,7 @@ async function post<T>(
   url: string,
   body: unknown,
   options: PostOptions = {},
-  method: "POST" | "PUT" = "POST"
+  method: "POST" | "PUT" | "DELETE" = "POST"
 ): Promise<T> {
   const { signal, timeoutMs } = options;
   const init: RequestInit = {
@@ -573,6 +574,12 @@ export const api = {
     ),
   editContext: (expectedRoot?: string) =>
     get<EditContextPreview>("/api/edit/context" + (expectedRoot ? "?" + new URLSearchParams({ expectedRoot }) : "")),
+  editRecipes: (expectedRoot?: string) =>
+    get<{ recipes: EditRecipe[] }>("/api/edit/recipes" + (expectedRoot ? "?" + new URLSearchParams({ expectedRoot }) : "")),
+  createEditRecipe: (input: Pick<EditRecipe, "title" | "instruction">) =>
+    post<{ ok: true; recipe: EditRecipe }>("/api/edit/recipes", input),
+  deleteEditRecipe: (id: string) =>
+    post<{ ok: true }>(`/api/edit/recipes/${encodeURIComponent(id)}`, {}, {}, "DELETE"),
   editHistory: () => get<{ history: HistoryEntry[] }>("/api/edit/history"),
   streamStatus: () =>
     get<{ connected: boolean; kind?: "cdp" | "flutter" | "android"; label?: string }>(

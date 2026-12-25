@@ -1,3 +1,4 @@
+import { addUserRecipe, deleteUserRecipe, listRecipes, RecipeValidationError } from "../lib/edit/recipe-store.ts";
 import { applySearchReplacePatches, canPatch, patchInstructions } from "../lib/edit/patch-engine.ts";
 import { collectEditContext, type SentContext } from "../lib/edit/context-collector.ts";
 import { appendHistory, DIFF_LIMIT, readHistory, type HistoryRecord } from "../lib/edit/history-store.ts";
@@ -3672,6 +3673,33 @@ api.post("/edit/redo", async (c) => {
 });
 
 /** 編集履歴を新しい順で返す。 */
+api.get("/edit/recipes", c => {
+  const root = getRoot();
+  const mismatch = checkExpectedRoot(root, c.req.query("expectedRoot"));
+  if (mismatch) return c.json(editFailure("PROJECT_CHANGED", mismatch.error), 409);
+  return c.json({ recipes: listRecipes(root) });
+});
+
+api.post("/edit/recipes", async c => {
+  const input = await readJsonBody(c, 16 * 1024);
+  if (input instanceof Response) return input;
+  try {
+    return c.json({ ok: true, recipe: addUserRecipe(input) }, 201);
+  } catch (e) {
+    if (e instanceof RecipeValidationError) return c.json({ error: e.message }, 400);
+    return serverError(c, e);
+  }
+});
+
+api.delete("/edit/recipes/:id", c => {
+  try {
+    if (!deleteUserRecipe(c.req.param("id"))) return c.json({ error: "レシピが見つかりません。" }, 404);
+    return c.json({ ok: true });
+  } catch (e) {
+    return serverError(c, e);
+  }
+});
+
 api.get("/edit/history", (c) => {
   ensureStoresForCurrentRoot();
   const root = getRoot();
