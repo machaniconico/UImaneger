@@ -263,5 +263,5 @@ it("focuses the Git heading after discard removes the trigger", async () => {
   vi.mocked(api.gitStatus).mockResolvedValue({ ...status, entries: [] });
   confirm();
   await screen.findByText("変更なし");
-  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Git" }));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Git" })));
 });
