@@ -2,10 +2,10 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:9ac1682c-0979-4ece-be71-836b5eb39291",
+  "serialNumber": "urn:uuid:6417c7fd-e712-4ab0-bb75-446420bfc021",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-11-27T11:00:35.266Z",
+    "timestamp": "2026-12-25T12:12:39.891Z",
     "lifecycles": [
       {
         "phase": "build"
@@ -15,13 +15,13 @@
       {
         "vendor": "npm",
         "name": "cli",
-        "version": "11.19.1"
+        "version": "12.2.3"
       }
     ],
     "component": {
       "bom-ref": "uimaneger@0.1.0",
       "type": "library",
-      "name": "UImaneger",
+      "name": "uimaneger",
       "version": "0.1.0",
       "scope": "required",
       "description": "ローカルで動く リアルタイムプレビュー × 自然言語UI編集 アプリ",
@@ -670,159 +670,6 @@
       ]
     },
     {
-      "bom-ref": "@emnapi/core@1.11.1",
-      "type": "library",
-      "name": "@emnapi/core",
-      "version": "1.11.1",
-      "scope": "optional",
-      "author": "toyobayashi",
-      "description": "emnapi core",
-      "purl": "pkg:npm/%40emnapi/core@1.11.1",
-      "properties": [
-        {
-          "name": "cdx:npm:package:development",
-          "value": "true"
-        },
-        {
-          "name": "cdx:npm:package:extraneous",
-          "value": "true"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "distribution",
-          "url": "https://registry.npmjs.org/@emnapi/core/-/core-1.11.1.tgz"
-        },
-        {
-          "type": "vcs",
-          "url": "git+https://github.com/toyobayashi/emnapi.git"
-        },
-        {
-          "type": "website",
-          "url": "https://github.com/toyobayashi/emnapi#readme"
-        },
-        {
-          "type": "issue-tracker",
-          "url": "https://github.com/toyobayashi/emnapi/issues"
-        }
-      ],
-      "hashes": [
-        {
-          "alg": "SHA-512",
-          "content": "452bdb4261f374accdb0b61aff01eb6dcdca378b182ca01d3d9c6a88cd87013aaffd2064dbf10d487a6f5c668b38c72c032cf4a68106aa49a62981b739688911"
-        }
-      ],
-      "licenses": [
-        {
-          "license": {
-            "id": "MIT"
-          }
-        }
-      ]
-    },
-    {
-      "bom-ref": "@emnapi/runtime@1.11.1",
-      "type": "library",
-      "name": "@emnapi/runtime",
-      "version": "1.11.1",
-      "scope": "optional",
-      "author": "toyobayashi",
-      "description": "emnapi runtime",
-      "purl": "pkg:npm/%40emnapi/runtime@1.11.1",
-      "properties": [
-        {
-          "name": "cdx:npm:package:development",
-          "value": "true"
-        },
-        {
-          "name": "cdx:npm:package:extraneous",
-          "value": "true"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "distribution",
-          "url": "https://registry.npmjs.org/@emnapi/runtime/-/runtime-1.11.1.tgz"
-        },
-        {
-          "type": "vcs",
-          "url": "git+https://github.com/toyobayashi/emnapi.git"
-        },
-        {
-          "type": "website",
-          "url": "https://github.com/toyobayashi/emnapi#readme"
-        },
-        {
-          "type": "issue-tracker",
-          "url": "https://github.com/toyobayashi/emnapi/issues"
-        }
-      ],
-      "hashes": [
-        {
-          "alg": "SHA-512",
-          "content": "be08fb477cb75a0c76e0841a18f03f47a6055cb1d530e674b951322103da5acfab7750337c43179400b6d856303b55e4291e8d3ecabb9946a7747f2821175917"
-        }
-      ],
-      "licenses": [
-        {
-          "license": {
-            "id": "MIT"
-          }
-        }
-      ]
-    },
-    {
-      "bom-ref": "@emnapi/wasi-threads@1.2.2",
-      "type": "library",
-      "name": "@emnapi/wasi-threads",
-      "version": "1.2.2",
-      "scope": "optional",
-      "author": "toyobayashi",
-      "description": "WASI threads proposal implementation in JavaScript",
-      "purl": "pkg:npm/%40emnapi/wasi-threads@1.2.2",
-      "properties": [
-        {
-          "name": "cdx:npm:package:development",
-          "value": "true"
-        },
-        {
-          "name": "cdx:npm:package:extraneous",
-          "value": "true"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "distribution",
-          "url": "https://registry.npmjs.org/@emnapi/wasi-threads/-/wasi-threads-1.2.2.tgz"
-        },
-        {
-          "type": "vcs",
-          "url": "git+https://github.com/toyobayashi/emnapi.git"
-        },
-        {
-          "type": "website",
-          "url": "https://github.com/toyobayashi/emnapi#readme"
-        },
-        {
-          "type": "issue-tracker",
-          "url": "https://github.com/toyobayashi/emnapi/issues"
-        }
-      ],
-      "hashes": [
-        {
-          "alg": "SHA-512",
-          "content": "73de6a39790777274d2a1b1c05379ba840b5095019a72a8e7d57c1cd0d6a833ca5de07de95d5232208036c86600cab072e09ec33e8a01fb4c9fde01ab1a56e30"
-        }
-      ],
-      "licenses": [
-        {
-          "license": {
-            "id": "MIT"
-          }
-        }
-      ]
-    },
-    {
       "bom-ref": "@esbuild/linux-x64@0.28.1",
       "type": "library",
       "name": "@esbuild/linux-x64",
@@ -1148,53 +995,6 @@
       ]
     },
     {
-      "bom-ref": "@napi-rs/wasm-runtime@1.2.6",
-      "type": "library",
-      "name": "@napi-rs/wasm-runtime",
-      "version": "1.2.6",
-      "scope": "optional",
-      "author": "LongYinan",
-      "description": "Runtime and polyfill for wasm targets",
-      "purl": "pkg:npm/%40napi-rs/wasm-runtime@1.2.6",
-      "properties": [
-        {
-          "name": "cdx:npm:package:development",
-          "value": "true"
-        },
-        {
-          "name": "cdx:npm:package:extraneous",
-          "value": "true"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "distribution",
-          "url": "https://registry.npmjs.org/@napi-rs/wasm-runtime/-/wasm-runtime-1.2.6.tgz"
-        },
-        {
-          "type": "vcs",
-          "url": "git+https://github.com/napi-rs/napi-rs.git"
-        },
-        {
-          "type": "website",
-          "url": "https://napi.rs/"
-        }
-      ],
-      "hashes": [
-        {
-          "alg": "SHA-512",
-          "content": "991c83984c3dfdf0835c219f2f5b1b808c3f1942b43d5c515b863080f37ad45dcb43e7d2ca80456ab255ce01b2845ea447311067415e8c3aa6e162d749ea909b"
-        }
-      ],
-      "licenses": [
-        {
-          "license": {
-            "id": "MIT"
-          }
-        }
-      ]
-    },
-    {
       "bom-ref": "@oxc-project/types@0.156.0",
       "type": "library",
       "name": "@oxc-project/types",
@@ -1233,6 +1033,49 @@
         {
           "license": {
             "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@playwright/test@1.65.0",
+      "type": "library",
+      "name": "@playwright/test",
+      "version": "1.65.0",
+      "scope": "required",
+      "author": "Microsoft Corporation",
+      "description": "A high-level API to automate web browsers",
+      "purl": "pkg:npm/%40playwright/test@1.65.0",
+      "properties": [
+        {
+          "name": "cdx:npm:package:development",
+          "value": "true"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@playwright/test/-/test-1.65.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git+https://github.com/microsoft/playwright.git"
+        },
+        {
+          "type": "website",
+          "url": "https://playwright.dev"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8865112c6b8a0cb6a448497b3e07eff21edff972d3f95f3ad567e1cf4ce5125e67c85b8a528a5d90504f2aa4e5953529d3a68ec0fb87f22b9411bdf2a773296d"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
           }
         }
       ]
@@ -4610,6 +4453,92 @@
       ]
     },
     {
+      "bom-ref": "playwright@1.65.0",
+      "type": "library",
+      "name": "playwright",
+      "version": "1.65.0",
+      "scope": "required",
+      "author": "Microsoft Corporation",
+      "description": "A high-level API to automate web browsers",
+      "purl": "pkg:npm/playwright@1.65.0",
+      "properties": [
+        {
+          "name": "cdx:npm:package:development",
+          "value": "true"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/playwright/-/playwright-1.65.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git+https://github.com/microsoft/playwright.git"
+        },
+        {
+          "type": "website",
+          "url": "https://playwright.dev"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "17700c59c478e2a301b7892afba29bea65fb6e3197b2192d28538f50b77bade103e992567af8db351ab2b0feeaf8001313d91d3c464189b7b1d4162cbe956878"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "playwright-core@1.65.0",
+      "type": "library",
+      "name": "playwright-core",
+      "version": "1.65.0",
+      "scope": "required",
+      "author": "Microsoft Corporation",
+      "description": "A high-level API to automate web browsers",
+      "purl": "pkg:npm/playwright-core@1.65.0",
+      "properties": [
+        {
+          "name": "cdx:npm:package:development",
+          "value": "true"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/playwright-core/-/playwright-core-1.65.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git+https://github.com/microsoft/playwright.git"
+        },
+        {
+          "type": "website",
+          "url": "https://playwright.dev"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "bcd48a807e98aad37b71d4ff2f7df8ce8d1af98c24ae989ccab1c995658f226fd0f8d9f64962278a5d35a13d266eef7a5381a0a11b426100fd0b3250823bbe94"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
       "bom-ref": "postcss@8.5.34",
       "type": "library",
       "name": "postcss",
@@ -6757,6 +6686,7 @@
         "@hono/node-server@2.1.9",
         "hono@4.13.19",
         "tsx@4.22.4",
+        "@playwright/test@1.65.0",
         "@tailwindcss/vite@4.3.5",
         "@testing-library/dom@10.4.1",
         "@testing-library/react@16.3.2",
@@ -6869,25 +6799,6 @@
       "dependsOn": []
     },
     {
-      "ref": "@emnapi/core@1.11.1",
-      "dependsOn": [
-        "@emnapi/wasi-threads@1.2.2",
-        "tslib@2.8.1"
-      ]
-    },
-    {
-      "ref": "@emnapi/runtime@1.11.1",
-      "dependsOn": [
-        "tslib@2.8.1"
-      ]
-    },
-    {
-      "ref": "@emnapi/wasi-threads@1.2.2",
-      "dependsOn": [
-        "tslib@2.8.1"
-      ]
-    },
-    {
       "ref": "@esbuild/linux-x64@0.28.1",
       "dependsOn": []
     },
@@ -6931,16 +6842,14 @@
       ]
     },
     {
-      "ref": "@napi-rs/wasm-runtime@1.2.6",
-      "dependsOn": [
-        "@emnapi/core@1.11.1",
-        "@emnapi/runtime@1.11.1",
-        "@tybys/wasm-util@0.10.3"
-      ]
-    },
-    {
       "ref": "@oxc-project/types@0.156.0",
       "dependsOn": []
+    },
+    {
+      "ref": "@playwright/test@1.65.0",
+      "dependsOn": [
+        "playwright@1.65.0"
+      ]
     },
     {
       "ref": "@rolldown/binding-linux-x64-gnu@1.2.19",
@@ -7430,6 +7339,16 @@
     },
     {
       "ref": "picomatch@4.0.7",
+      "dependsOn": []
+    },
+    {
+      "ref": "playwright@1.65.0",
+      "dependsOn": [
+        "playwright-core@1.65.0"
+      ]
+    },
+    {
+      "ref": "playwright-core@1.65.0",
       "dependsOn": []
     },
     {

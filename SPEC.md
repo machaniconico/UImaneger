@@ -12,7 +12,7 @@ UImaneger は、信頼できるコードをローカルで扱う単一ユーザ�
 2. 起動方法を検出するか、ユーザー指定コマンドを実行する。
 3. Git HEAD の before と作業ツリーの after を別ポートで配信する。
 4. プレビューで要素を選択し、ソース位置または候補を解決する。
-5. 選択した LLM が返したファイル全体から unified diff を作る。
+5. LLM 編集または決定的インライン編集の結果から unified diff を作る。
 6. ユーザー承認後だけ atomic write し、undo 情報を保持する。
 
 ## LLM 設定
@@ -99,12 +99,23 @@ React の `_debugSource`、Vue/Svelte の private runtime property は存在す�
 - file 単位 lock と proposal 単位 in-flight guard で二重適用を防ぐ。
 - atomic rename 後に undo entry を最大 50 件保持する。
 
+## 編集・レビュー拡張（Phase 4a〜5）
+
+- Output Validator で提案の構文を事前検証する。ReviewDock の広い表示領域で複数ファイルの差分をレビューし、`POST /api/edit/derive` で採用するハンク・ファイルだけの提案を作る。
+- 選択要素とピン留めファイルを併用し、プロジェクトの規約とデザイントークンを自動収集する。Search/Replace による部分編集に失敗した場合は全文生成へフォールバックする。同じ複数ファイルを対象とする提案は、適用前に追加指示で更新できる。
+- 参照用の編集履歴はプロジェクト外の設定ディレクトリに永続化し、Undo スタックはセッション内のメモリに保持する。ファイルや行は `vscode://` リンクから開ける。
+- 編集レシピは `GET/POST /api/edit/recipes` と `DELETE /api/edit/recipes/:id` で扱う。ビルトインは 4 件、プロジェクトの `.uim/recipes.json` は 64 KiB まで、ユーザー定義は最大 50 件。
+- セッションチェックポイントは `GET/POST /api/edit/checkpoints` と `DELETE /api/edit/checkpoints/:id` で扱い、セッション内のメモリに最大 20 件保持する。`POST /api/edit/checkpoints/:id/restore` は書き込み前に履歴とファイル内容を照合し、外部変更などで整合しない場合は 409 `STALE_CHECKPOINT` を返す。
+- Before/After の画像を Canvas でピクセル比較し、差分をヒートマップで表示する。追加依存はない。
+- `POST /api/edit/quick` は LLM を使わず、`.tsx` / `.jsx` の指定行でタグ名が一意に一致する要素の静的テキストや class を編集する。既存の Output Validator と Proposal Store を経由し、ユーザー承認後に atomic write する。
+
 ## Git パネル
 
 - `GET /api/git/status` は従来の `changes` に加え、プロジェクト相対の `entries`（XY、パス、リネーム元、保護フラグ）、`head`、`beforeHead` を返す。
 - `GET /api/git/diff?file=...` は HEAD と作業ツリーの unified diff を返す。`expectedRoot` は任意。バイナリ、不正 UTF-8、片側が 2 MiB を超える場合は内容を返さない。出力は 512 KiB までで、行単位で切り詰める。
 - `POST /api/git/discard` は `file`、`expectedRoot`、`confirm: true` を必須とする。履歴ロック内で 1 ファイルだけを HEAD に復元し、HEAD にない新規ファイルなら index からも作業ツリーからも削除する。履歴への記録と undo は行わない。マージなどの進行中は 409 を返す。
 - `POST /api/git/resync-before` は `expectedRoot` を必須とする。ライフサイクルロック内で一時 worktree を detached HEAD に更新し、編集前の iframe だけを再生成する。snapshot と none では変更せず `resynced: false` を返す。
+- `POST /api/git/commit` の部分コミットは最大 400 パスを受け取り、選択パスを NUL 区切りで Git の標準入力に渡す。AD / RD の index にしかないパスはコミット対象から除外し、コミットできる変更が残らない場合や `.gitignore` 対象の未追跡ファイルを含む場合は 409 を返す。
 
 ## Clone And Dependencies
 
@@ -112,14 +123,20 @@ React の `_debugSource`、Vue/Svelte の private runtime property は存在す�
 
 Node dependency install は lifecycle script を無効化し、5 分 timeout で実行します。非 Node dependency install と複数候補 monorepo の app 選択は自動化しません。
 
+## デスクトップシェル（Tauri 2）
+
+- `npm run build:server` は `dist-server/index.mjs` を生成する。Tauri は配布版を `node dist-server/index.mjs --production` で直接起動し、UI と API を同一 Origin（`http://127.0.0.1:<port>`）で提供する。
+- Unix では SIGINT / SIGTERM / SIGHUP を捕捉し、サーバのプロセスグループに SIGTERM を送って最大 8 秒待つ。残ったプロセスは強制終了する。サーバの起動失敗や `dist/index.html` の未ビルド時にはエラーページを表示する。
+
 ## Verification Levels
 
 - Runtime integration: Vite + React sample、generic Node server、bundled static server、proxy HTTP/WebSocket/streaming
 - Unit/integration: framework plan、package manager、resolver、API proposal/apply/undo、security middleware、React UI
 - Build gate: package policy、TypeScript、selftests、Vitest、Vite production build
 - Runtime matrix は `npm run runtime-matrix` で本体の自動起動、HTTP 応答、プロセスツリーとポートの解放を検証します。Vite + React、Create React App、Vue CLI、Angular は配信 JavaScript 内のマーカーも検証します。2026-11-27 の WSL2 / Node 22 での実測は 19 PASS、2 SKIP、0 FAIL です。SKIP の Rails と Phoenix は CI(Ubuntu、Ruby 3.4 / Elixir 1.18)で実起動して検証します。CI 対象は README の対応範囲を参照してください。
-- Not automated: real provider requests、browser click-to-edit full flow、installer/signing
+- Browser E2E: Playwright と偽 Anthropic API で要素選択から提案・適用・Undo までを検証する。
+- Not automated: real provider requests、installer/signing
 
 ## Commercial Status
 
-この repository の現状は `COMMERCIAL-READINESS: BLOCKED` です。理由は、製品ライセンス方針、第三者 notice/SBOM の出荷手順、Anthropic 利用に伴う privacy/terms、配布 artifact、コード署名、実ブラウザ E2E、サポート/更新/脆弱性受付の運用が未確定だからです。テスト成功だけを販売可能の証明にはしません。
+この repository の現状は `COMMERCIAL-READINESS: BLOCKED` です。製品の権利・販売主体、法務承認、配布 artifact と署名、運用上の残課題は [Commercial readiness](compliance/COMMERCIAL_READINESS.md) に記録します。
