@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { api } from "../lib/api";
 import { Chat } from "./Chat";
 import { App } from "../App";
@@ -50,8 +51,10 @@ it("同じ複数ファイルは追い込み、ピン解除後は新規提案に�
   await pin();
   send("配色を変更");
   await screen.findByRole("tablist");
-  fireEvent.click(screen.getByRole("tab", { name: /styles.css/ }));
-  expect(screen.getAllByText("IDE で開く").map(a => a.getAttribute("href"))).toContain("vscode://file/demo/styles.css");
+  await userEvent.click(screen.getByRole("tab", { name: /styles.css/ }));
+  await waitFor(() => {
+    expect(screen.getAllByText("IDE で開く").map(a => a.getAttribute("href"))).toContain("vscode://file/demo/styles.css");
+  });
   send("もっと明るく");
   await screen.findByRole("tablist");
   expect(vi.mocked(api.editStream).mock.calls[1][0].previousProposalId).toBe("multi");

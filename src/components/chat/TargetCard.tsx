@@ -29,6 +29,8 @@ export function TargetCard({
   onSelectPath,
   onAddElement,
 }: Props) {
+  const source = selected?.source;
+
   return (
     <div className="border-b border-neutral-800 px-3 py-2 text-xs">
       {selected ? (
@@ -55,12 +57,14 @@ export function TargetCard({
             </div>
             <span
               className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                selected.source
-                  ? "bg-green-500/10 text-green-400 ring-1 ring-inset ring-green-500/20"
-                  : "bg-cyan-500/10 text-cyan-400 ring-1 ring-inset ring-cyan-500/20"
+                source?.approximate
+                  ? "bg-amber-500/10 text-amber-300 ring-1 ring-inset ring-amber-500/20"
+                  : source
+                    ? "bg-green-500/10 text-green-400 ring-1 ring-inset ring-green-500/20"
+                    : "bg-cyan-500/10 text-cyan-400 ring-1 ring-inset ring-cyan-500/20"
               }`}
             >
-              {selected.source ? "ソース特定済み" : "推定候補"}
+              {source?.approximate ? "ソース候補（概算）" : source ? "ソース特定済み" : "推定候補"}
             </span>
           </div>
           {selectedFrom && (
@@ -79,10 +83,8 @@ export function TargetCard({
             </div>
           )}
           <div className="text-[11px] text-neutral-300">
-            {selected.source
-              ? `${selected.source.fileName
-                  .split(/[\\/]/)
-                  .slice(-1)}:${selected.source.lineNumber}`
+            {source
+              ? `${source.fileName.split(/[\\/]/).at(-1)}${source.approximate ? "（概算）" : `:${source.lineNumber}`}`
               : "要素の特徴からソースを検索します"}
           </div>
           {selected.styles && <div className="flex flex-wrap gap-1 font-mono [overflow-wrap:anywhere]">
@@ -96,8 +98,8 @@ export function TargetCard({
               </strong>}
           </div>}
           <div className="flex flex-wrap items-center gap-1">
-            {selected.source && <IdeLink root={root} file={toRelativePath(selected.source.fileName, root)}
-              line={selected.source.lineNumber} />}
+            {source && <IdeLink root={root} file={toRelativePath(source.fileName, root)}
+              line={source.approximate ? undefined : source.lineNumber} />}
             {onAddElement && <button className="uim-chip" onClick={onAddElement}
               disabled={descriptorCount >= 5 || projectBusy || selectionModeActive}>＋要素を追加</button>}
             {onAddElement && <span className="tabular-nums text-neutral-400">{descriptorCount}/5</span>}

@@ -52,6 +52,7 @@ describe("PixelDiffModal", () => {
   it("画像の共通領域を比較し、感度と透明度を個別に反映する", async () => {
     const { putImageData, after, sources } = mockCanvas();
     render(<PixelDiffModal streamConnected={false} onClose={vi.fn()} />);
+    expect(screen.getAllByText("画像を選択")).toHaveLength(2);
     for (const side of ["Before", "After"]) {
       const file = new File([side], side + ".png", { type: "image/png" });
       await userEvent.upload(screen.getByLabelText(side + " 画像"), file);

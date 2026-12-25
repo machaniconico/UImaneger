@@ -20,6 +20,33 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
+      - name: Verify release tag matches package versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+
+          const tag = process.env.GITHUB_REF_NAME;
+          const expected = tag.replace(/^v/, '');
+          const npmPath = 'package.json';
+          const tauriPath = 'desktop/src-tauri/tauri.conf.json';
+          const cargoPath = 'desktop/src-tauri/Cargo.toml';
+          const read = path => readFileSync(path, 'utf8');
+          const cargoPackage = read(cargoPath).split(/^[ \t]*\[/m)
+            .find(section => /^package\][ \t]*(?:#.*)?\r?\n/.test(section));
+          const cargoVersion = cargoPackage?.match(/^[ \t]*version[ \t]*=[ \t]*(["'])([^"'\r\n]+)\1[ \t]*(?:#.*)?\r?$/m)?.[2];
+
+          for (const [source, version] of [
+            [npmPath, JSON.parse(read(npmPath)).version],
+            [tauriPath, JSON.parse(read(tauriPath)).version],
+            [`${cargoPath} [package]`, cargoVersion],
+          ]) {
+            if (version !== expected) {
+              console.error(`Release tag ${JSON.stringify(tag)} requires version ${JSON.stringify(expected)}, but ${source} has ${JSON.stringify(version) ?? 'no version'}.`);
+              process.exitCode = 1;
+            }
+          }
+          NODE
       - name: Install Linux Tauri dependencies
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
@@ -30,7 +57,7 @@ jobs:
       - run: npm run verify
       - run: npm run audit
       - run: npm run build:server
-      - run: npm run desktop:test
+      - run: npm run desktop:test -- --locked
 
   build-desktop:
     needs: [preflight]
@@ -69,7 +96,7 @@ jobs:
       - run: npm ci
       - name: Build desktop installers
         shell: bash
-        run: npm run desktop:build -- --bundles "$BUNDLES"
+        run: npm run desktop:build -- --bundles "$BUNDLES" -- --locked
       - name: Verify Debian package resources
         if: runner.os == 'Linux'
         shell: bash
@@ -146,12 +173,31 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           assets=(artifacts/*.{deb,exe,msi,dmg} artifacts/{SHA256SUMS.txt,sbom.cdx.json,THIRD_PARTY_NOTICES.md})
-          if draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft'); then
-            if [[ "$draft" != true ]]; then
-              echo "Refusing to modify a published release" >&2
+          release_lookup=$(mktemp -d)
+          trap 'rm -rf -- "$release_lookup"' EXIT
+          view_status=0
+          gh release view "$TAG" --json isDraft,assets \
+            > "$release_lookup/view.json" 2> "$release_lookup/view.stderr" || view_status=$?
+
+          if (( view_status == 0 )); then
+            if ! jq -e '.isDraft == true' "$release_lookup/view.json" > /dev/null; then
+              echo "Refusing to modify release $TAG because it is not a draft" >&2
               exit 1
             fi
+            jq -j '.assets[].name + "\u0000"' "$release_lookup/view.json" > "$release_lookup/asset-names"
             gh release upload "$TAG" --clobber "${assets[@]}"
-          else
+
+            while IFS= read -r -d '' existing_asset; do
+              for asset in "${assets[@]}"; do
+                if [[ "$existing_asset" == "${asset##*/}" ]]; then
+                  continue 2
+                fi
+              done
+              gh release delete-asset --yes -- "$TAG" "$existing_asset"
+            done < "$release_lookup/asset-names"
+          elif grep -iq 'release not found' "$release_lookup/view.stderr"; then
             gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes "" "${assets[@]}"
+          else
+            cat "$release_lookup/view.stderr" >&2
+            exit 1
           fi
