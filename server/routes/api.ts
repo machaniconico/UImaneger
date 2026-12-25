@@ -1,3 +1,4 @@
+import { applyQuickEdit, isQuickEditOperation } from "../lib/edit/quick-edit.ts";
 import {
   CheckpointValidationError, clearCheckpoints, createCheckpoint, deleteCheckpoint,
   getCheckpoint, isCheckpointValid, listCheckpoints, shiftCheckpoints,
@@ -2842,6 +2843,63 @@ function storeFileProposal(
   };
 }
 
+api.post("/edit/quick", async c => {
+  ensureStoresForCurrentRoot();
+  const entryRoot = getRoot();
+  const epoch = projectEpoch;
+  const body = await readJsonBody(c);
+  if (body instanceof Response) return body;
+  const parsed = parseExpectedRoot(body.expectedRoot);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const root = getRoot();
+  if (checkExpectedRoot(root, parsed.expectedRoot, entryRoot) || pendingSwitches)
+    return c.json(editFailure("PROJECT_CHANGED", PROJECT_SWITCHED_ERROR), 409);
+  if (!root) return c.json({ error: "プロジェクト未オープン" }, 400);
+  const error = validateDescriptor(body.descriptor);
+  if (error) return c.json({ error }, 400);
+  const { source, tag } = remapBeforeSource(root, body.descriptor as DomDescriptor);
+  if (!source?.fileName?.trim() || source.fileName.includes("\0") ||
+      !Number.isSafeInteger(source.lineNumber) || source.lineNumber < 1)
+    return c.json({ error: "descriptor.source にファイル名と正の行番号が必要です。" }, 400);
+  const { operation } = body;
+  if (!isQuickEditOperation(operation)) return c.json({ error: "operation が不正です。" }, 400);
+
+  const paths = sourceFileCandidates(root, source.fileName);
+  const file = paths.find(path => inRoot(root, path) && existsSync(path)) ?? paths[0];
+  if (!file) return c.json({ error: "ファイル名が不正です。" }, 400);
+  const relFile = portableRelative(root, file);
+  try {
+    const { real: realFile, stat } = checkedFileTarget(root, file);
+    if (!stat) return c.json({ error: "ファイルが存在しません。" }, 404);
+    if (!stat.isFile()) return c.json({ error: "通常ファイルではありません。" }, 400);
+    const originalBytes = await readEditableFile(file, root);
+    if (!isCurrentProject(root, epoch) || pendingSwitches)
+      return c.json(editFailure("PROJECT_CHANGED", PROJECT_SWITCHED_ERROR), 409);
+    const decoded = decodeEditableUtf8(originalBytes);
+    if (!decoded.ok) return c.json({ error: decoded.error }, 400);
+    const { text: original, hadBom } = decoded;
+    const line = source.lineNumber;
+    const result = applyQuickEdit(original, line, operation, { targetTag: tag, filePath: file });
+    if (!result.ok) return c.json({ ok: false, code: result.code, error: result.reason });
+    const proposed = result.content;
+    const diff = createUnifiedDiff(original, proposed, relFile);
+    if (!diff) return c.json({ ok: false, code: "NO_CHANGE", error: "変更はありません。" });
+    const target = { file, realFile, relFile, originalBytes, original, proposed, hadBom };
+    const proposal = storeFileProposal(root, [target], new Map([[relFile, diff]]), {
+      instruction: operation.kind === "text" ? "文言置換" : "クラス追加/削除",
+      confidence: "high", line, multi: false,
+    });
+    const response = finalizeProposalResult(root, epoch, proposal);
+    return c.json(response.body, response.status);
+  } catch (e) {
+    if (e instanceof GitRequestError) return c.json({ code: e.code, error: e.message }, e.status);
+    if (e instanceof EditFileReadError)
+      return c.json({ error: editFileReadErrorMessage(relFile, e) },
+        e.kind === "too-large" ? 413 : e.kind === "outside" ? 403 : 400);
+    throw e;
+  }
+});
+
 /** 候補選択時: 指定ファイルで提案を作る。 */
 api.post("/edit/candidate", async (c) => {
   const entryRoot = getRoot();
@@ -4063,7 +4121,7 @@ function gitRoot(expected?: string, entryRoot?: string | null) {
   return root;
 }
 
-function gitTarget(root: string, file: string) {
+function checkedFileTarget(root: string, file: string) {
   const abs = resolve(root, file);
   const rel = portableRelative(root, abs);
   const outside = new GitRequestError(403, "OUT_OF_ROOT", "プロジェクト外のパスです。");
@@ -4089,7 +4147,7 @@ function gitTarget(root: string, file: string) {
 }
 
 async function classifyGitFile(root: string, file: string, discard: boolean) {
-  const target = gitTarget(root, file);
+  const target = checkedFileTarget(root, file);
   const { rel, stat } = target;
   const head = await gitHead(root);
   if (!head) {
@@ -4151,7 +4209,7 @@ async function gitDiff(root: string, file: string) {
 async function discardGitFile(root: string, file: string) {
   const { abs, rel, real, stat, head, blob, index, pathspec } = await classifyGitFile(root, file, true);
   const assertTarget = () => {
-    const now = gitTarget(root, rel);
+    const now = checkedFileTarget(root, rel);
     if (now.real !== real || now.stat?.ino !== stat?.ino || (now.stat && !now.stat.isFile())) {
       throw new GitRequestError(403, "OUT_OF_ROOT", "対象ファイルが変わりました。");
     }
@@ -4333,7 +4391,7 @@ async function selectedGitFiles(root: string, files: unknown) {
     if (file.split(/[\\/]/).includes(".."))
       throw new GitRequestError(403, "OUT_OF_ROOT", "親ディレクトリは指定できません。");
     if (!file.trim()) throw new GitRequestError(400, "INVALID_FILE", "ファイル名を指定してください。");
-    const { rel, stat } = gitTarget(root, file);
+    const { rel, stat } = checkedFileTarget(root, file);
     if (stat && !stat.isFile()) throw new GitRequestError(400, "NOT_REGULAR_FILE", NOT_REGULAR_FILE_ERROR);
     paths.add(rel);
     if (stat) toStage.add(rel);

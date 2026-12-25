@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -228,4 +228,83 @@ it("20件を超える保存を拒否し、プロジェクトを切り替える�
   mkdirSync(other);
   await openProject(other, { command: "echo ready" });
   expect(await (await app.request(checkpoints)).json()).toEqual({ checkpoints: [] });
+});
+
+const quickOperation = { kind: "text", oldText: "保存", newText: "登録" };
+function quick(fileName: string, operation: unknown = quickOperation, expectedRoot = root) {
+  return app.request("/api/edit/quick", {
+    method: "POST", body: JSON.stringify({
+      descriptor: { tag: "button", source: { fileName, lineNumber: 1 } }, operation, expectedRoot,
+    }),
+  });
+}
+
+it("API キーなしで即時提案を作成し、承認時だけ atomic write して Undo で元のバイト列に戻す", async () => {
+  vi.stubEnv("ANTHROPIC_API_KEY", undefined);
+  const file = join(root, "Button.tsx");
+  const original = Buffer.from("\uFEFFexport default <button>保存</button>\r\n");
+  writeFileSync(file, original);
+  const response = await quick(file);
+  expect(response.status).toBe(200);
+  const proposal = await response.json();
+  expect(proposal).toMatchObject({
+    ok: true, relFile: "Button.tsx", diff: expect.stringContaining("登録"),
+    validation: { blocking: false }, proposalId: expect.any(String),
+  });
+  expect(__stores.proposalStore.get(proposal.proposalId)?.originalBytes).toEqual(original);
+  expect(readFileSync(file)).toEqual(original);
+  expect(rename).not.toHaveBeenCalled();
+  const applied = await app.request("/api/edit/apply", {
+    method: "POST", body: JSON.stringify({ proposalId: proposal.proposalId, expectedRoot: root }),
+  });
+  expect(applied.status).toBe(200);
+  expect(rename).toHaveBeenCalledWith(expect.any(String), file);
+  expect(readFileSync(file, "utf8")).toBe(original.toString().replace("保存", "登録"));
+  expect((await app.request("/api/edit/undo", { method: "POST" })).status).toBe(200);
+  expect(readFileSync(file)).toEqual(original);
+});
+
+it("即時編集は保護パス・ルート外・リンク・不正な入力と非UTF-8を拒否する", async () => {
+  const file = join(root, "Button.tsx");
+  writeFileSync(file, "<button>保存</button>");
+  symlinkSync(file, join(root, "link.tsx"));
+  for (const path of [".uim/recipes.json", "../outside.tsx", "link.tsx"])
+    expect((await quick(path)).status).toBe(403);
+  expect((await quick(file, quickOperation, "other")).status).toBe(409);
+  expect((await quick(file, { kind: "class", add: [123] })).status).toBe(400);
+  writeFileSync(file, Buffer.from([0xff]));
+  expect((await quick(file)).status).toBe(400);
+  expect(__stores.proposalStore.size).toBe(0);
+});
+
+it("静的な候補が一意でない場合は提案を登録せず NEEDS_LLM を返す", async () => {
+  writeFileSync(join(root, "Button.tsx"), "<><button>保存</button><button>保存</button></>");
+  const response = await quick("Button.tsx");
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ ok: false, code: "NEEDS_LLM", error: expect.any(String) });
+  expect(__stores.proposalStore.size).toBe(0);
+});
+
+it("クラスが変わらなければ NO_CHANGE、変わる場合も承認まではディスクを変更しない", async () => {
+  const file = join(root, "Button.tsx");
+  const original = '<button className="old">保存</button>';
+  writeFileSync(file, original);
+  const unchanged = await quick("Button.tsx", { kind: "class", add: ["old"] });
+  expect(unchanged.status).toBe(200);
+  expect(await unchanged.json()).toMatchObject({ ok: false, code: "NO_CHANGE" });
+  expect(__stores.proposalStore.size).toBe(0);
+  const response = await quick("Button.tsx", { kind: "class", add: ["new"], remove: ["old"] });
+  expect(await response.json()).toMatchObject({ ok: true, diff: expect.stringContaining('className="new"') });
+  expect(readFileSync(file, "utf8")).toBe(original);
+});
+
+it("HTML の script 内の文字列は NEEDS_LLM を返し、提案を登録しない", async () => {
+  const file = join(root, "index.html");
+  const original = `<script>const html = '<button>保存</button>';</script>`;
+  writeFileSync(file, original);
+  const response = await quick("index.html");
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ ok: false, code: "NEEDS_LLM", error: expect.any(String) });
+  expect(__stores.proposalStore.size).toBe(0);
+  expect(readFileSync(file, "utf8")).toBe(original);
 });

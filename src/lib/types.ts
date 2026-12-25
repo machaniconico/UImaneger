@@ -1,3 +1,5 @@
+export type { QuickEditOperation } from "../../server/lib/edit/quick-edit.ts";
+
 export type TargetPlatform = "web" | "desktop" | "mobile";
 export type PreviewMode = "iframe" | "stream";
 export type DescriptorAdapter = "dom" | "cdp" | "flutter" | "android" | "ios" | "a11y";
@@ -141,6 +143,7 @@ export interface GenerationUsage {
 }
 
 export type EditErrorCode =
+  | "NEEDS_LLM" | "NO_CHANGE"
   | "STALE_CHECKPOINT" | "STALE_PROPOSAL" | "PROPOSAL_EXPIRED" | "PROJECT_CHANGED" | "AMBIGUOUS_SOURCE"
   | "OUTPUT_TRUNCATED" | "RATE_LIMITED" | "INVALID_OUTPUT" | "ROLLBACK_INCOMPLETE";
 

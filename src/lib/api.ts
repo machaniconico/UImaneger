@@ -6,6 +6,7 @@ import type {
   EditCheckpoint,
   EditContextPreview,
   EditProposal,
+  QuickEditOperation,
   EditRecipe,
   HistoryEntry,
   ImageAttachment,
@@ -476,6 +477,8 @@ export const api = {
       instruction,
       ...(expectedRoot ? { expectedRoot } : {}),
     }),
+  quickEdit: (body: { descriptor: DomDescriptor; operation: QuickEditOperation; expectedRoot?: string }) =>
+    post<EditProposal>("/api/edit/quick", body),
   editStream,
   editDerive: (body: { proposalId: string; expectedRoot: string; selections: EditSelection[] }) =>
     post<EditProposal>("/api/edit/derive", body),

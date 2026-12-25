@@ -1,3 +1,4 @@
+import { QuickEditBar } from "./chat/QuickEditBar.tsx";
 import { RecipePicker } from "./chat/RecipePicker.tsx";
 import { TargetCard, descriptorLabel } from "./chat/TargetCard.tsx";
 import { EditMessageLog, type Generation, type Msg } from "./chat/EditMessageLog.tsx";
@@ -12,6 +13,7 @@ import type {
   DomDescriptor,
   EditContextPreview,
   EditProposal,
+  QuickEditOperation,
 } from "../lib/types.ts";
 import { api, getErrorMessage } from "../lib/api.ts";
 import {
@@ -582,8 +584,40 @@ export function Chat({
     }
   }
 
+  async function quickEdit(operation: QuickEditOperation) {
+    if (!selected?.source || busy || projectBusy) return;
+    setBusy(true);
+    setRecovery(undefined);
+    try {
+      const result = await api.quickEdit({ descriptor: selected, operation, expectedRoot: root || undefined });
+      if (!aliveRef.current) return;
+      if (!result.ok) {
+        const reason = result.error || "即時差分を作成できませんでした。";
+        return result.code === "NEEDS_LLM" ? reason + " 通常の編集指示をお試しください。" : reason;
+      }
+      setEditDescriptor(selected);
+      setEditTargets([selected]);
+      setEditFiles([]);
+      setLastInstruction("");
+      setInstructionChain([]);
+      setImageChain([]);
+      lastImagesRef.current = [];
+      handleProposal(result);
+    } catch (e) {
+      if (!aliveRef.current) return;
+      reportFailure(e);
+      return getErrorMessage(e);
+    } finally {
+      if (aliveRef.current) setBusy(false);
+    }
+  }
+
+  const regenerateProposal = recovery === "STALE_PROPOSAL" || recovery === "PROPOSAL_EXPIRED";
+  const canRetry = regenerateProposal ? instructionChain.length > 0
+    : recovery === "RATE_LIMITED" && Boolean(lastInstruction);
+
   async function send(retry = false, resolved?: DomDescriptor) {
-    const regenerate = !resolved && retry && (recovery === "STALE_PROPOSAL" || recovery === "PROPOSAL_EXPIRED");
+    const regenerate = !resolved && retry && regenerateProposal;
     const text = regenerate ? instructionChain.join("\n") : retry ? lastInstruction : instruction.trim();
     if (!text || (!resolved && !canEdit) || busy || projectBusy) return;
     // 画像の読み込み中は送らない(読込中の画像が送信から漏れ、失敗時の復元で消えるのを防ぐ)
@@ -1137,6 +1171,15 @@ export function Chat({
         onAddElement={onAddElement}
       />
 
+      {selected?.source && (
+        <QuickEditBar
+          key={JSON.stringify([root, selected.source, selected.domPath, selected.textSnippet])}
+          text={selected.textSnippet ?? ""}
+          disabled={busy || projectBusy || hasPendingSuggestion}
+          onSubmit={quickEdit}
+        />
+      )}
+
       {/* ファイルのピン留め */}
       <div className="border-b border-neutral-800 px-3 py-2">
         <FilePicker
@@ -1165,7 +1208,7 @@ export function Chat({
         sameTarget={sameTarget}
         hasDraft={hasDraft}
         retryDisabled={busy || projectBusy || attachingCount > 0 || !hasKey}
-        onRetry={() => void send(true)}
+        onRetry={canRetry ? () => void send(true) : undefined}
         onEditInstruction={() => textareaRef.current?.focus()}
         onShowGit={onShowGit}
       >

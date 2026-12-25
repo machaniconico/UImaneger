@@ -31,7 +31,7 @@ interface Props {
   sameTarget: boolean;
   hasDraft: boolean;
   retryDisabled: boolean;
-  onRetry: () => void;
+  onRetry?: () => void;
   onEditInstruction: () => void;
   onShowGit?: () => void;
   children: ReactNode;
@@ -58,7 +58,6 @@ export function EditMessageLog({
   children,
 }: Props) {
   const sent = proposal?.sentContext;
-  const canRetry = recovery === "STALE_PROPOSAL" || recovery === "PROPOSAL_EXPIRED" || recovery === "RATE_LIMITED";
 
   return (
     <div
@@ -157,7 +156,7 @@ export function EditMessageLog({
       {recovery && (
         <div role="alert" className="space-y-2 rounded border border-warning/40 bg-surface p-2 text-xs leading-relaxed text-warning">
           <p>{recoveryHints[recovery]}</p>
-          {canRetry && (
+          {onRetry && (
             <>
               {!sameTarget && <p>元の編集対象を選び直してください。</p>}
               {hasDraft && <p>新しい下書きや添付があるため、内容を確認してから送信してください。</p>}

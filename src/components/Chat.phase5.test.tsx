@@ -59,3 +59,63 @@ it("現在の指示を保存し、自分のレシピだけを削除できる", a
   expect(api.deleteEditRecipe).toHaveBeenCalledWith("mine");
   expect(api.editStream).not.toHaveBeenCalled();
 });
+
+const sourceTarget = { ...selected, textSnippet: "保存", source: { fileName: "Button.tsx", lineNumber: 3 } };
+function openQuickEdit(hasKey = false) {
+  expect(screen.queryByRole("button", { name: "即時編集 (LLM不要)" })).toBeNull();
+  cleanup();
+  render(<Chat root="/demo" selected={sourceTarget} hasKey={hasKey} />);
+  fireEvent.click(button("即時編集 (LLM不要)"));
+}
+
+it("ソースがあれば API キーなしで即時差分を作成して承認待ちにする", async () => {
+  const quick = vi.spyOn(api, "quickEdit").mockResolvedValue({
+    ok: true, proposalId: "quick", relFile: "Button.tsx", diff: "@@ -1 +1 @@\n-保存\n+登録\n",
+  });
+  const apply = vi.spyOn(api, "applyEdit").mockResolvedValue({ ok: true });
+  openQuickEdit();
+  fireEvent.click(button("文言置換"));
+  fireEvent.change(screen.getByLabelText("置換後の文言"), { target: { value: "登録" } });
+  fireEvent.click(button("即時差分を作成"));
+  const approve = await screen.findByText("承認して適用");
+  expect(quick).toHaveBeenCalledWith({ descriptor: sourceTarget, expectedRoot: "/demo",
+    operation: { kind: "text", oldText: "保存", newText: "登録" } });
+  expect(api.editStream).not.toHaveBeenCalled();
+  expect(apply).not.toHaveBeenCalled();
+  fireEvent.click(approve);
+  await waitFor(() => expect(apply).toHaveBeenCalledWith("quick", "/demo"));
+});
+
+it("クラスの追加・削除を渡し、NEEDS_LLM の理由を表示する", async () => {
+  const quick = vi.spyOn(api, "quickEdit").mockResolvedValue({
+    ok: false, code: "NEEDS_LLM", error: "対象が複数あります。",
+  });
+  openQuickEdit();
+  fireEvent.click(button("クラス追加/削除"));
+  fireEvent.change(screen.getByLabelText("追加するクラス"), { target: { value: "a b" } });
+  fireEvent.change(screen.getByLabelText("削除するクラス"), { target: { value: "c" } });
+  fireEvent.click(button("即時差分を作成"));
+  expect(await screen.findByText(/対象が複数あります/)).toBeTruthy();
+  expect(quick).toHaveBeenCalledWith({ descriptor: sourceTarget, expectedRoot: "/demo",
+    operation: { kind: "class", add: ["a", "b"], remove: ["c"] } });
+  expect(api.editStream).not.toHaveBeenCalled();
+  expect(screen.queryByText("承認して適用")).toBeNull();
+});
+
+it.each([
+  ["STALE_PROPOSAL", "最新の内容から再提案"],
+  ["PROPOSAL_EXPIRED", "指示を復元して再生成"],
+  ["RATE_LIMITED", "再試行"],
+] as const)("即時編集の適用が %s なら警告だけを出し、再送ボタンを表示しない", async (editCode, label) => {
+  vi.spyOn(api, "quickEdit").mockResolvedValue({
+    ok: true, proposalId: "quick", relFile: "Button.tsx", diff: "@@ -1 +1 @@\n-保存\n+登録\n",
+  });
+  vi.spyOn(api, "applyEdit").mockResolvedValue({ ok: false, editCode });
+  openQuickEdit(true);
+  fireEvent.click(button("文言置換"));
+  fireEvent.change(screen.getByLabelText("置換後の文言"), { target: { value: "登録" } });
+  fireEvent.click(button("即時差分を作成"));
+  fireEvent.click(await screen.findByText("承認して適用"));
+  await screen.findByRole("alert");
+  expect(screen.queryByRole("button", { name: label })).toBeNull();
+});
