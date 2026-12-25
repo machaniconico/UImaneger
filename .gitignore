@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-server/
 .env
 .env.local
 *.log
@@ -10,3 +11,4 @@ dist/
 /test-results/
 acceptance-report.json
 desktop/src-tauri/target/
+desktop/src-tauri/gen/schemas/

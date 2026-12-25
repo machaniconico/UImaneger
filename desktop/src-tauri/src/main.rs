@@ -1,107 +1,502 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 use tauri::Manager;
 
 struct ServerChild(Mutex<Option<Child>>);
 
-impl Drop for ServerChild {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.0.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+impl ServerChild {
+    fn stop(&self) {
+        // Concurrent shutdown paths must wait until the group has been reaped.
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = slot.take() {
+            stop_server_child(&mut child);
         }
     }
 }
 
+impl Drop for ServerChild {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(unix)]
+static SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+fn install_shutdown_handlers() -> std::io::Result<()> {
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+
+    extern "C" fn record_signal(sig: i32) {
+        SHUTDOWN_SIGNAL.store(sig, Ordering::Relaxed);
+    }
+
+    for sig in [2, 15, 1] {
+        // SIGINT, SIGTERM, SIGHUP
+        // SAFETY: the handler has static lifetime and only performs an atomic store.
+        // Use a raw return value because SIG_ERR and SIG_DFL are not functions.
+        if unsafe { signal(sig, record_signal) } == usize::MAX {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn exit_if_signaled(server: &ServerChild) {
+    let sig = SHUTDOWN_SIGNAL.load(Ordering::Relaxed);
+    if sig != 0 {
+        server.stop();
+        std::process::exit(128 + sig);
+    }
+}
+
+#[cfg(unix)]
+fn watch_shutdown_signals(server: &Arc<ServerChild>) {
+    // Keep Drop effective if Tauri setup fails or the app returns normally.
+    let server = Arc::downgrade(server);
+    std::thread::spawn(move || {
+        while server.strong_count() != 0 {
+            if SHUTDOWN_SIGNAL.load(Ordering::Relaxed) != 0 {
+                if let Some(server) = server.upgrade() {
+                    exit_if_signaled(&server);
+                }
+                return;
+            }
+            sleep(Duration::from_millis(50));
+        }
+    });
+}
+
+#[cfg(unix)]
+fn signal_server_group(pid: u32, signal: &str) -> bool {
+    let mut kill = Command::new("kill");
+    kill.arg(signal);
+    #[cfg(not(target_os = "macos"))]
+    kill.arg("--");
+    kill.arg(format!("-{pid}"))
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn stop_server_child(child: &mut Child) {
+    #[cfg(not(unix))]
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        signal_server_group(pid, "-TERM");
+        // Allow the server's 6-second hard shutdown timer to finish cleanup.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            // A launcher can exit before the server it spawned.
+            if matches!(child.try_wait(), Ok(Some(_))) && !signal_server_group(pid, "-0") {
+                return;
+            }
+            sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        signal_server_group(pid, "-KILL");
+    }
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .arg("/PID")
+        .arg(child.id().to_string())
+        .args(["/T", "/F"])
+        .status();
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn find_free_loopback_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .and_then(|l| l.local_addr())
         .map(|addr| addr.port())
         .unwrap_or(5174)
 }
 
-fn wait_for_health(port: u16, timeout: Duration) -> bool {
+fn check_running(server: &ServerChild) -> Result<(), String> {
+    #[cfg(unix)]
+    exit_if_signaled(server);
+    let mut slot = server.0.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(child) = slot.as_mut() else {
+        return Err("サーバは停止しました。".into());
+    };
+    match child.try_wait() {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) => Err(format!("サーバが起動中に終了しました ({status})。")),
+        Err(err) => Err(format!("サーバの状態を確認できませんでした ({err})。")),
+    }
+}
+
+fn wait_for_health(server: &ServerChild, port: u16, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let req = format!(
-        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-    );
+    let req =
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let addr = (Ipv4Addr::LOCALHOST, port).into();
+    let probe_timeout = Duration::from_millis(300);
     while Instant::now() < deadline {
-        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-            if stream.write_all(req.as_bytes()).is_ok() {
-                let mut buf = [0u8; 64];
-                if let Ok(n) = stream.read(&mut buf) {
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    if text.contains("200") {
-                        return true;
-                    }
-                }
+        check_running(server)?;
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, probe_timeout) {
+            let mut status = [0; 13];
+            if stream.set_read_timeout(Some(probe_timeout)).is_ok()
+                && stream.write_all(req.as_bytes()).is_ok()
+                && stream.read_exact(&mut status).is_ok()
+                && matches!(&status, b"HTTP/1.1 200 " | b"HTTP/1.0 200 ")
+            {
+                return check_running(server);
             }
         }
-        std::thread::sleep(Duration::from_millis(120));
+        sleep(Duration::from_millis(120));
     }
-    false
+    check_running(server)?;
+    Err(format!(
+        "{} 秒以内に /health が HTTP 200 を返しませんでした。",
+        timeout.as_secs()
+    ))
 }
 
-fn resolve_repo_root() -> PathBuf {
-    if let Ok(custom) = std::env::var("UIM_DESKTOP_ROOT") {
-        return PathBuf::from(custom);
+fn resolve_server_launch(root: &Path) -> Command {
+    let bundle = root.join("dist-server/index.mjs");
+    let tsx = root.join("node_modules/tsx/dist/cli.mjs");
+    let source = root.join("server/index.ts");
+    if bundle.is_file() {
+        let mut cmd = Command::new("node");
+        cmd.arg(bundle).arg("--production");
+        cmd
+    } else if tsx.is_file() && source.is_file() {
+        let mut cmd = Command::new("node");
+        cmd.arg(tsx).arg(source).arg("--production");
+        cmd
+    } else {
+        let mut cmd = Command::new(if cfg!(windows) { "npm.cmd" } else { "npm" });
+        cmd.args(["run", "start", "--", "--production"]);
+        cmd
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn spawn_local_server(port: u16) -> Option<Child> {
-    let root = resolve_repo_root();
-    let npm_bin = if cfg!(windows) { "npm.cmd" } else { "npm" };
-    Command::new(npm_bin)
-        .args(["run", "start", "--", "--production"])
+fn check_frontend_dist(root: &Path) -> Result<(), String> {
+    if root.join("dist").join("index.html").is_file() {
+        Ok(())
+    } else {
+        Err("UI が未ビルドです（npm run build を実行してください）".into())
+    }
+}
+
+fn start_server(port: u16) -> Result<Child, String> {
+    let root = std::path::absolute(
+        std::env::var_os("UIM_DESKTOP_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".")),
+    )
+    .map_err(|err| format!("プロジェクトルートを開けません ({err})。"))?;
+    check_frontend_dist(&root)?;
+    // Do not accept a health response from a server already using the port.
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .map_err(|err| format!("ポートを使用できません ({err})。"))?;
+    let mut cmd = resolve_server_launch(&root);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = cmd
         .current_dir(root)
         .env("UIM_HOST", "127.0.0.1")
         .env("UIM_SERVER_PORT", port.to_string())
         .spawn()
-        .ok()
+        .map_err(|err| {
+            format!(
+                "{} を起動できません ({err})。",
+                cmd.get_program().to_string_lossy()
+            )
+        })?;
+    Ok(child)
 }
 
-fn main() {
+fn startup_error_data_url(port: u16, reason: &str) -> String {
+    let reason = reason
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;");
+    let html = format!(
+        r#"<!doctype html><html lang="ja"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'">
+<title>UImaneger 起動エラー</title>
+<h1>ローカルサーバを起動できません</h1>
+<p>127.0.0.1:{port} — {reason}</p>
+<p>ポートの使用状況、Node.js の PATH、UIM_DESKTOP_ROOT と .env を確認してください。</p>
+<p>プロジェクトルートで npm run build と npm run build:server を実行後、再起動してください。</p></html>"#
+    );
+    let mut url = String::from("data:text/html;charset=utf-8,");
+    for byte in html.bytes() {
+        write!(url, "%{byte:02X}").unwrap();
+    }
+    url
+}
+
+fn main() -> tauri::Result<()> {
     let port = std::env::var("UIM_SERVER_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
+        .filter(|&v| v != 0)
         .unwrap_or_else(find_free_loopback_port);
 
-    let child = spawn_local_server(port);
-    let _ = wait_for_health(port, Duration::from_secs(15));
-    let target_url = format!("http://127.0.0.1:{port}/");
+    #[cfg(unix)]
+    install_shutdown_handlers()?;
+    let server = Arc::new(ServerChild(Mutex::new(None)));
+    // Publish the child before the watcher can act on a pending signal.
+    let launch = start_server(port).map(|child| {
+        *server.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+    });
+    #[cfg(unix)]
+    watch_shutdown_signals(&server);
+    let health = launch.and_then(|()| wait_for_health(&server, port, Duration::from_secs(15)));
+    let target_url = match health {
+        Ok(()) => format!("http://127.0.0.1:{port}/"),
+        Err(reason) => {
+            server.stop();
+            startup_error_data_url(port, &reason)
+        }
+    };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(ServerChild(Mutex::new(child)))
+        .manage(server)
         .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
-                if let Ok(url) = target_url.parse() {
-                    let _ = window.navigate(url);
-                }
+                window.navigate(target_url.parse()?)?;
             }
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                let state = window.state::<ServerChild>();
-                if let Ok(mut guard) = state.0.lock() {
-                    if let Some(mut child) = guard.take() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                }
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<Arc<ServerChild>>().stop();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running UImaneger desktop shell");
+        .build(tauri::generate_context!())?
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                app_handle.state::<Arc<ServerChild>>().stop();
+            }
+        });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn frontend_dist_requires_index_file() {
+        let root = std::env::temp_dir().join(format!("uim-dist-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let index = root.join("dist/index.html");
+        let missing = check_frontend_dist(&root);
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(index, "").unwrap();
+        let built = check_frontend_dist(&root);
+        fs::remove_dir_all(root).unwrap();
+        assert!(missing.unwrap_err().contains("npm run build"));
+        assert_eq!(built, Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_signal_reaps_server_before_exit() {
+        use std::process::Stdio;
+
+        // Isolate process-wide handlers and process::exit from the test runner.
+        const MODE: &str = "UIM_TEST_SHUTDOWN_SIGNAL";
+        if let Ok(signal) = std::env::var(MODE) {
+            install_shutdown_handlers().unwrap();
+            let child = Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            println!("server-pid={}", child.id());
+            let server = Arc::new(ServerChild(Mutex::new(Some(child))));
+            assert!(Command::new("kill")
+                .args([&signal, &std::process::id().to_string()])
+                .status()
+                .unwrap()
+                .success());
+            if signal == "-TERM" {
+                watch_shutdown_signals(&server);
+                sleep(Duration::from_secs(3));
+            } else {
+                // Exercise startup independently of the polling thread.
+                let _ = wait_for_health(&server, 0, Duration::from_secs(3));
+            }
+            panic!("shutdown signal was missed");
+        }
+
+        for (signal, code) in [("-TERM", 143), ("-INT", 130), ("-HUP", 129)] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::shutdown_signal_reaps_server_before_exit",
+                    "--nocapture",
+                ])
+                .env(MODE, signal)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let pid = stdout
+                .split_once("server-pid=")
+                .unwrap()
+                .1
+                .lines()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                !signal_server_group(pid, "-0"),
+                "{signal} left group {pid} alive"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_server_and_sleep_in_same_process_group() {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
+        // Report readiness after installing the handler and starting sleep.
+        // The shell must reap sleep before it can exit successfully.
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(
+                r#"
+                trap 'wait "$pid"; exit 0' TERM
+                sleep 30 &
+                pid=$!
+                echo "$pid"
+                wait "$pid"
+                exit 1
+            "#,
+            )
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid = line.trim().parse::<u32>().unwrap();
+        stop_server_child(&mut child);
+        assert!(child.try_wait().unwrap().unwrap().success());
+        assert!(!Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    fn assert_launch(files: &[&str], program: &str, args: &[&str]) {
+        let root = std::env::temp_dir().join(format!(
+            "uim launch {}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&root).unwrap();
+        for file in files {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let cmd = resolve_server_launch(&root);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(cmd.get_program(), program);
+        let expected: Vec<_> = args
+            .iter()
+            .map(|arg| {
+                if arg.contains('/') {
+                    root.join(arg).into_os_string()
+                } else {
+                    (*arg).into()
+                }
+            })
+            .collect();
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), expected);
+    }
+
+    const BUNDLE: &str = "dist-server/index.mjs";
+    const TSX: &str = "node_modules/tsx/dist/cli.mjs";
+    const SOURCE: &str = "server/index.ts";
+
+    #[test]
+    fn prefers_bundle_over_tsx() {
+        assert_launch(&[BUNDLE, TSX, SOURCE], "node", &[BUNDLE, "--production"]);
+    }
+
+    #[test]
+    fn runs_tsx_directly() {
+        assert_launch(&[TSX, SOURCE], "node", &[TSX, SOURCE, "--production"]);
+    }
+
+    #[test]
+    fn falls_back_to_npm_without_both_files() {
+        for files in [&[][..], &[TSX], &[SOURCE]] {
+            assert_launch(
+                files,
+                if cfg!(windows) { "npm.cmd" } else { "npm" },
+                &["run", "start", "--", "--production"],
+            );
+        }
+    }
+
+    #[test]
+    fn escapes_startup_reason_before_url_encoding() {
+        let url = startup_error_data_url(54321, "<script>\"&'#%");
+        let parsed = tauri::Url::parse(&url).unwrap();
+        let encoded = parsed
+            .as_str()
+            .strip_prefix("data:text/html;charset=utf-8,")
+            .unwrap();
+        let bytes = encoded
+            .split('%')
+            .skip(1)
+            .map(|s| u8::from_str_radix(s, 16).unwrap())
+            .collect();
+        let html = String::from_utf8(bytes).unwrap();
+        assert!(html.contains("127.0.0.1:54321"));
+        assert!(html.contains("&lt;script&gt;&quot;&amp;&#39;#%"));
+        assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn free_port_can_be_bound_on_loopback() {
+        let port = find_free_loopback_port();
+        assert_ne!(port, 0);
+        let _listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    }
 }
