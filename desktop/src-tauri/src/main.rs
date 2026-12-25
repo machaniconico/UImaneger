@@ -1,10 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 #[cfg(unix)]
@@ -13,6 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use tauri::Manager;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 struct ServerChild(Mutex<Option<Child>>);
 
@@ -118,6 +124,7 @@ fn stop_server_child(child: &mut Child) {
     }
     #[cfg(windows)]
     let _ = Command::new("taskkill")
+        .creation_flags(CREATE_NO_WINDOW)
         .arg("/PID")
         .arg(child.id().to_string())
         .args(["/T", "/F"])
@@ -202,13 +209,59 @@ fn check_frontend_dist(root: &Path) -> Result<(), String> {
     }
 }
 
-fn start_server(port: u16) -> Result<Child, String> {
-    let root = std::path::absolute(
-        std::env::var_os("UIM_DESKTOP_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(".")),
-    )
-    .map_err(|err| format!("プロジェクトルートを開けません ({err})。"))?;
+fn resolve_app_root(
+    env_root: Option<&OsStr>,
+    resource_dir: Option<&Path>,
+    cwd: &Path,
+    use_resource_dir: bool,
+) -> (PathBuf, bool) {
+    if let Some(root) = env_root.filter(|root| !root.is_empty()) {
+        return (PathBuf::from(root), false);
+    }
+    if let Some(root) = resource_dir.filter(|root| {
+        use_resource_dir
+            && root.join("dist/index.html").is_file()
+            && root.join("dist-server/index.mjs").is_file()
+    }) {
+        return (root.to_path_buf(), true);
+    }
+    (cwd.to_path_buf(), false)
+}
+
+fn strip_windows_verbatim_str(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(drive) = raw.strip_prefix(r"\\?\") {
+        if matches!(drive.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic()) {
+            return drive.to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path.to_str()
+        .map(strip_windows_verbatim_str)
+        .map(PathBuf::from)
+        .unwrap_or(path)
+}
+
+fn resolve_workspaces_dir(
+    env_val: Option<&OsStr>,
+    using_packaged_resources: bool,
+    app_data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if env_val.is_some_and(|value| !value.is_empty()) || !using_packaged_resources {
+        return None;
+    }
+    app_data_dir.map(|dir| strip_windows_verbatim_prefix(dir.join("workspaces")))
+}
+
+fn start_server(root: &Path, port: u16, workspaces_dir: Option<&Path>) -> Result<Child, String> {
+    let root = std::path::absolute(root)
+        .map(strip_windows_verbatim_prefix)
+        .map_err(|err| format!("プロジェクトルートを開けません ({err})。"))?;
     check_frontend_dist(&root)?;
     // Do not accept a health response from a server already using the port.
     TcpListener::bind((Ipv4Addr::LOCALHOST, port))
@@ -216,6 +269,11 @@ fn start_server(port: u16) -> Result<Child, String> {
     let mut cmd = resolve_server_launch(&root);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Some(workspaces_dir) = workspaces_dir {
+        cmd.env("UIM_WORKSPACES_DIR", workspaces_dir);
+    }
     let child = cmd
         .current_dir(root)
         .env("UIM_HOST", "127.0.0.1")
@@ -262,26 +320,42 @@ fn main() -> tauri::Result<()> {
 
     #[cfg(unix)]
     install_shutdown_handlers()?;
-    let server = Arc::new(ServerChild(Mutex::new(None)));
-    // Publish the child before the watcher can act on a pending signal.
-    let launch = start_server(port).map(|child| {
-        *server.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-    });
-    #[cfg(unix)]
-    watch_shutdown_signals(&server);
-    let health = launch.and_then(|()| wait_for_health(&server, port, Duration::from_secs(15)));
-    let target_url = match health {
-        Ok(()) => format!("http://127.0.0.1:{port}/"),
-        Err(reason) => {
-            server.stop();
-            startup_error_data_url(port, &reason)
-        }
-    };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(server)
+        .manage(Arc::new(ServerChild(Mutex::new(None))))
         .setup(move |app| {
+            let resource_dir = app.path().resource_dir().ok();
+            let app_data_dir = app.path().app_data_dir().ok();
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let (root, using_packaged_resources) = resolve_app_root(
+                std::env::var_os("UIM_DESKTOP_ROOT").as_deref(),
+                resource_dir.as_deref(),
+                &cwd,
+                !tauri::is_dev(),
+            );
+            let workspaces_dir = resolve_workspaces_dir(
+                std::env::var_os("UIM_WORKSPACES_DIR").as_deref(),
+                using_packaged_resources,
+                app_data_dir.as_deref(),
+            );
+            let server = app.state::<Arc<ServerChild>>();
+            // Publish the child before the watcher can act on a pending signal.
+            let launch = start_server(&root, port, workspaces_dir.as_deref()).map(|child| {
+                *server.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+            });
+            #[cfg(unix)]
+            watch_shutdown_signals(&server);
+            let health =
+                launch.and_then(|()| wait_for_health(&server, port, Duration::from_secs(15)));
+            let target_url = match health {
+                Ok(()) => format!("http://127.0.0.1:{port}/"),
+                Err(reason) => {
+                    server.stop();
+                    startup_error_data_url(port, &reason)
+                }
+            };
+
             if let Some(window) = app.get_webview_window("main") {
                 window.navigate(target_url.parse()?)?;
             }
@@ -421,9 +495,9 @@ mod tests {
             .success());
     }
 
-    fn assert_launch(files: &[&str], program: &str, args: &[&str]) {
+    fn fixture_dir(files: &[&str]) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "uim launch {}-{:?}",
+            "uim fixture {}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -433,6 +507,11 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "").unwrap();
         }
+        root
+    }
+
+    fn assert_launch(files: &[&str], program: &str, args: &[&str]) {
+        let root = fixture_dir(files);
         let cmd = resolve_server_launch(&root);
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(cmd.get_program(), program);
@@ -449,9 +528,111 @@ mod tests {
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), expected);
     }
 
+    const FRONTEND: &str = "dist/index.html";
     const BUNDLE: &str = "dist-server/index.mjs";
     const TSX: &str = "node_modules/tsx/dist/cli.mjs";
     const SOURCE: &str = "server/index.ts";
+
+    #[test]
+    fn explicit_app_root_wins_over_complete_resources() {
+        let resources = fixture_dir(&[FRONTEND, BUNDLE]);
+        let override_root = OsStr::new("override");
+        let resolved = resolve_app_root(
+            Some(override_root),
+            Some(&resources),
+            Path::new("cwd"),
+            true,
+        );
+        fs::remove_dir_all(resources).unwrap();
+        assert_eq!(resolved, (PathBuf::from(override_root), false));
+    }
+
+    #[test]
+    fn empty_app_root_falls_through() {
+        let resources = fixture_dir(&[FRONTEND, BUNDLE]);
+        let resolved = resolve_app_root(
+            Some(OsStr::new("")),
+            Some(&resources),
+            Path::new("cwd"),
+            true,
+        );
+        fs::remove_dir_all(&resources).unwrap();
+        assert_eq!(resolved, (resources, true));
+    }
+
+    #[test]
+    fn complete_resources_win_over_cwd() {
+        let resources = fixture_dir(&[FRONTEND, BUNDLE]);
+        let resolved = resolve_app_root(None, Some(&resources), Path::new("cwd"), true);
+        fs::remove_dir_all(&resources).unwrap();
+        assert_eq!(resolved, (resources, true));
+    }
+
+    #[test]
+    fn dev_mode_ignores_complete_resources() {
+        let resources = fixture_dir(&[FRONTEND, BUNDLE]);
+        let cwd = Path::new("cwd");
+        let resolved = resolve_app_root(None, Some(&resources), cwd, false);
+        fs::remove_dir_all(resources).unwrap();
+        assert_eq!(resolved, (cwd.to_path_buf(), false));
+    }
+
+    #[test]
+    fn incomplete_resources_fall_back_to_cwd() {
+        let cwd = Path::new("cwd");
+        for files in [[FRONTEND], [BUNDLE]] {
+            let resources = fixture_dir(&files);
+            let resolved = resolve_app_root(None, Some(&resources), cwd, true);
+            fs::remove_dir_all(resources).unwrap();
+            assert_eq!(resolved, (cwd.to_path_buf(), false));
+        }
+    }
+
+    #[test]
+    fn packaged_workspaces_default_to_app_data_without_an_override() {
+        let app_data = Path::new("app-data");
+        for env_val in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                resolve_workspaces_dir(env_val, true, Some(app_data)),
+                Some(app_data.join("workspaces"))
+            );
+        }
+    }
+
+    #[test]
+    fn workspaces_default_preserves_override_and_requires_packaged_app_data() {
+        let app_data = Path::new("app-data");
+        assert_eq!(
+            resolve_workspaces_dir(Some(OsStr::new("override")), true, Some(app_data)),
+            None
+        );
+        assert_eq!(resolve_workspaces_dir(None, false, Some(app_data)), None);
+        assert_eq!(resolve_workspaces_dir(None, true, None), None);
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_from_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Program Files\UImaneger"),
+            r"C:\Program Files\UImaneger"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\srv\share\app"),
+            r"\\srv\share\app"
+        );
+    }
+
+    #[test]
+    fn preserves_other_paths_when_stripping_windows_verbatim_prefixes() {
+        for path in [
+            "/usr/lib/UImaneger",
+            r"C:\Program Files\UImaneger",
+            r"\\srv\share\app",
+            r"\\?\Volume{guid}\app",
+        ] {
+            assert_eq!(strip_windows_verbatim_str(path), path);
+        }
+    }
 
     #[test]
     fn prefers_bundle_over_tsx() {

@@ -15,6 +15,7 @@
     "dev:client": "vite",
     "build": "vite build",
     "build:server": "node scripts/build-server.mjs",
+    "desktop:build": "npm run build && npm run build:server && cd desktop/src-tauri && cargo tauri build --config tauri.bundle.conf.json",
     "desktop:check": "cargo check --manifest-path desktop/src-tauri/Cargo.toml",
     "desktop:test": "cargo test --manifest-path desktop/src-tauri/Cargo.toml",
     "start": "tsx server/index.ts",

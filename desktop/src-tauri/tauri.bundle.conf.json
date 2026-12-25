@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "resources": {
+      "../../dist": "dist",
+      "../../dist-server": "dist-server",
+      "../../compliance/THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
+    }
+  }
+}

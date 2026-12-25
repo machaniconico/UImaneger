@@ -1,7 +1,7 @@
 // 配布物に含まれる第三者パッケージのライセンス台帳を生成・検査する。
 //
 // 対象 = package-lock.json の本番依存(dev ではない entry)
-//      + クライアントバンドルに埋め込まれる devDependency の閉包(BUNDLED_ROOTS)。
+//      + 配布物に含まれる devDependency の閉包。
 // 使い方:
 //   node scripts/third-party-notices.mjs          compliance/THIRD_PARTY_NOTICES.md を書き換える
 //   node scripts/third-party-notices.mjs --check  生成結果と既存ファイルが一致し、全ライセンスが許可済みか検査する
@@ -57,7 +57,9 @@ const selected = new Set();
 for (const [key, entry] of Object.entries(packages)) {
   if (key && !entry.dev && !entry.link) selected.add(key);
 }
-const stack = BUNDLED_ROOTS.map((name) => {
+// scripts/build-server.mjs が dist-server/ にコピーする実行時依存。
+const shippedRoots = [...BUNDLED_ROOTS, "typescript"];
+const stack = shippedRoots.map((name) => {
   const key = resolveKey("", name);
   if (!key) throw new Error(`bundled root ${name} is not in package-lock.json`);
   return key;
@@ -79,7 +81,7 @@ function licenseText(key) {
   const files = readdirSync(key).filter((f) => LICENSE_FILE.test(f)).sort();
   if (!files.length) return null;
   return files
-    .map((f) => readFileSync(join(key, f), "utf8").replace(/\r\n/g, "\n").trimEnd())
+    .map((f) => readFileSync(join(key, f), "utf8").replace(/\r\n/g, "\n").replace(/[ \t]+$/gm, "").trimEnd())
     .join("\n\n");
 }
 
@@ -110,7 +112,7 @@ const lines = [
   "",
   "このファイルは `node scripts/third-party-notices.mjs` が package-lock.json と node_modules から生成します。手で編集しないでください。",
   "",
-  `対象: 本番依存と、クライアントバンドルに含まれる ${BUNDLED_ROOTS.map((r) => `\`${r}\``).join("、")} の依存閉包。`,
+  `対象: 本番依存と、配布物に含まれる ${shippedRoots.map((r) => `\`${r}\``).join("、")} の依存閉包。`,
   "",
   "| Package | Version | License |",
   "|---|---|---|",

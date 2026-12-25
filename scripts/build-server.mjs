@@ -1,5 +1,5 @@
 import { build } from "esbuild";
-import { copyFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -21,4 +21,11 @@ await build({
 for (const asset of ["inspector-client.js", "static-server.mjs"]) {
   await copyFile(join(root, "server", asset), join(out, asset));
 }
+// createRequire(import.meta.url)("typescript") resolves at runtime, outside esbuild.
+const compiler = join("node_modules", "typescript");
+await mkdir(join(out, compiler, "lib"), { recursive: true });
+for (const file of ["package.json", "lib/typescript.js"]) {
+  await copyFile(join(root, compiler, file), join(out, compiler, file));
+}
+
 await writeFile(join(out, "index.mjs"), 'import "./lib/server.mjs";\n');

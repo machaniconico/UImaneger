@@ -11,9 +11,9 @@
 - `npm run verify` は全項目 PASS（依存バージョン固定と lockfile 整合、notices 鮮度検査、TypeScript、selftest、Vitest、production build）。
 - `npm run build:server` は PASS。
 - `npm run e2e` は Chromium 4/4 PASS（Playwright 1.65.0、偽 Anthropic API）。
-- Tauri 2 は `npm run desktop:check` が PASS、`npm run desktop:test` は 8/8 PASS。
+- Tauri 2 は `npm run desktop:check` が PASS、`npm run desktop:test` は 17/17 PASS、`npm run desktop:build -- --bundles deb` で `.deb` 生成と隔離スモークテスト PASS。
 - 固定版の npm 11.10.1 で `npm run sbom` を実行し、CycloneDX 形式の `sbom.cdx.json` に 162 コンポーネントを記録した。生成失敗時は既存ファイルを保持する。
-- 第三者ライセンス台帳は `npm run notices` で `THIRD_PARTY_NOTICES.md` に 42 件を記録（MIT / Unlicense）。対象は本番依存とクライアントバンドルの React/Tailwind 閉包。`verify` で鮮度と許可ライセンスを検査する。
+- 第三者ライセンス台帳は `npm run notices` で `THIRD_PARTY_NOTICES.md` に 43 件を記録（MIT / Unlicense / Apache-2.0）。対象は本番依存と配布物に含まれる React/Tailwind/TypeScript の閉包で、`.deb` パッケージにも同梱する。`verify` で鮮度と許可ライセンスを検査する。
 - `npm run audit` は脆弱性 0 件で PASS（終了コード 0）。CI の `audit` job で毎 push 実行する。
   - `hono` は `4.13.28` に固定し、low の検出を解消した。
   - `jsdom@29.1.1` の推移依存 `parse5` は lockfile で `8.1.1` に更新し、high の検出を解消した。

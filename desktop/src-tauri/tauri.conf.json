@@ -23,7 +23,5 @@
       "csp": null
     }
   },
-  "bundle": {
-    "active": false
-  }
+  "bundle": { "active": false }
 }
