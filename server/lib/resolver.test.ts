@@ -447,19 +447,65 @@ describe("resolveSource Layer-B integration", () => {
     });
     const file = join(root, "src/SourcePath.tsx");
 
-    const viteFsUrl = `http://localhost:5173/@fs/${file.replace(/\\/g, "/")}`;
-    for (const fileName of [
+    const fileUrl = pathToFileURL(file);
+    for (const fileName of new Set([
       "/src/SourcePath.tsx",
-      pathToFileURL(file).href,
+      fileUrl.href,
       "webpack:///./src/SourcePath.tsx",
-      viteFsUrl,
-    ]) {
+      // Single slash before a POSIX path or Windows drive; Vite can also emit a doubled POSIX slash.
+      `http://localhost:5173/@fs${fileUrl.pathname}`,
+      `http://localhost:5173/@fs/${file.replace(/\\/g, "/")}`,
+    ])) {
       const result = await resolveSource(
         root,
         mkD({ source: { fileName, lineNumber: 1 } })
       );
       expect(result).toMatchObject({ file, line: 1, confidence: "high" });
     }
+  });
+
+  it("re-matches text and id inside an approximate source file instead of trusting a shifted line", async () => {
+    const target = '<button id="checkout-submit">Place order</button>';
+    const root = await fixture({
+      "src/App.tsx": `export const Cancel = () => <button>Cancel order</button>;\nexport const Submit = () => ${target};`,
+      "src/Another.tsx": `export const Submit = () => ${target};`,
+    });
+    const result = await resolveSource(root, mkD({
+      id: "checkout-submit", textSnippet: "Place order",
+      source: { fileName: "http://localhost:5173/src/App.tsx", lineNumber: 1, columnNumber: 7, approximate: true },
+    }));
+
+    expect(result).toMatchObject({ file: join(root, "src/App.tsx"), line: 2, confidence: "high" });
+    expect(result.col).toBeUndefined();
+  });
+
+  it("keeps ambiguous matches from an approximate source below high confidence", async () => {
+    const root = await fixture({
+      "src/App.tsx": [
+        "export const Other = () => <button>Cancel order</button>;",
+        "export const One = () => <button>Place order</button>;",
+        "export const Two = () => <button>Place order</button>;",
+      ].join("\n"),
+    });
+    const result = await resolveSource(root, mkD({
+      textSnippet: "Place order",
+      source: { fileName: "/src/App.tsx", lineNumber: 1, approximate: true },
+    }));
+
+    expect(result.confidence).not.toBe("high");
+    expect(result.candidates?.map(({ line }) => line)).toEqual([2, 3]);
+  });
+
+  it("returns no line when approximate source metadata has no matching DOM clues", async () => {
+    const root = await fixture({
+      "src/App.tsx": "export const Other = () => <button>Cancel order</button>;",
+    });
+    const result = await resolveSource(root, mkD({
+      source: { fileName: "/src/App.tsx", lineNumber: 1, approximate: true },
+    }));
+
+    expect(result).toMatchObject({ confidence: "low", candidates: [] });
+    expect(result.line).toBeUndefined();
   });
 
   it("treats server-rendered templates as authoring files", async () => {

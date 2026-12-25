@@ -1,7 +1,7 @@
 /* UImaneger inspector — 対象ページに注入される。プレーンJS。
    - ホバーで要素をハイライト(スクロール/リサイズに追従)
    - クリックで DOM ディスクリプタ(言語非依存) を親へ postMessage
-   - 層Aアダプタ: React fiber._debugSource / Vue __vueParentComponent,__vue__ /
+   - 層Aアダプタ: React fiber._debugSource, _debugStack / Vue __vueParentComponent,__vue__ /
      Svelte __svelte* メタ / 汎用 data-* ヒント を descriptor に付与
    - payload は後方互換(tag,id,classes,attrs,textSnippet,domPath,source?)を維持し、
      追加情報は vue/svelte/hints の任意フィールドで拡張
@@ -178,6 +178,77 @@
     return key ? node[key] : null;
   }
 
+  function isInternalReactStackPath(path) {
+    if (path === "<anonymous>" || path === "[native code]") return true;
+    var normalized = path.charAt(0) === "/" ? path : "/" + path;
+    return normalized.indexOf("/node_modules/") !== -1 ||
+      normalized.indexOf("/.vite/deps/") !== -1 ||
+      normalized.indexOf("/webpack/runtime/") !== -1 ||
+      normalized.indexOf("/@vite/") === 0 ||
+      normalized === "/@react-refresh" ||
+      normalized === "/__uim/inspector.js" ||
+      normalized === "/__uim_inspector" ||
+      normalized === "/__uim_inspector.js";
+  }
+
+  // Scan only the trailing decimal digits so URL ports and drive letters stay intact.
+  function stackNumberSeparator(location, end) {
+    var i = end;
+    while (i > 0) {
+      var digit = location.charCodeAt(i - 1);
+      if (digit < 48 || digit > 57) break;
+      i--;
+    }
+    return i < end && location.charAt(i - 1) === ":" ? i - 1 : -1;
+  }
+
+  function parseReactStackFrame(frame) {
+    var location = frame.trim();
+    if (location.indexOf("at ") === 0) {
+      location = location.slice(3);
+      var open = location.indexOf(" (");
+      if (open !== -1 && location.charAt(location.length - 1) === ")") {
+        location = location.slice(open + 2, -1);
+      } else if (location.indexOf("async ") === 0) {
+        location = location.slice(6);
+      }
+    } else {
+      var at = location.indexOf("@");
+      if (at === -1) return null;
+      location = location.slice(at + 1);
+    }
+
+    var last = stackNumberSeparator(location, location.length);
+    if (last === -1) return null;
+    var previous = stackNumberSeparator(location, last);
+    var fileEnd = previous === -1 ? last : previous;
+    var lineEnd = previous === -1 ? location.length : last;
+    var lineNumber = Number(location.slice(fileEnd + 1, lineEnd));
+    if (!isPositiveStackNumber(lineNumber)) return null;
+
+    var fileName = location.slice(0, fileEnd).split(/[?#]/, 1)[0];
+    var scheme = fileName.indexOf("://");
+    // A URL with no path can end in a port but doesn't name a source file.
+    if (fileName.indexOf("node:") === 0 ||
+        (scheme !== -1 && fileName.indexOf("/", scheme + 3) === -1)) return null;
+    var path = scheme === -1 ? fileName : fileName.slice(fileName.indexOf("/", scheme + 3));
+    path = path.replace(/\\/g, "/");
+    if (path.indexOf("/") === -1 && path.indexOf(".") === -1) return null;
+    if (isInternalReactStackPath(path)) return null;
+
+    var source = { fileName: fileName, lineNumber: lineNumber, approximate: true };
+    if (previous !== -1) {
+      var columnNumber = Number(location.slice(last + 1));
+      if (isPositiveStackNumber(columnNumber)) source.columnNumber = columnNumber;
+    }
+    return source;
+  }
+
+  function isPositiveStackNumber(value) {
+    // Use the ES5 equivalent of Number.isSafeInteger.
+    return value > 0 && value <= 9007199254740991 && Math.floor(value) === value;
+  }
+
   function getReactSource(node) {
     var fiber = getReactFiber(node);
     while (fiber) {
@@ -187,6 +258,19 @@
           lineNumber: fiber._debugSource.lineNumber,
           columnNumber: fiber._debugSource.columnNumber,
         };
+      }
+      try {
+        var debugStack = fiber._debugStack;
+        var stack = debugStack && (typeof debugStack === "string" ? debugStack : debugStack.stack);
+        if (typeof stack === "string") {
+          var frames = stack.split("\n");
+          for (var i = 0; i < frames.length; i++) {
+            var source = parseReactStackFrame(frames[i]);
+            if (source) return source;
+          }
+        }
+      } catch (e) {
+        // React の内部プロパティが読めなくても親 fiber の探索は続ける。
       }
       fiber = fiber.return;
     }
@@ -996,6 +1080,7 @@
       safeProps: safeProps,
       cssPath: cssPath,
       getClasses: getClasses,
+      getReactSource: getReactSource,
       textWithBoundaries: textWithBoundaries,
       minimalDescriptor: minimalDescriptor,
       describe: describe,

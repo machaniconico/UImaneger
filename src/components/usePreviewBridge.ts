@@ -77,9 +77,15 @@ function toSource(v: unknown): DomDescriptor["source"] {
   const fileName = ownValue(v, "fileName");
   const lineNumber = ownValue(v, "lineNumber");
   const columnNumber = ownValue(v, "columnNumber");
+  const approximate = ownValue(v, "approximate");
   if (!isString(fileName) || !isFiniteNumber(lineNumber)) return undefined;
   if (columnNumber !== undefined && !isFiniteNumber(columnNumber)) return undefined;
-  return columnNumber === undefined ? { fileName, lineNumber } : { fileName, lineNumber, columnNumber };
+  if (approximate !== undefined && typeof approximate !== "boolean") return undefined;
+  return {
+    fileName, lineNumber,
+    ...(columnNumber === undefined ? {} : { columnNumber }),
+    ...(approximate === undefined ? {} : { approximate }),
+  };
 }
 
 function toVue(v: unknown): DomDescriptor["vue"] {

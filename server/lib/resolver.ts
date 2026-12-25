@@ -1267,7 +1267,10 @@ export function sourceFileCandidates(root: string, fileName: string): string[] {
     pathValue = raw;
   }
 
-  pathValue = pathValue.replace(/^\/@fs\//, "").replace(/[?#].*$/, "");
+  pathValue = pathValue
+    .replace(/^\/@fs\/(?=[A-Za-z]:[/\\])/, "")
+    .replace(/^\/@fs(?=\/)/, "")
+    .split(/[?#]/, 1)[0];
   if (isAbsolute(pathValue)) add(pathValue);
   const relativePath = pathValue
     .replace(/^[/\\]+/, "")
@@ -1510,11 +1513,12 @@ async function collectCandidates(
 async function collectCandidatesWithNodeGrep(
   root: string,
   d: DomDescriptor,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  scopedFiles?: NodeGrepFile[]
 ): Promise<{ candidates: CandidateAgg[]; termHits: Map<string, number> }> {
   signal?.throwIfAborted();
   const terms = buildTerms(d);
-  const files = await readNodeGrepFiles(root, signal);
+  const files = scopedFiles ?? await readNodeGrepFiles(root, signal);
   const contents = new Map(files.map(({ file, content }) => [file, content]));
   const filterTextHits = createTextHitFilter(async (file) => contents.get(file) ?? null, signal);
   let fullTextCount = 0;
@@ -1600,7 +1604,7 @@ async function collectCandidatesWithNodeGrep(
 
 /**
  * DOM ディスクリプタ → ソース位置。
- * 層A(source あり) を最優先、無ければ層B(ripgrep + スコアリング + LLM 選定)。
+ * 正確な位置は層A、概算の位置はファイルの手がかりとして層Bで再照合する。
  */
 export async function resolveSource(
   root: string,
@@ -1610,9 +1614,12 @@ export async function resolveSource(
   opts.signal?.throwIfAborted();
   // 層A: 手がかりが乏しい場合やコンポーネント経由の描画は metadata を優先。
   const source = d.source;
+  const approximateFile = source?.approximate && source.fileName
+    ? findSourceFile(root, source.fileName)
+    : null;
   let downgradedSource: ResolveResult | undefined;
   let inRange = false;
-  if (source?.fileName && Number.isFinite(source.lineNumber)) {
+  if (source?.fileName && !source.approximate && Number.isFinite(source.lineNumber)) {
     const file = findSourceFile(root, source.fileName);
     if (file) {
       const content = await readFile(file, "utf8").catch(() => null);
@@ -1650,8 +1657,23 @@ export async function resolveSource(
   }
 
   // --- 層B: 汎用クラス除外スコアリング + フォールバック ---
+  let scopedCandidates: CandidateAgg[] = [];
+  if (approximateFile && isAuthoringFile(approximateFile)) {
+    const stats = await stat(approximateFile).catch(() => null);
+    const content = stats && stats.size <= NODE_GREP_MAX_FILE_SIZE
+      ? await readFile(approximateFile, { encoding: "utf8", signal: opts.signal }).catch(() => null)
+      : null;
+    opts.signal?.throwIfAborted();
+    if (content !== null) {
+      scopedCandidates = (await collectCandidatesWithNodeGrep(root, d, opts.signal, [
+        { file: approximateFile, content },
+      ])).candidates;
+    }
+  }
   // 候補全体に保護判定をかけてから preview を作り、LLM に渡す。
-  const candidates = (await collectCandidates(root, d, opts.signal)).candidates.filter(
+  const candidates = (scopedCandidates.length
+    ? scopedCandidates
+    : (await collectCandidates(root, d, opts.signal)).candidates).filter(
     (c) => !isProtectedPath(root, c.file)
   );
 
@@ -1682,9 +1704,12 @@ export async function resolveSource(
   else if (bestRare && best.score > 0) confidence = "medium";
   else confidence = "low";
   if (!isAuthoringFile(best.file)) confidence = "low";
-  if (downgradedSource && confidence === "high") confidence = "medium";
+  if ((downgradedSource || (source?.approximate && !scopedCandidates.length)) &&
+      confidence === "high") confidence = "medium";
 
-  const priorEvidence = downgradedSource?.evidence ?? [];
+  const priorEvidence: ResolutionEvidence[] = scopedCandidates.length && approximateFile
+    ? [{ kind: "framework-source", detail: relative(root, approximateFile) + " (ファイルの手がかり)" }]
+    : downgradedSource?.evidence ?? [];
 
   // 複数候補で有力なリードが不明瞭 → LLM で最尤を選定 (キーがあれば)
   const hasClearLead =

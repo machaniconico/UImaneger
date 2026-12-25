@@ -61,6 +61,13 @@ it("現在の指示を保存し、自分のレシピだけを削除できる", a
 });
 
 const sourceTarget = { ...selected, textSnippet: "保存", source: { fileName: "Button.tsx", lineNumber: 3 } };
+
+it("概算のソース行では即時編集を表示しない", () => {
+  const selected = { ...sourceTarget, source: { ...sourceTarget.source, approximate: true } };
+  render(<Chat root="/demo" selected={selected} hasKey />);
+  expect(screen.queryByRole("button", { name: "即時編集 (LLM不要)" })).toBeNull();
+});
+
 function openQuickEdit(hasKey = false) {
   expect(screen.queryByRole("button", { name: "即時編集 (LLM不要)" })).toBeNull();
   cleanup();

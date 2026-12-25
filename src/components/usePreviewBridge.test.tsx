@@ -471,6 +471,7 @@ describe("usePreviewBridge のルート・スクロール同期", () => {
   it.each([
     ["fileName が欠落 (Svelte)", { fileName: undefined, lineNumber: 3 }],
     ["lineNumber が欠落", { fileName: "/a.svelte" }],
+    ["approximate が不正", { fileName: "/a.tsx", lineNumber: 3, approximate: "true" }],
     ["source が文字列", "/a.svelte:3"],
   ])("source の%sなら source だけを捨てて選択する", (_label, source) => {
     const onSelect = vi.fn();
@@ -548,7 +549,7 @@ describe("usePreviewBridge のルート・スクロール同期", () => {
 
     it("正常な値は引き継がれ、同一参照ではない", () => {
       const rect = { x: 1, y: 2, width: 3, height: 4 };
-      const source = { fileName: "/a.tsx", lineNumber: 5, columnNumber: 6 };
+      const source = { fileName: "/a.tsx", lineNumber: 5, columnNumber: 6, approximate: true };
       const vue = { framework: "vue", name: "Btn", props: { a: "s", b: 1, c: true, d: null } };
       const svelte = { framework: "svelte", source: { fileName: "/a.svelte", lineNumber: 2 } };
       const hints = { testId: "x" };

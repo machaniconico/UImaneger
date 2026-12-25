@@ -16,7 +16,7 @@ export interface DomDescriptor {
   domPath: string; // nth-child ベースの CSS パス
   rect?: { x: number; y: number; width: number; height: number };
   /** 層A: フレームワークが source 位置を出せた場合のみ */
-  source?: { fileName: string; lineNumber: number; columnNumber?: number };
+  source?: { fileName: string; lineNumber: number; columnNumber?: number; approximate?: boolean };
   /** Vue の公開されていない実行時メタデータから得た補助情報。 */
   vue?: {
     framework: string;

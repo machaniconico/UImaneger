@@ -67,7 +67,7 @@ interface DomDescriptor {
   textSnippet?: string;
   domPath: string;
   rect?: { x: number; y: number; width: number; height: number };
-  source?: { fileName: string; lineNumber: number; columnNumber?: number };
+  source?: { fileName: string; lineNumber: number; columnNumber?: number; approximate?: boolean };
   vue?: { framework: string; name: string; props?: Record<string, primitive> };
   svelte?: { framework: string; source?: Partial<SourceLocation> };
   hints?: Record<string, string>;
@@ -80,12 +80,12 @@ Pointer event は `composedPath()` の最内側 Element を使用し、open Shad
 
 実装は2段階です。
 
-1. Source metadata: absolute path、project-relative path、`/src/...`、`file:` URL を project root 内の実在ファイルへ正規化する。有効な line 範囲なら high confidence。
+1. Source metadata: absolute path、project-relative path、`/src/...`、Vite の `/@fs/...`、HTTP(S)・`file:` URL を project root 内の実在ファイルへ正規化する。正確なソース位置として受け取った行番号と手がかりが整合する場合は high confidence。
 2. Heuristic search: text、id、安定属性、Vue component 名、固有 class を ripgrep または Node fallback で検索し、希少性と authoring file を加味して順位付けする。
 
 候補同率、弱い信号、JSON/CSS など非 authoring file の一致は low confidence とし、モデル編集を開始せず候補選択を要求します。source line が現在のファイル範囲外なら candidate で再検証して medium 以下に落とします。
 
-React の `_debugSource`、Vue/Svelte の private runtime property は存在する場合だけ補助的に利用します。React 19、Angular、production/minified build に対する精密 adapter は実装済みとは見なしません。
+React の開発ビルドでは fiber の `_debugSource` を優先します。React 19 の `_debugStack` は最初のアプリ側フレームを `approximate: true` として扱います。スタックの行・列は変換後の座標なので、ファイルだけを手がかりにして、元のソースをテキスト・ID・属性などで再照合します。ファイル内の再照合で候補を一意に絞れない場合の confidence は medium 以下です。Vue/Svelte の private runtime property は存在する場合だけ補助的に利用します。Angular と production/minified build のソース位置取得には対応していません。
 
 ## Edit Safety
 
@@ -107,7 +107,8 @@ React の `_debugSource`、Vue/Svelte の private runtime property は存在す�
 - 編集レシピは `GET/POST /api/edit/recipes` と `DELETE /api/edit/recipes/:id` で扱う。ビルトインは 4 件、プロジェクトの `.uim/recipes.json` は 64 KiB まで、ユーザー定義は最大 50 件。
 - セッションチェックポイントは `GET/POST /api/edit/checkpoints` と `DELETE /api/edit/checkpoints/:id` で扱い、セッション内のメモリに最大 20 件保持する。`POST /api/edit/checkpoints/:id/restore` は書き込み前に履歴とファイル内容を照合し、外部変更などで整合しない場合は 409 `STALE_CHECKPOINT` を返す。
 - Before/After の画像を Canvas でピクセル比較し、差分をヒートマップで表示する。追加依存はない。
-- `POST /api/edit/quick` は LLM を使わず、`.tsx` / `.jsx` の指定行でタグ名が一意に一致する要素の静的テキストや class を編集する。既存の Output Validator と Proposal Store を経由し、ユーザー承認後に atomic write する。
+- `POST /api/edit/quick` は LLM を使わず、`.tsx` / `.jsx` の指定行でタグ名が一意に一致する要素の静的テキストや class を編集する。`approximate: true` のソース位置は 400 で拒否する。既存の Output Validator と Proposal Store を経由し、ユーザー承認後に atomic write する。
+- B5 Pre-approval Live Preview は `GET/POST/DELETE /api/edit/proposal-preview` で状態取得・起動・停止を行う。提案は隔離したスナップショットに反映し、専用の開発サーバーをループバックプロキシ経由で表示する。設定・ビルド・サーバーファイルを含む提案は 400 で拒否し、適用・却下・プロジェクト切り替え・シャットダウン時に自動停止する。
 
 ## Git パネル
 

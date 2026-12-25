@@ -1132,9 +1132,8 @@ function remapBeforeSource(root: string, d: DomDescriptor): DomDescriptor {
   return {
     ...d,
     source: {
+      ...source,
       fileName: join(root, relative(resolve(before.dir), resolve(localFile))),
-      lineNumber: source.lineNumber,
-      columnNumber: source.columnNumber,
     },
   };
 }
@@ -1384,6 +1383,8 @@ function validateDescriptor(d: unknown): string | null {
       return "descriptor.source.lineNumber は数値である必要があります。";
     if (s.columnNumber !== undefined && typeof s.columnNumber !== "number")
       return "descriptor.source.columnNumber は数値である必要があります。";
+    if (s.approximate !== undefined && typeof s.approximate !== "boolean")
+      return "descriptor.source.approximate は真偽値である必要があります。";
   }
   return null;
 }
@@ -2874,6 +2875,8 @@ api.post("/edit/quick", async c => {
   const error = validateDescriptor(body.descriptor);
   if (error) return c.json({ error }, 400);
   const { source, tag } = remapBeforeSource(root, body.descriptor as DomDescriptor);
+  if (source?.approximate)
+    return c.json({ error: "即時編集には正確なソース行が必要です。通常の編集指示をお試しください。" }, 400);
   if (!source?.fileName?.trim() || source.fileName.includes("\0") ||
       !Number.isSafeInteger(source.lineNumber) || source.lineNumber < 1)
     return c.json({ error: "descriptor.source にファイル名と正の行番号が必要です。" }, 400);

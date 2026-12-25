@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import type { DomDescriptor } from "./lib/types.ts";
 
 interface InspectorPayload {
   tag: string;
@@ -12,13 +13,14 @@ interface InspectorPayload {
   attrs: Record<string, string>;
   textSnippet?: string;
   domPath: string;
-  source?: unknown;
+  source?: DomDescriptor["source"];
 }
 
 interface InspectorHelpers {
   isTrustedOrigin: (origin: string) => boolean;
   safeProps: (props: unknown) => Record<string, unknown> | undefined;
   textWithBoundaries: (el: Element, maxLen?: number) => string;
+  getReactSource: (el: Element) => NonNullable<InspectorPayload["source"]> | null;
   describe: (el: Element) => InspectorPayload;
   isKeyboardCandidate: (el: Element) => boolean;
   getKeyboardCandidates: () => Element[];
@@ -144,6 +146,100 @@ function dispatchKey(
   doc.body.dispatchEvent(event);
   return event;
 }
+
+function withReactFiber(doc: Document, fiber: object) {
+  return Object.assign(doc.createElement("button"), { "__reactFiber$test": fiber });
+}
+
+describe("React source extraction", () => {
+  it("includes the first app frame from a React 19 stack in the descriptor", () => {
+    const { helpers, doc } = loadInspector();
+    const debugStack = new Error("react-stack-top-frame");
+    debugStack.stack = [
+      "Error: react-stack-top-frame",
+      "    at jsxDEV (http://127.0.0.1:5174/node_modules/.vite/deps/react_jsx-dev-runtime.js?v=123:250:14)",
+      "    at async App (http://127.0.0.1:5174/src/App.tsx?t=123#hot:12:7)",
+      "    at render (http://127.0.0.1:5174/src/main.tsx:25:3)",
+    ].join("\n");
+    const el = withReactFiber(doc, { _debugStack: debugStack });
+    doc.body.appendChild(el);
+
+    expect(helpers.describe(el).source).toEqual({
+      fileName: "http://127.0.0.1:5174/src/App.tsx", lineNumber: 12, columnNumber: 7, approximate: true,
+    });
+  });
+
+  it.each([
+    ["App@http://localhost:5174/src/App.tsx:18:2", "http://localhost:5174/src/App.tsx", 2],
+    ["@/src/App.tsx:18:2", "/src/App.tsx", 2],
+    ["at /@fs//tmp/my app/App.tsx?t=123:18:2", "/@fs//tmp/my app/App.tsx", 2],
+    ["at App (file:///tmp/my%20app/App.tsx#hot:18:2)", "file:///tmp/my%20app/App.tsx", 2],
+    ["at App (C:\\Projects\\my app\\App.tsx:18:2)", "C:\\Projects\\my app\\App.tsx", 2],
+    ["at http://[::1]:5174/src/App.tsx:18", "http://[::1]:5174/src/App.tsx", undefined],
+    ["at /src/App.tsx:18:0", "/src/App.tsx", undefined],
+    ["at http://localhost:5174/src/scheduler/Calendar.tsx:18:2", "http://localhost:5174/src/scheduler/Calendar.tsx", 2],
+    ["at /src/react-dom-utils.tsx:18:2", "/src/react-dom-utils.tsx", 2],
+    ["at /src/inspector-client.tsx:18:2", "/src/inspector-client.tsx", 2],
+  ])("parses %s", (stack, fileName, columnNumber) => {
+    const { helpers, doc } = loadInspector();
+    const source = helpers.getReactSource(withReactFiber(doc, { _debugStack: stack }));
+
+    expect(source && { ...source }).toStrictEqual({
+      fileName, lineNumber: 18, approximate: true,
+      ...(columnNumber === undefined ? {} : { columnNumber }),
+    });
+  });
+
+  it("prefers legacy _debugSource before reading _debugStack", () => {
+    const { helpers, doc } = loadInspector();
+    const debugSource = { fileName: "/legacy/App.jsx", lineNumber: 4, columnNumber: 2 };
+    const readStack = vi.fn(() => "at /src/App.tsx:18:2");
+    const fiber = Object.defineProperty({ _debugSource: debugSource }, "_debugStack", { get: readStack });
+
+    expect(helpers.getReactSource(withReactFiber(doc, fiber))).toEqual(debugSource);
+    expect(readStack).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {},
+    { _debugStack: { stack: 123 } },
+    { _debugStack: "Error\nat /src/App.tsx:0:2\nat /src/App.tsx:9007199254740993:2" },
+    { get _debugStack() { throw new Error("inaccessible _debugStack"); } },
+    { _debugStack: new Proxy({}, { get() { throw new Error("inaccessible stack"); } }) },
+  ])("falls back to the parent fiber when the child has no usable stack (%#)", child => {
+    const { helpers, doc } = loadInspector();
+    const fiber = Object.create(child, {
+      return: { value: { _debugStack: "at /src/Parent.tsx:8:3" } },
+    });
+
+    expect(helpers.getReactSource(withReactFiber(doc, fiber))).toEqual({
+      fileName: "/src/Parent.tsx", lineNumber: 8, columnNumber: 3, approximate: true,
+    });
+  });
+
+  it("returns null when the stack has only internal and malformed frames", () => {
+    const { helpers, doc } = loadInspector();
+    const stack = [
+      "at C:\\work\\node_modules\\pkg\\index.js:1:2",
+      "at /.vite/deps/chunk.js:1:2",
+      "at /@vite/client:1:2",
+      "at /@react-refresh:1:2",
+      "at http://localhost:5174/__uim/inspector.js:1:2",
+      "at /__uim_inspector.js:1:2",
+      "at node_modules/react/cjs/react-jsx-dev-runtime.js:1:2",
+      "at /node_modules/react-dom/cjs/react-dom.development.js:1:2",
+      "at /node_modules/scheduler/cjs/scheduler.development.js:1:2",
+      "at <anonymous>:1:2",
+      "fn@[native code]:1:2",
+      "at webpack:///webpack/runtime/startup:1:2",
+      "at node:internal/process/task_queues:1:2",
+      "at http://localhost:5174",
+      "at /src/App.tsx:unknown",
+    ].join("\r\n");
+
+    expect(helpers.getReactSource(withReactFiber(doc, { _debugStack: stack }))).toBeNull();
+  });
+});
 
 describe("inspector-client helpers", () => {
   it("keeps the selected element payload backward-compatible", () => {

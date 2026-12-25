@@ -91,7 +91,8 @@ function sameDescriptor(a: DomDescriptor, b: DomDescriptor) {
     (a.id ?? "") === (b.id ?? "") &&
     (a.textSnippet ?? "") === (b.textSnippet ?? "") &&
     a.source?.fileName === b.source?.fileName &&
-    a.source?.lineNumber === b.source?.lineNumber
+    a.source?.lineNumber === b.source?.lineNumber &&
+    Boolean(a.source?.approximate) === Boolean(b.source?.approximate)
   );
 }
 
@@ -589,7 +590,7 @@ export function Chat({
   }
 
   async function quickEdit(operation: QuickEditOperation) {
-    if (!selected?.source || busy || projectBusy) return;
+    if (!selected?.source || selected.source.approximate || busy || projectBusy) return;
     setBusy(true);
     setRecovery(undefined);
     try {
@@ -1179,7 +1180,7 @@ export function Chat({
         onAddElement={onAddElement}
       />
 
-      {selected?.source && (
+      {selected?.source && !selected.source.approximate && (
         <QuickEditBar
           key={JSON.stringify([root, selected.source, selected.domPath, selected.textSnippet])}
           text={selected.textSnippet ?? ""}

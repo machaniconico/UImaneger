@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { Hono } from "hono";
 import { api, __limits, __stores, resetEditState } from "./api.ts";
 import { openProject, stopProject } from "../lib/state.ts";
+import * as state from "../lib/state.ts";
 
 vi.mock(import("node:fs/promises"), async importOriginal => {
   const fs = await importOriginal();
@@ -262,6 +263,37 @@ it("API キーなしで即時提案を作成し、承認時だけ atomic write �
   expect(readFileSync(file, "utf8")).toBe(original.toString().replace("保存", "登録"));
   expect((await app.request("/api/edit/undo", { method: "POST" })).status).toBe(200);
   expect(readFileSync(file)).toEqual(original);
+});
+
+it.each([false, true])("概算行での即時編集は提案も書き込みも行わず拒否する (snapshot=%s)", async (snapshot) => {
+  const file = join(root, "Button.tsx");
+  const original = [
+    'export const Other = () => <button id="other">保存</button>;',
+    'export const Target = () => <button id="target">保存</button>;',
+  ].join("\n");
+  writeFileSync(file, original);
+  const beforeDir = join(dir, "snapshot");
+  const getBefore = snapshot
+    ? vi.spyOn(state, "getBefore").mockReturnValue({ dir: beforeDir, root, mode: "snapshot" })
+    : undefined;
+  try {
+    const response = await app.request("/api/edit/quick", {
+      method: "POST", body: JSON.stringify({
+        descriptor: {
+          tag: "button", id: "target",
+          source: { fileName: snapshot ? join(beforeDir, "Button.tsx") : file, lineNumber: 1, approximate: true },
+        },
+        operation: quickOperation, expectedRoot: root,
+      }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: expect.stringContaining("正確なソース行") });
+    expect(__stores.proposalStore.size).toBe(0);
+    expect(rename).not.toHaveBeenCalled();
+    expect(readFileSync(file, "utf8")).toBe(original);
+  } finally {
+    getBefore?.mockRestore();
+  }
 });
 
 it("即時編集は保護パス・ルート外・リンク・不正な入力と非UTF-8を拒否する", async () => {

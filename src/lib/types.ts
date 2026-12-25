@@ -46,7 +46,7 @@ export interface DomDescriptor {
   textSnippet?: string;
   domPath: string;
   rect?: { x: number; y: number; width: number; height: number };
-  source?: { fileName: string; lineNumber: number; columnNumber?: number };
+  source?: { fileName: string; lineNumber: number; columnNumber?: number; approximate?: boolean };
   vue?: {
     framework: string;
     name: string;
