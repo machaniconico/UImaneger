@@ -426,9 +426,11 @@ end
     async prepare({ root, marker, run, env }) {
       env.GEM_HOME = join(root, ".gems");
       env.GEM_PATH = env.GEM_HOME;
-      await run("gem", ["install", "--no-document", "jekyll:4.4.1", "webrick:1.9.1"]);
+      const stdlib = ["csv", "base64", "bigdecimal", "logger"];
+      await run("gem", ["install", "--no-document", "jekyll:4.4.1", "webrick:1.9.1", ...stdlib]);
       await writeFiles(root, {
-        Gemfile: 'source "https://rubygems.org"\ngem "jekyll", "4.4.1"\ngem "webrick", "1.9.1"\n',
+        Gemfile: 'source "https://rubygems.org"\ngem "jekyll", "4.4.1"\ngem "webrick", "1.9.1"\n' +
+          stdlib.map(name => `gem "${name}"\n`).join(""),
         "_config.yml": "title: Matrix\nbaseurl: /docs\n",
         "index.html": `<!doctype html><p>${marker}</p>\n`,
       });

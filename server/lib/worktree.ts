@@ -21,13 +21,13 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
-  readlinkSync,
   renameSync,
   readdirSync,
   realpathSync,
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -718,15 +718,18 @@ async function checkCheckoutCollisions(dir: string, sha: string, links: Map<stri
   if (!others.out) return;
   const tree = await runGitAsync(dir, ["ls-tree", "-r", "-z", "--name-only", sha]);
   if (!tree.ok) throw new Error("Cannot read target tree");
-  const tracked = new Set(tree.out.split("\0").filter(Boolean));
+  // Git の相対パス同士を比較する。Windows では区切りと大文字小文字の別名も衝突する。
+  const key = (path: string) => process.platform === "win32" ? path.replaceAll("\\", "/").toLowerCase() : path;
+  const tracked = new Set(tree.out.split("\0").filter(Boolean).map(key));
   const parents = new Set<string>();
   function ancestors(path: string) {
     const parts = path.split("/");
     return parts.slice(1).map((_, i) => parts.slice(0, i + 1).join("/"));
   }
   for (const path of tracked) for (const parent of ancestors(path)) parents.add(parent);
-  for (const path of others.out.split("\0")) {
-    if (links.has(join(dir, path))) continue;
+  for (const entry of others.out.split("\0")) {
+    if (!entry || (process.platform !== "win32" && links.has(join(dir, entry)))) continue;
+    const path = key(entry);
     if (tracked.has(path) || parents.has(path) || ancestors(path).some(p => tracked.has(p))) {
       throw new GitRequestError(409, "BEFORE_UNAVAILABLE", "編集前の未追跡ファイルと競合します。");
     }
@@ -746,7 +749,6 @@ export async function resyncBeforeWorktree(handle: BeforeHandle) {
   }
   const real = (path: string) => inspect(() => realpathSync.native(path));
   const statAt = (path: string) => inspect(() => lstatSync(path, { throwIfNoEntry: false }));
-  const linkTarget = (path: string) => inspect(() => resolve(dirname(path), readlinkSync(path)));
   if (!dir || dirname(dir) !== resolve(tmpdir()) || !basename(dir).startsWith("uim-before-") ||
       !statAt(dir)?.isDirectory() ||
       !statAt(join(dir, WORKTREE_SOURCE_MARKER))?.isFile() ||
@@ -775,23 +777,45 @@ export async function resyncBeforeWorktree(handle: BeforeHandle) {
       throw new GitRequestError(409, "BEFORE_PATH_MISSING", "HEAD にプロジェクトのディレクトリがありません。");
     }
   }
+  const checkBeforeDir = () => {
+    if (real(handle.dir) !== join(real(dir), offset) ||
+        !statAt(handle.dir)?.isDirectory()) throw unavailable;
+  };
+  checkBeforeDir();
+  // 依存先が削除されたリンクは共有対象に含めない。作業ツリー自体の検証には real を使う。
+  const tryReal = (path: string) => {
+    try {
+      return realpathSync.native(path);
+    } catch {
+      return null;
+    }
+  };
   const links = new Map<string, string>();
   for (const [src, dst] of [[source, dir], [root, handle.dir]]) {
     for (const name of LINKED_DEPENDENCY_DIRS) {
       const path = join(dst, name);
-      if (statAt(path)?.isSymbolicLink() &&
-          linkTarget(path) === join(src, name)) links.set(path, join(src, name));
+      if (!statAt(path)?.isSymbolicLink()) continue;
+      // native は junction 自体を辿り、リンク先と共有元の 8.3 短縮名も展開する。
+      const target = tryReal(join(src, name));
+      if (target !== null && tryReal(path) === target) links.set(path, target);
     }
   }
-  await checkCheckoutCollisions(dir, head, links);
+  // Git for Windows は junction 配下を通常のファイルとして列挙・更新し得る。
+  // 確認済みの junction だけを検査前に外し、共有元を checkout から隔離する。
+  const detachJunctions = () => {
+    if (process.platform !== "win32" || !links.size) return;
+    checkBeforeDir();
+    for (const [path, target] of links) {
+      if (statAt(path)?.isSymbolicLink() && tryReal(path) === target) inspect(() => unlinkSync(path));
+    }
+  };
   // 新たに tracked になった依存ディレクトリは checkout がリンクを置換する。
   // Before に展開されたコピーだけを退避し、共有元には書き込まない。
   const restoreLinks = () => {
-    if (real(handle.dir) !== join(real(dir), offset) ||
-        !statAt(handle.dir)?.isDirectory()) throw unavailable;
+    checkBeforeDir();
     for (const [path, target] of links) {
       const stat = statAt(path);
-      if (!stat || stat.isSymbolicLink() && linkTarget(path) === target) continue;
+      if (!stat || stat.isSymbolicLink() && tryReal(path) === target) continue;
       const temp = mkdtempSync(join(dir, ".uim-deps-"));
       renameSync(path, join(temp, "checkout"));
       rmSync(temp, { recursive: true, force: true });
@@ -799,15 +823,41 @@ export async function resyncBeforeWorktree(handle: BeforeHandle) {
     linkDependencyDirs(source, dir);
     if (offset) linkDependencyDirs(root, handle.dir);
     for (const [path, target] of links) {
-      if (!statAt(path)?.isSymbolicLink() || linkTarget(path) !== target) throw unavailable;
+      if (!statAt(path)?.isSymbolicLink() || real(path) !== target) throw unavailable;
     }
   };
   const checkout = (sha: string) => runGitAsync(dir, ["checkout", "--detach", "--force", sha]);
+  // 検査中の部分的な取り外しや復旧の中断時は、空いた場所だけを戻す。
+  const relinkMissing = () => {
+    try {
+      checkBeforeDir();
+    } catch {
+      return; // Before 自体が消失・置換された場合は書き込まない。
+    }
+    for (const [path, target] of links) linkDirectory(target, path);
+  };
+  try {
+    detachJunctions();
+    await checkCheckoutCollisions(dir, head, links);
+  } catch (error) {
+    relinkMissing();
+    throw error;
+  }
   try {
     if (!(await checkout(head)).ok) throw new Error("Before checkout failed");
     restoreLinks();
   } catch (error) {
-    if ((await checkout(previousHead)).ok) restoreLinks();
+    try {
+      detachJunctions();
+      await checkout(previousHead);
+    } catch {
+      // ロールバック中の失敗でもリンクの復旧を続け、最初のエラーを返す。
+    }
+    try {
+      restoreLinks();
+    } catch {
+      relinkMissing();
+    }
     throw error;
   }
   return { head, previousHead, changed: previousHead !== head };

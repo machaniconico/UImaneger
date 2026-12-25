@@ -147,8 +147,9 @@ const JSON_HDR = { "content-type": "application/json" };
 
 /** fixture H: 親リポジトリ(初回コミット済み)。project root は app/。 */
 function makeRepo(): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "uim-3a-")));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "uim-3a-")));
   git(["init"], dir);
+  git(["config", "core.autocrlf", "false"], dir);
   git(["config", "user.name", "test"], dir);
   git(["config", "user.email", "test@example.com"], dir);
   git(["config", "commit.gpgsign", "false"], dir);
@@ -163,6 +164,8 @@ function makeRepo(): string {
   put(dir, "sibling/s.txt", "s0\n");
   put(dir, "root.txt", "r0\n");
   git(["add", "."], dir);
+  // Windows の chmod/stat では POSIX 実行ビットを扱えないので Git 側で設定する。
+  if (process.platform === "win32") git(["update-index", "--chmod=+x", "app/run.sh"], dir);
   git(["commit", "-m", "init"], dir);
   return dir;
 }
@@ -212,6 +215,13 @@ function expectErr(r: Res, status: number, code: string, label = ""): void {
 }
 function expectNoLeak(r: Res, label = ""): void {
   expect(r.text, `${label} 内容が漏れている`).not.toMatch(/SECRET_|\bs0\b|\br0\b|\bh0\b|repositoryformatversion/);
+}
+
+function expectLiteralPathError(r: Res, file: string): void {
+  // Windows では NTFS の代替データストリーム対策が先に働く。
+  if (process.platform === "win32" && file.includes(":")) expectErr(r, 403, "PROTECTED_PATH", file);
+  else expectErr(r, 404, "FILE_NOT_FOUND", file);
+  expectNoLeak(r, file);
 }
 
 const headSha = (): string => git(["rev-parse", "HEAD"], repo).trim();
@@ -556,9 +566,7 @@ if (hasGit) describe("Phase 3-A git panel", () => {
     put(repo, "app/a.txt", "SECRET_A\n");
     for (const f of [":/sibling/s.txt", ":(top)root.txt", "*.txt"]) {
       const r = await diffReq(f);
-      expect(r.status, `${f} ${r.text}`).toBe(404);
-      expectNoLeak(r, f);
-      expect(r.text).not.toContain("SECRET_");
+      expectLiteralPathError(r, f);
     }
   }, 20_000);
 
@@ -647,7 +655,11 @@ if (hasGit) describe("Phase 3-A git panel", () => {
     expect(s.status, s.text).toBe(200);
     expect(s.json.action).toBe("restored");
     expect(rd("app/run.sh")).toBe(RUN_SH);
-    expect(statSync(join(repo, "app/run.sh")).mode & 0o111, "実行ビット").not.toBe(0);
+    if (process.platform === "win32") {
+      expect(git(["ls-files", "--stage", "--", "app/run.sh"], repo)).toMatch(/^100755 /);
+    } else {
+      expect(statSync(join(repo, "app/run.sh")).mode & 0o111, "実行ビット").not.toBe(0);
+    }
     expect(git(["status", "--porcelain", "--", "app/a.txt", "app/run.sh"], repo)).toBe("");
   }, 20_000);
 
@@ -766,7 +778,7 @@ if (hasGit) describe("Phase 3-A git panel", () => {
     const pb = porcelain();
     for (const f of [":/sibling/s.txt", ":(top)root.txt", "*.txt"]) {
       const r = await discard(f);
-      expect(r.status, `${f} ${r.text}`).toBe(404);
+      expectLiteralPathError(r, f);
     }
     expectErr(await discard("."), 400, "INVALID_FILE", ".");
     expect(rd("sibling/s.txt")).toBe("SECRET_S\n");
@@ -1007,7 +1019,8 @@ if (hasGit) describe("Phase 3-A git panel", () => {
     const top = git(["rev-parse", "--show-toplevel"], dir).trim();
     const nm = join(dir, "node_modules");
     expect(lstatSync(nm).isSymbolicLink(), "前提: 依存 symlink").toBe(true);
-    const target = readlinkSync(nm);
+    const target = realpathSync.native(join(repo, "app/node_modules"));
+    expect(realpathSync.native(nm)).toBe(target);
     const markers = [join(top, ".uim-worktree-source"), join(dir, ".uim-worktree-source")].filter((p) => existsSync(p));
     expect(markers.length, "前提: マーカーあり").toBeGreaterThan(0);
     const markerBodies = markers.map((p) => readFileSync(p, "utf8"));
@@ -1019,7 +1032,8 @@ if (hasGit) describe("Phase 3-A git panel", () => {
     expect(r.status, r.text).toBe(200);
 
     expect(lstatSync(nm).isSymbolicLink()).toBe(true);
-    expect(readlinkSync(nm)).toBe(target);
+    expect(realpathSync.native(nm)).toBe(target);
+    expect(rd("app/node_modules/pkg/index.js")).toBe("module.exports = 1;\n");
     expect(markers.map((p) => readFileSync(p, "utf8"))).toEqual(markerBodies);
     expect(readFileSync(join(dir, ".cache-test/x.bin"), "utf8")).toBe("cache\n");
   }, 40_000);

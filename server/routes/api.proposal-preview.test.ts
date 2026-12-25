@@ -28,7 +28,7 @@ const post = (path = url, proposalId = "p", expectedRoot = root) =>
   app.request(path, { method: "POST", body: JSON.stringify({ proposalId, expectedRoot }) });
 
 beforeEach(async () => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "b5-api-")));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), "b5-api-")));
   vi.stubEnv("UIM_HISTORY_PATH", join(root, "history.json"));
   await openProject(root, { command: "custom" });
   const file = join(root, "a.tsx");

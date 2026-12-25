@@ -253,7 +253,7 @@ it("handles Escape outside the confirmation and returns focus to its trigger", a
   fireEvent.click(trigger);
   fireEvent.keyDown(document.body, { key: "Escape" });
   expect(screen.queryByRole("alertdialog")).toBeNull();
-  expect(document.activeElement).toBe(trigger);
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
   expect(api.gitDiscard).not.toHaveBeenCalled();
 });
 

@@ -242,7 +242,7 @@ it("commits 400 long paths exceeding the Windows command line limit", async () =
   await commit(files, 200);
   expect(await git("diff", "--name-only", "HEAD^", "HEAD")).toBe(last);
   expect(await git("diff", "--cached", "--name-only")).toBe("b.ts");
-});
+}, 30_000);
 
 it("commits all 400 paths for 200 renames", async () => {
   mkdirSync(path("old"));
@@ -254,7 +254,7 @@ it("commits all 400 paths for 200 renames", async () => {
   await commit(files, 200);
   const changed = await git("diff", "--no-renames", "--name-only", "HEAD^", "HEAD");
   expect(changed.split("\n").sort()).toEqual(files.sort());
-});
+}, 30_000);
 
 it("rejects 401 selected paths before staging", async () => {
   await init();

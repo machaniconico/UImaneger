@@ -9,6 +9,7 @@ import {
   mkdirSync,
   realpathSync,
   symlinkSync,
+  unlinkSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -990,19 +991,31 @@ describe("prepareBefore / cleanup", () => {
 });
 
 it.each([
-  ["AC-3A-46 resync_rolls_back_to_previous_head_when_checkout_fails", false],
-  ["resync returns BEFORE_UNAVAILABLE if the Before top disappears", true],
-] as const)("%s", async (_, missingTop) => {
+  ["AC-3A-46 resync_rolls_back_to_previous_head_when_checkout_fails", "rollback"],
+  ["resync returns BEFORE_UNAVAILABLE if the Before top disappears", "missing"],
+  ...(process.platform === "win32" ? [["resync restores junctions after a partial detach", "partial"] as const] : []),
+  ["resync restores dependencies when both checkouts fail", "double"],
+  ["resync tolerates a dangling dependency after its source disappears", "dangling"],
+] as const)("%s", async (_, scenario) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "uim-source-")));
   const dir = mkdtempSync(join(tmpdir(), "uim-before-"));
+  const dependency = join(root, "node_modules");
+  const link = join(dir, "node_modules");
+  let detached = false;
   const previous = "a".repeat(40);
   const next = "b".repeat(40);
   const execFile = vi.fn((
     cmd: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; timeout: number; windowsHide: boolean },
     callback: (err: Error | null, stdout: string, stderr: string) => void
   ) => {
-    if (args[0] === "checkout" && args.includes(next)) return callback(new Error("failed"), "", "");
-    if (missingTop && options.cwd === dir && args.includes("--show-toplevel")) {
+    if (args[0] === "checkout" && scenario === "double") {
+      // Windows では検査前に junction を外す。他 OS では checkout による削除を再現する。
+      if (process.platform !== "win32" && args.includes(next)) unlinkSync(link);
+      detached = !lstatSync(link, { throwIfNoEntry: false });
+      return callback(new Error("index.lock"), "", "");
+    }
+    if (scenario === "rollback" && args[0] === "checkout" && args.includes(next)) return callback(new Error("failed"), "", "");
+    if (scenario === "missing" && options.cwd === dir && args.includes("--show-toplevel")) {
       return callback(null, join(dir, "missing"), "");
     }
     const out = args.includes("--absolute-git-dir") ? root : args.includes("--show-toplevel") ? options.cwd :
@@ -1010,6 +1023,25 @@ it.each([
     callback(null, out, "");
   });
   try {
+    if (scenario === "double" || scenario === "dangling" || scenario === "partial") {
+      mkdirSync(dependency);
+      symlinkSync(dependency, link, process.platform === "win32" ? "junction" : "dir");
+      if (scenario === "dangling") rmSync(dependency, { recursive: true });
+    }
+    if (scenario === "partial") {
+      mkdirSync(join(root, "vendor"));
+      symlinkSync(join(root, "vendor"), join(dir, "vendor"), "junction");
+      vi.doMock("node:fs", async importOriginal => ({
+        ...await importOriginal<typeof import("node:fs")>(),
+        unlinkSync(path: string) {
+          if (path === join(dir, "vendor")) {
+            detached = !lstatSync(link, { throwIfNoEntry: false });
+            throw new Error("locked junction");
+          }
+          unlinkSync(path);
+        },
+      }));
+    }
     writeFileSync(join(dir, ".uim-worktree-source"), root);
     writeFileSync(join(dir, ".git"), "gitdir: " + root);
     writeFileSync(join(root, "gitdir"), join(dir, ".git"));
@@ -1021,12 +1053,26 @@ it.each([
     const result = resyncBeforeWorktree({
       mode: "worktree", worktreeAdded: true, root, worktreeRoot: dir, dir,
     });
-    if (missingTop) {
+    if (scenario === "partial" || scenario === "missing") {
       await expect(result).rejects.toMatchObject({ status: 409, code: "BEFORE_UNAVAILABLE" });
+      if (scenario === "partial") {
+        expect(detached).toBe(true);
+        expect(realpathSync.native(link)).toBe(realpathSync.native(dependency));
+      }
       expect(execFile.mock.calls.some(([, args]) => args[0] === "checkout")).toBe(false);
       return;
     }
+    if (scenario === "dangling") {
+      await expect(result).resolves.toEqual({ head: next, previousHead: previous, changed: true });
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      return;
+    }
     await expect(result).rejects.toThrow("checkout failed");
+    if (scenario === "double") {
+      expect(detached).toBe(true);
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      expect(realpathSync.native(link)).toBe(realpathSync.native(dependency));
+    }
     expect(execFile.mock.calls.find(([, args]) => args[0] === "ls-files")?.[1])
       .toEqual(expect.arrayContaining(["--others", "--exclude-standard", "-z"]));
     const checkouts = execFile.mock.calls.filter(([, args]) => args[0] === "checkout");
@@ -1040,6 +1086,7 @@ it.each([
       expect(opts.windowsHide).toBe(true);
     }
   } finally {
+    vi.doUnmock("node:fs");
     vi.doUnmock("node:child_process");
     vi.resetModules();
     rmSync(dir, { recursive: true, force: true });

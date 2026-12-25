@@ -54,8 +54,6 @@ const server = serve(
     const dotenvLog = formatDotEnvStatusLog(dotenvResult, shown, dotenvPath);
     if (dotenvLog.level === "warn") console.warn(dotenvLog.message);
     else console.log(dotenvLog.message);
-    const origins = allowedApiOrigins(resolveSecurityPorts());
-    console.log(`[UImaneger] 許可 Origin: ${origins.join(", ")}`);
     const settings = getLlmSettings();
     const active = settings.providers[settings.activeProvider];
     if (!active.hasKey) {
@@ -63,6 +61,8 @@ const server = serve(
         `[UImaneger] 注意: ${active.envVar} 未設定。設定画面または .env で設定してください。`
       );
     }
+    const origins = allowedApiOrigins(resolveSecurityPorts());
+    console.log(`[UImaneger] 許可 Origin: ${origins.join(", ")}`);
   }
 );
 

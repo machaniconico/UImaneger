@@ -5,7 +5,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test as base, expect } from "@playwright/test";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
@@ -225,7 +225,7 @@ export const test = base.extend<{ app: AppFixture }>({
       });
 
       processes.hono = startProcess(
-        ["--import", import.meta.resolve("tsx"), "--import", join(repo, "e2e/mock-anthropic.mjs"), join(repo, "server/index.ts")],
+        ["--import", import.meta.resolve("tsx"), "--import", pathToFileURL(join(repo, "e2e/mock-anthropic.mjs")).href, join(repo, "server/index.ts")],
         temp,
         env,
       );

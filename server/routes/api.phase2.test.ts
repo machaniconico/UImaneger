@@ -1600,7 +1600,7 @@ describe("Phase 2 レビュー(gpt-6.3-astra)指摘の回帰 [P0-1] 読込直前
     expect(swapped).toBe(true);
   });
 
-  it("realpath 検査の後・open の直前に B 自体が symlink へ差し替わっても O_NOFOLLOW で拒否する", async () => {
+  it("realpath 検査の後・open の直前に B 自体が symlink へ差し替わっても拒否する", async () => {
     let swapped = false;
     fsMock.open.mockImplementation(async (path: any, ...rest: any[]) => {
       if (!swapped && String(path) === fileB) {

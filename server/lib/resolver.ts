@@ -753,6 +753,13 @@ function sourceHints(d: DomDescriptor): ReturnType<typeof buildTerms> {
   return Array.from(hints, ([term, kind]) => ({ term, kind }));
 }
 
+const COMPONENT_EXTENSIONS = new Set([".js", ".jsx", ".ts", ".tsx"]);
+const SCRIPT_EXTENSIONS = new Set([...COMPONENT_EXTENSIONS, ".cjs", ".mjs"]);
+function scriptExtension(file: string): string {
+  const dot = file.lastIndexOf(".");
+  return dot < 0 ? "" : file.slice(dot).toLowerCase();
+}
+
 // マークアップを持たない言語 (文字列リテラルだけを見る) と、テキストを記号で囲まない言語。
 const LITERAL_ONLY_EXT = /\.(css|scss|sass|less|json|ya?ml|rb|py|go|java|kt|rs|c|h|cpp|cs|swift|dart|qml|slint|exs?)$/i;
 const BARE_TEXT_EXT = /\.(mdx?|txt|pug|haml|slim)$/i;
@@ -837,10 +844,13 @@ function braceEnd(code: string, open: number): number {
       continue;
     } else {
       // 文字の直後の引用符はアポストロフィ、値の直後の / は除算とみなす。
+      // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 直前の 1 コード単位だけを文字クラスで判定
       const token = (c === '"' || c === "'") && !/[\p{L}\p{N}_]/u.test(code[i - 1]) ? JS_STRING
+        // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 末尾のキーワード照合は最大 12 コード単位
         : c === "/" && BEFORE_REGEX.test(code.slice(Math.max(open, previous - 11), previous + 1)) ? JS_REGEX : null;
       if (token) {
         token.lastIndex = i;
+        // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- sticky で開始位置を固定し、エスケープ・文字クラス・通常文字の先頭が互いに排他
         if (token.test(code)) i = token.lastIndex - 1;
       }
     }
@@ -865,6 +875,7 @@ function maskEvents(code: string, event = EVENT_ATTR): string {
         unclosed++;
         // 字句を読み違えた場合に備え、浅い括弧だけは単純に数えて閉じる。
         BALANCED.lastIndex = open;
+        // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- sticky で開始位置を固定し、内側の括弧は 1 段のみ、通常文字は括弧を含まない
         if (!BALANCED.test(code)) continue;
         end = BALANCED.lastIndex;
       }
@@ -979,6 +990,7 @@ function indentedText(content: string, lang: string): string {
   while (pos < content.length) {
     const indent = /^[ \t]*/.exec(content.slice(pos, pos + 1000))![0].length;
     const newline = content.indexOf("\n", pos);
+    // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 行頭の固定文字列と文字クラスの単一反復、または固定語の検索のみ
     const line = content.slice(pos + indent, newline < 0 ? content.length : newline).trimEnd();
     if (!line) { take((s) => s); continue; }
     if (block && indent > block.indent) { take(block.text ? inline : blank); continue; }
@@ -1000,10 +1012,12 @@ function indentedText(content: string, lang: string): string {
     } else {
       while (true) {
         head.lastIndex = pos;
+        // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- sticky で位置を固定し、タグ・属性の区切りと引用符を各反復の本文から除外
         const m = head.exec(content)!;
         out += literalsOnly(maskAttributes(m[0], haml ? HAML_EVENT_ATTR : EVENT_ATTR));
         pos += m[0].length;
         const end = content.indexOf("\n", pos);
+        // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- 行頭の空白列は単一反復、タグ名とキーワードは固定語のみ
         const rest = content.slice(pos, end < 0 ? content.length : end).trimEnd();
         if (!haml && rest.startsWith(": ") && m[0]) {
           // li: a Submit のような入れ子の省略記法。
@@ -1147,7 +1161,7 @@ function textRegions(file: string, content: string, ast = true): string {
   if (bare === "md" || bare === "mdx") return markdownText(content, bare === "mdx", ast);
   if (bare) return indentedText(content, bare);
 
-  const script = /\.([cm]?js|jsx|tsx?)$/i.test(file);
+  const script = SCRIPT_EXTENSIONS.has(scriptExtension(file));
   let ranges = script && ast ? compilerTextRanges(file, content) : null;
   if (!ranges) {
     // コンパイラが無い環境・解析に失敗したファイル・解析数の上限を超えたファイル・他言語向けの近似。
@@ -1193,17 +1207,22 @@ const TRUNCATED_SNIPPET_LENGTH = 119;
 
 /** textSnippet が単語の一部ではなく、独立したトークンとして現れるか。 */
 function includesTextToken(text: string, snippet: string): boolean {
-  const body = snippet
-    .split(/\s+/)
-    .map((word) => word.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&"))
-    .join("\\s+");
-  // 切り詰められた snippet は単語の途中で終わりうるので、末尾の境界は求めない。
-  const tail = snippet.length >= TRUNCATED_SNIPPET_LENGTH ? "" : "(?![\\p{L}\\p{M}\\p{N}_])";
-  return new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])${body}${tail}`, "u").test(text);
+  // 両方の空白を詰め、snippet 内の記号もそのまま文字列として探す。
+  const body = snippet.replace(/\s+/g, " ");
+  const source = text.replace(/\s+/g, " ");
+  if (!body) return false;
+  for (let at = source.indexOf(body); at >= 0; at = source.indexOf(body, at + 1)) {
+    const end = at + body.length;
+    // サロゲートペアも含め、境界の前後それぞれ 1 文字だけを判定する。
+    if (/[\p{L}\p{M}\p{N}_]$/u.test(source.slice(Math.max(0, at - 2), at))) continue;
+    // 切り詰められた snippet は単語の途中で終わりうる。
+    if (snippet.length >= TRUNCATED_SNIPPET_LENGTH || !/^[\p{L}\p{M}\p{N}_]/u.test(source.slice(end, end + 2))) return true;
+  }
+  return false;
 }
 
 function isComponentCall(file: string, content: string, line: number, lineText: string): boolean {
-  if (!/<[A-Z]/.test(lineText) || !/\.[jt]sx?$/i.test(file)) return false;
+  if (!COMPONENT_EXTENSIONS.has(scriptExtension(file)) || !/<[A-Z]/.test(lineText)) return false;
   const ts = optionalCompiler();
   if (!ts) return false;
   try {

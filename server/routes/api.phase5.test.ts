@@ -20,7 +20,7 @@ const post = (body: unknown) => app.request(url, {
 });
 let dir: string, root: string;
 beforeEach(async () => {
-  dir = realpathSync(mkdtempSync(join(tmpdir(), "api-recipes-")));
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), "api-recipes-")));
   vi.stubEnv("UIM_RECIPES_PATH", join(dir, "recipes.json"));
   vi.stubEnv("UIM_HISTORY_PATH", join(dir, "history.json"));
   root = join(dir, "project");

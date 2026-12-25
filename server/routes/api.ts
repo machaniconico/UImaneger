@@ -22,6 +22,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  lstat,
   mkdir,
   rename,
   rm,
@@ -1018,6 +1019,19 @@ async function readRegularFileBounded(
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ELOOP") throw outside();
       throw e;
+    }
+    // O_NOFOLLOW がない環境では、open 後の末端が同じ通常ファイルか確認する。
+    if (!fsConstants.O_NOFOLLOW) {
+      try {
+        const lst = await lstat(target, { bigint: true });
+        const st = await handle.stat({ bigint: true });
+        if (!lst.isFile() || lst.isSymbolicLink() || lst.dev !== st.dev || lst.ino !== st.ino) {
+          throw outside();
+        }
+      } catch {
+        await handle.close().catch(() => {});
+        throw outside();
+      }
     }
     // 開いた後にも実際に開いた物(/proc/self/fd)が root 内・非保護かを確かめる(Linux のみ)
     if (!isFdTargetAllowed(root, handle.fd)) {
