@@ -4229,8 +4229,20 @@ async function classifyGitFile(root: string, file: string, discard: boolean) {
   const nonRegular = new GitRequestError(400, "NOT_REGULAR_FILE", NOT_REGULAR_FILE_ERROR);
   if (stat && !stat.isFile()) throw nonRegular;
   const tree = (await gitBytes(root, "ls-tree", "-lz", head, ...pathspec)).toString();
-  // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- git ls-tree -lz の固定フォーマット先頭行に対する線形正規表現
-  const blob = /^100(?:644|755) blob ([a-f0-9]+) +(\d+)\t/.exec(tree);
+  const tab = tree.indexOf("\t");
+  const header = tab < 0 ? "" : tree.slice(0, tab);
+  const fields = header.split(" ");
+  // ls-tree pads the size field with ASCII spaces.
+  const padding = fields.slice(3, -1);
+  const parts = [fields[0], fields[1], fields[2], fields[fields.length - 1]];
+  const [mode, type, sha, size] = parts;
+  const isHex = (value: string) => value.length > 0 && [...value].every(char =>
+    (char >= "0" && char <= "9") || (char >= "a" && char <= "f"));
+  const isDigits = (value: string) => value.length > 0 && [...value].every(char => char >= "0" && char <= "9");
+  const blob: [string, string, string] | null = tab >= 0 && fields.length >= 4 &&
+    padding.every(field => field === "") && parts.length === 4 &&
+    (mode === "100644" || mode === "100755") && type === "blob" &&
+    isHex(sha) && isDigits(size) ? [header + "\t", sha, size] : null;
   if (tree && !blob) throw nonRegular;
   const index = (await gitBytes(root, "ls-files", "-z", ...pathspec)).toString();
   // ディレクトリの一括復元や index からの一括削除を防止する。
