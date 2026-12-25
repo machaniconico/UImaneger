@@ -60,6 +60,19 @@ describe("Chat project switching safety", () => {
   });
   afterEach(cleanup);
 
+  it("復元イベントで現在のプロジェクトの Undo・Redo 件数だけを更新する", async () => {
+    render(<Chat root="/a" selected={descriptor} hasKey={true} />);
+    await screen.findByRole("button", { name: /undo/ });
+    const restored = (root: string) => fireEvent(window, new CustomEvent("uim:applied", {
+      detail: { root, undoDepth: 0, redoDepth: 3 },
+    }));
+    restored("/b");
+    expect(screen.getByRole("button", { name: /undo/ })).toBeTruthy();
+    restored("/a");
+    expect(screen.queryByRole("button", { name: /undo/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /redo/ }).textContent).toContain("(3)");
+  });
+
   it("disables send, apply, reject, undo and redo while the project is being opened", async () => {
     const user = userEvent.setup();
     const { rerender } = render(<Chat selected={descriptor} hasKey={true} projectBusy={false} />);

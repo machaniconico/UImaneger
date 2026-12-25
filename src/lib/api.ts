@@ -3,6 +3,7 @@ import type {
   Candidate,
   GitEntry, GitDiff, GitResyncResult,
   DomDescriptor,
+  EditCheckpoint,
   EditContextPreview,
   EditProposal,
   EditRecipe,
@@ -580,6 +581,16 @@ export const api = {
     post<{ ok: true; recipe: EditRecipe }>("/api/edit/recipes", input),
   deleteEditRecipe: (id: string) =>
     post<{ ok: true }>(`/api/edit/recipes/${encodeURIComponent(id)}`, {}, {}, "DELETE"),
+  editCheckpoints: (expectedRoot?: string) =>
+    get<{ checkpoints: EditCheckpoint[] }>("/api/edit/checkpoints" +
+      (expectedRoot ? "?" + new URLSearchParams({ expectedRoot }) : "")),
+  createCheckpoint: (label: string, expectedRoot?: string) =>
+    post<{ ok: true; checkpoint: EditCheckpoint }>("/api/edit/checkpoints", { label, expectedRoot }),
+  restoreCheckpoint: (id: string, expectedRoot?: string) =>
+    post<{ ok: true; restoredSteps: number; undoDepth: number; redoDepth: number }>(
+      `/api/edit/checkpoints/${encodeURIComponent(id)}/restore`, { expectedRoot }),
+  deleteCheckpoint: (id: string, expectedRoot?: string) =>
+    post<{ ok: true }>(`/api/edit/checkpoints/${encodeURIComponent(id)}`, { expectedRoot }, {}, "DELETE"),
   editHistory: () => get<{ history: HistoryEntry[] }>("/api/edit/history"),
   streamStatus: () =>
     get<{ connected: boolean; kind?: "cdp" | "flutter" | "android"; label?: string }>(

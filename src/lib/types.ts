@@ -141,7 +141,7 @@ export interface GenerationUsage {
 }
 
 export type EditErrorCode =
-  | "STALE_PROPOSAL" | "PROPOSAL_EXPIRED" | "PROJECT_CHANGED" | "AMBIGUOUS_SOURCE"
+  | "STALE_CHECKPOINT" | "STALE_PROPOSAL" | "PROPOSAL_EXPIRED" | "PROJECT_CHANGED" | "AMBIGUOUS_SOURCE"
   | "OUTPUT_TRUNCATED" | "RATE_LIMITED" | "INVALID_OUTPUT" | "ROLLBACK_INCOMPLETE";
 
 export interface ResolveResult {
@@ -194,6 +194,14 @@ export interface EditRecipe {
   title: string;
   instruction: string;
   source: "builtin" | "project" | "user";
+}
+
+export interface EditCheckpoint {
+  id: string;
+  label: string;
+  createdAt: string;
+  undoDepth: number;
+  anchorId: string | null;
 }
 
 export interface HistoryEntry {

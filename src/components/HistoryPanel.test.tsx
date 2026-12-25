@@ -5,12 +5,17 @@ import { api } from "../lib/api";
 import { HistoryPanel } from "./HistoryPanel";
 
 vi.mock("../lib/api", () => ({
-  api: { editHistory: vi.fn() },
+  api: {
+    editHistory: vi.fn(), editCheckpoints: vi.fn(), createCheckpoint: vi.fn(),
+    restoreCheckpoint: vi.fn(), deleteCheckpoint: vi.fn(),
+  },
+  getErrorMessage: (e: Error) => e.message,
 }));
 
 describe("HistoryPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(api.editCheckpoints).mockResolvedValue({ checkpoints: [] });
   });
 
   afterEach(cleanup);
@@ -159,5 +164,38 @@ describe("HistoryPanel", () => {
     expect(screen.queryByText("承認して適用")).toBeNull();
     fireEvent.click(screen.getByText("差分を隠す"));
     expect(container.querySelector("pre")).toBeNull();
+  });
+
+  it("チェックポイントを作成し、確認後に復元して削除できる", async () => {
+    const checkpoint = {
+      id: "cp", label: "配色前", createdAt: "2026-10-01T12:00:00Z", undoDepth: 1, anchorId: "a",
+    };
+    vi.mocked(api.editHistory).mockResolvedValue({ history: [] });
+    vi.mocked(api.createCheckpoint).mockResolvedValue({ ok: true, checkpoint });
+    vi.mocked(api.restoreCheckpoint).mockResolvedValue({
+      ok: true, restoredSteps: 2, undoDepth: 1, redoDepth: 2,
+    });
+    vi.mocked(api.deleteCheckpoint).mockResolvedValue({ ok: true });
+    render(<HistoryPanel standalone root="/a" />);
+    await screen.findByText("まだ編集はありません");
+    expect(api.editCheckpoints).toHaveBeenCalledWith("/a");
+    fireEvent.change(screen.getByLabelText("チェックポイント名"), { target: { value: " 配色前 " } });
+    fireEvent.click(screen.getByText("作成"));
+    await screen.findByText("配色前");
+    expect(api.createCheckpoint).toHaveBeenCalledWith("配色前", "/a");
+    fireEvent.click(screen.getByText("復元"));
+    expect(api.restoreCheckpoint).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("キャンセル"));
+    fireEvent.click(screen.getByText("復元"));
+    const applied = vi.fn();
+    window.addEventListener("uim:applied", applied, { once: true });
+    fireEvent.click(screen.getByText("復元を確定"));
+    await screen.findByText("2 手戻しました。");
+    expect(api.restoreCheckpoint).toHaveBeenCalledWith("cp", "/a");
+    expect(applied.mock.calls[0][0].detail).toMatchObject({ root: "/a", undoDepth: 1, redoDepth: 2 });
+    expect(api.editHistory).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByText("削除"));
+    await waitFor(() => expect(screen.queryByText("配色前")).toBeNull());
+    expect(api.deleteCheckpoint).toHaveBeenCalledWith("cp", "/a");
   });
 });

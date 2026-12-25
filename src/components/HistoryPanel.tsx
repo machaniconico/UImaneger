@@ -1,7 +1,7 @@
 import { DiffView } from "./DiffView.tsx";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { api } from "../lib/api.ts";
-import type { HistoryEntry } from "../lib/types.ts";
+import { api, getErrorMessage } from "../lib/api.ts";
+import type { EditCheckpoint, HistoryEntry } from "../lib/types.ts";
 
 const kindIcon: Record<HistoryEntry["kind"], string> = {
   apply: "✓",
@@ -31,6 +31,93 @@ function formatTime(value: string) {
   return `${String(date.getHours()).padStart(2, "0")}:${String(
     date.getMinutes()
   ).padStart(2, "0")}`;
+}
+
+function Checkpoints({ root }: { root?: string }) {
+  const [items, setItems] = useState<EditCheckpoint[]>([]);
+  const [label, setLabel] = useState("");
+  const [confirm, setConfirm] = useState<string>();
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    api.editCheckpoints(root)
+      .then(res => { if (active) setItems(res.checkpoints); })
+      .catch(e => { if (active) setError(getErrorMessage(e)); })
+      .finally(() => { if (active) setBusy(false); });
+    const cancel = () => setConfirm(undefined);
+    window.addEventListener("uim:applied", cancel);
+    return () => {
+      active = false;
+      window.removeEventListener("uim:applied", cancel);
+    };
+  }, [root]);
+
+  async function run(action: () => Promise<void>) {
+    if (busy) return;
+    setBusy(true);
+    setConfirm(undefined);
+    setError("");
+    setMessage("");
+    try {
+      await action();
+    } catch (e) {
+      setError(getErrorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section aria-label="チェックポイント" className="space-y-1 border-b border-neutral-800 py-2 [&_button]:h-7 [&_button]:rounded [&_button]:px-2 [&_button:hover]:bg-raised [&_button:disabled]:opacity-50">
+      <h3 className="font-semibold text-neutral-300">チェックポイント</h3>
+      <form className="flex gap-1" onSubmit={e => {
+        e.preventDefault();
+        if (!label.trim()) return;
+        void run(async () => {
+          const { checkpoint } = await api.createCheckpoint(label.trim(), root);
+          setItems(prev => [checkpoint, ...prev]);
+          setLabel("");
+        });
+      }}>
+        <input aria-label="チェックポイント名" placeholder="例：配色変更前" maxLength={80}
+          disabled={busy} value={label} onChange={e => setLabel(e.target.value)}
+          className="min-w-0 flex-1 rounded border border-neutral-700 bg-neutral-900 px-2 text-neutral-100" />
+        <button disabled={busy || !label.trim()} className="text-accent-300">作成</button>
+      </form>
+      <ul className="max-h-40 overflow-y-auto">
+        {items.map(cp => (
+          <li key={cp.id} className="flex flex-wrap items-center gap-1">
+            {confirm === cp.id && (
+              <p className="w-full text-amber-200 [overflow-wrap:anywhere]">
+                「{cp.label}」以降の編集をまとめて取り消しますか？
+              </p>
+            )}
+            <span className="min-w-0 flex-1 truncate text-neutral-200" title={cp.label}>{cp.label}</span>
+            <time dateTime={cp.createdAt}>{formatTime(cp.createdAt)}</time>
+            {confirm === cp.id ? <>
+              <button className="text-amber-300" onClick={() => run(async () => {
+                const result = await api.restoreCheckpoint(cp.id, root);
+                setMessage(`${result.restoredSteps} 手戻しました。`);
+                window.dispatchEvent(new CustomEvent("uim:applied", { detail: { ...result, root } }));
+              })}>復元を確定</button>
+              <button onClick={() => setConfirm(undefined)}>キャンセル</button>
+            </> : <>
+              <button className="text-accent-300" disabled={busy} onClick={() => setConfirm(cp.id)}>復元</button>
+              <button disabled={busy} onClick={() => run(async () => {
+                await api.deleteCheckpoint(cp.id, root);
+                setItems(prev => prev.filter(item => item.id !== cp.id));
+              })}>削除</button>
+            </>}
+          </li>
+        ))}
+      </ul>
+      {message && <p role="status">{message}</p>}
+      {error && <p role="alert" className="text-red-300">{error}</p>}
+    </section>
+  );
 }
 
 interface Props {
@@ -90,6 +177,7 @@ export function HistoryPanel({ root, standalone, onReuseInstruction }: Props) {
 
   const list = (
     <div className={standalone ? "space-y-2" : "mt-2 max-h-36 space-y-1 overflow-y-auto"}>
+      {(standalone || open) && <Checkpoints key={root} root={root} />}
       {loading && !history.length ? (
         <p role="status">履歴を読み込み中…</p>
       ) : offline ? (

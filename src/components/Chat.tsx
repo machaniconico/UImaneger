@@ -337,6 +337,19 @@ export function Chat({
     };
   }, []);
 
+  useEffect(() => {
+    const onApplied = (event: Event) => {
+      const detail = event instanceof CustomEvent ? event.detail : undefined;
+      if (!detail || (detail.root ?? "") !== root ||
+          typeof detail.undoDepth !== "number" || typeof detail.redoDepth !== "number") return;
+      depthVersionRef.current++;
+      setUndoDepth(detail.undoDepth);
+      setRedoDepth(detail.redoDepth);
+    };
+    window.addEventListener("uim:applied", onApplied);
+    return () => window.removeEventListener("uim:applied", onApplied);
+  }, [root]);
+
   useEffect(() => () => abortRef.current?.abort(), []);
 
   function beginAbortable() {
