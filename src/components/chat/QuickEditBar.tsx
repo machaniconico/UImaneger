@@ -7,7 +7,7 @@ interface Props {
   onSubmit: (operation: QuickEditOperation) => Promise<string | undefined>;
 }
 
-const tokens = (value: string) => value.split(/\s+/).filter(Boolean);
+const tokens = (value: string) => value.split(/[ \t\r\n\f]+/).filter(Boolean);
 
 export function QuickEditBar({ text, disabled, onSubmit }: Props) {
   const [open, setOpen] = useState(false);
@@ -55,7 +55,7 @@ export function QuickEditBar({ text, disabled, onSubmit }: Props) {
                 onChange={e => setRemove(e.target.value)} /></label>
             </>}
             {error && <p role="alert" className="text-warning">{error}</p>}
-            <button className="uim-chip" disabled={mode === "class" && !add.trim() && !remove.trim()}>
+            <button className="uim-chip" disabled={mode === "class" && !tokens(add).length && !tokens(remove).length}>
               即時差分を作成
             </button>
           </fieldset>

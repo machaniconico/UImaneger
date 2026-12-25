@@ -23,6 +23,17 @@ it("クラスの追加・削除で引用符と既存の順序を保持する", (
   }
 });
 
+it("クラスは ASCII 空白だけで分割し、既存の非 ASCII 文字を保持する", () => {
+  const content = '<p className="a\u00A0b\tremove\r\nkeep 日本語"/>';
+  expect(editParagraph(content, 1, { kind: "class", remove: ["a", "b"] })).toMatchObject({
+    ok: false, code: "NO_CHANGE",
+  });
+  expect(editParagraph(content, 1, { kind: "class", add: ["new"], remove: ["remove"] })).toEqual({
+    ok: true, content: '<p className="a\u00A0b keep 日本語 new"/>',
+  });
+  expect(editParagraph(content, 1, { kind: "class", add: ["a\u00A0b"] })).toMatchObject(needsLlm);
+});
+
 it("複数一致・動的式・文字列中のタグは編集しない", () => {
   for (const content of ['<><p class="a">変更前</p><p class="a">変更前</p></>',
     '<p className={name}>{label}</p>', '<p className={`a ${x}`}>変更前{x}</p>',
@@ -57,6 +68,26 @@ it("置換で追加する行にも CRLF を使い、周囲の空白を維持す�
 
 const button = { targetTag: "BUTTON", filePath: "Button.TSX" };
 const save = { kind: "text", oldText: "保存", newText: "登録" } as const;
+
+it("同じ行の同名要素を開始タグの列で特定する", () => {
+  const content = "\n  <><button>保存</button><button id=\"second\">保存</button></>";
+  const line = content.split("\n")[1];
+  const first = line.indexOf("<button") + 1;
+  const second = line.lastIndexOf("<button") + 1;
+  const edit = (columnNumber?: number) => applyQuickEdit(content, 2, save, { ...button, columnNumber });
+  expect(edit(first)).toEqual({ ok: true, content: content.replace("保存", "登録") });
+  for (const column of [second, line.indexOf("second") + 1]) {
+    expect(edit(column)).toEqual({ ok: true, content: content.replace('">保存', '">登録') });
+  }
+  for (const column of [undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, second - 1, second + 20])
+    expect(edit(column)).toMatchObject(needsLlm);
+});
+
+it("列が同名の入れ子の開始タグに重なると編集しない", () => {
+  const content = "<button icon={<button>保存</button>}>保存</button>";
+  const columnNumber = content.lastIndexOf("<button") + 1;
+  expect(applyQuickEdit(content, 1, save, { ...button, columnNumber })).toMatchObject(needsLlm);
+});
 
 it("button の動的 className の代わりに子の span を編集しない", () => {
   const content = '<button className={c}><span className="x">a</span></button>';

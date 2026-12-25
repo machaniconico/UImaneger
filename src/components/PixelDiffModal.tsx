@@ -8,6 +8,8 @@ interface Props {
   onClose: () => void;
 }
 
+const MAX_PIXEL_DIFF_PIXELS = 4096 * 4096;
+
 async function readPixels(file?: File) {
   const image = new Image();
   if (file) {
@@ -19,9 +21,13 @@ async function readPixels(file?: File) {
     image.src = imageDataUrl({ mediaType: frame.mimeType, data: frame.dataBase64 });
   }
   await image.decode();
+  const { naturalWidth: width, naturalHeight: height } = image;
+  if (width <= 0 || height <= 0) throw new Error("画像の幅と高さは1画素以上必要です。");
+  if (width * height > MAX_PIXEL_DIFF_PIXELS)
+    throw new Error("画像サイズが大きすぎます（最大 4096×4096 画素まで）。");
   const canvas = document.createElement("canvas");
-  canvas.width = image.naturalWidth;
-  canvas.height = image.naturalHeight;
+  canvas.width = width;
+  canvas.height = height;
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("Canvas を利用できません");
   ctx.drawImage(image, 0, 0);

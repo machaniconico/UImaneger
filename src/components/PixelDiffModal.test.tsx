@@ -72,6 +72,25 @@ describe("PixelDiffModal", () => {
     expect(pixels()).toEqual(Array(8).fill(0));
   });
 
+  it.each([
+    { width: 4097, height: 4096, message: "画像サイズが大きすぎます（最大 4096×4096 画素まで）。" },
+    { width: 0, height: 1, message: "画像の幅と高さは1画素以上必要です。" },
+  ])("無効な寸法の画像 ($width×$height) は Canvas を確保せずエラーを表示する", async ({ width, height, message }) => {
+    vi.stubGlobal("Image", class {
+      naturalWidth = width;
+      naturalHeight = height;
+      async decode() {}
+    });
+    const createElement = vi.spyOn(document, "createElement");
+    const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    render(<PixelDiffModal streamConnected={false} onClose={vi.fn()} />);
+    const file = new File(["oversized"], "invalid.png", { type: "image/png" });
+    await userEvent.upload(screen.getByLabelText("After 画像"), file);
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+    expect(createElement).not.toHaveBeenCalledWith("canvas");
+    expect(getContext).not.toHaveBeenCalled();
+  });
+
   it("接続中は取得エラー後も両方のフレームを設定できる", async () => {
     const { sources } = mockCanvas();
     const stream = vi.spyOn(api, "streamFrame").mockRejectedValueOnce(new Error("取得失敗"));

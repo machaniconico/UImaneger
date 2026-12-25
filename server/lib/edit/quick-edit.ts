@@ -20,7 +20,7 @@ export function applyQuickEdit(
   content: string,
   lineNumber: number,
   operation: QuickEditOperation,
-  { targetTag, filePath }: { targetTag: string; filePath: string },
+  { targetTag, filePath, columnNumber }: { targetTag: string; filePath: string; columnNumber?: number },
 ) {
   if (!/\.[tj]sx$/i.test(filePath)) return needsLlm("即時編集は .tsx と .jsx のみ対応しています。");
   const tag = targetTag.toLowerCase();
@@ -44,21 +44,34 @@ export function applyQuickEdit(
     if (from === undefined) return needsLlm("指定行が存在しません。");
     const to = lines[lineNumber] ?? source.length;
     // 静的に編集できるかを判定する前に、開始タグの位置と名前で対象を一意に決める。
-    let target: import("typescript").JsxElement | import("typescript").JsxSelfClosingElement | undefined;
+    const candidates: Array<{
+      node: import("typescript").JsxElement | import("typescript").JsxSelfClosingElement;
+      start: number;
+      end: number;
+    }> = [];
     const stack: import("typescript").Node[] = [tree];
     while (stack.length) {
       const node = stack.pop()!;
       if (node.end <= from || node.pos >= to) continue;
       if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
         const opening = ts.isJsxElement(node) ? node.openingElement : node;
-        if (opening.getStart(tree) < to && opening.end > from && opening.tagName.getText(tree) === tag) {
-          if (target) return needsLlm("指定行に同名の開始タグが複数あります。");
-          target = node;
-        }
+        const start = opening.getStart(tree);
+        if (start < to && opening.end > from && opening.tagName.getText(tree) === tag)
+          candidates.push({ node, start, end: opening.end });
       }
       ts.forEachChild(node, child => { stack.push(child); });
     }
-    if (!target) return needsLlm("指定行に対象の開始タグがありません。");
+    if (candidates.length === 0) return needsLlm("指定行に対象の開始タグがありません。");
+    let [candidate] = candidates;
+    if (candidates.length > 1) {
+      if (columnNumber === undefined || !Number.isSafeInteger(columnNumber) || columnNumber < 1 || columnNumber > to - from)
+        return needsLlm("指定行に同名の開始タグが複数あります。");
+      const offset = from + columnNumber - 1;
+      const atColumn = candidates.filter(({ start, end }) => start <= offset && offset < end);
+      if (atColumn.length !== 1) return needsLlm("指定列で開始タグを1つに絞れませんでした。");
+      [candidate] = atColumn;
+    }
+    const target = candidate.node;
 
     if (operation.kind === "text") {
       if (!ts.isJsxElement(target)) return needsLlm("対象にテキストがありません。");
@@ -91,7 +104,7 @@ export function applyQuickEdit(
     replacement = restoreDominantCrLf(source, operation.newText);
   } else {
     const remove = new Set(operation.remove);
-    const tokens = before.split(/\s+/).filter(Boolean);
+    const tokens = before.split(/[ \t\r\n\f]+/).filter(Boolean);
     const next = tokens.filter(token => !remove.has(token));
     const present = new Set(next);
     for (const token of operation.add ?? []) {

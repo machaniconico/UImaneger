@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -214,6 +214,7 @@ export const test = base.extend<{ app: AppFixture }>({
         NODE_ENV: "development",
         ANTHROPIC_API_KEY: apiKey,
         UIM_LLM_SETTINGS_PATH: join(temp, "llm-settings.json"),
+        UIM_RECIPES_PATH: join(await realpath(temp), "recipes.json"),
         UIM_E2E_ANTHROPIC: `http://${host}:${anthropicPort}`,
         UIM_EDIT_MODEL: model,
         UIM_HOST: host,

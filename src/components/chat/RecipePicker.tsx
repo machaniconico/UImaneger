@@ -30,7 +30,7 @@ export function RecipePicker({ root, instruction, disabled, onPick }: Props) {
       e => { if (active) setError(getErrorMessage(e)); },
     );
     function escape(event: KeyboardEvent) {
-      if (event.key !== "Escape" || event.isComposing) return;
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       setOpen(false);
       trigger.current?.focus();

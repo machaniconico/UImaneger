@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { configPath } from "../llm-settings.ts";
 import { addUserRecipe, deleteUserRecipe, listRecipes, RecipeValidationError } from "./recipe-store.ts";
 
 let dir: string, root: string, projectFile: string, userFile: string;
@@ -41,6 +42,25 @@ it("64 KiB を超える定義と破損 JSON を無視する", () => {
     writeFileSync(projectFile, invalid);
     expect(listRecipes(root)).toHaveLength(4);
   }
+});
+
+it("プロジェクトとユーザーの UTF-8 BOM 付き JSON を読み込む", () => {
+  writeFileSync(projectFile, "\uFEFF" + JSON.stringify([input]));
+  mkdirSync(join(dir, "config"));
+  writeFileSync(userFile, "\uFEFF" + JSON.stringify([{ ...input, id: "custom" }]));
+  expect(listRecipes(root).slice(4)).toEqual([
+    { ...input, id: "project-0", source: "project" },
+    { ...input, id: "custom", source: "user" },
+  ]);
+});
+
+it("UIM_RECIPES_PATH が空なら既定の設定先に保存する", () => {
+  for (const key of ["HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"]) vi.stubEnv(key, dir);
+  vi.stubEnv("UIM_RECIPES_PATH", "");
+  const recipe = addUserRecipe(input);
+  expect(existsSync(configPath("recipes.json"))).toBe(true);
+  expect(listRecipes(root)).toContainEqual(recipe);
+  expect(existsSync(userFile)).toBe(false);
 });
 
 it("同一プロジェクト内へのリンクも .uim から外へのリンクも辿らない", () => {

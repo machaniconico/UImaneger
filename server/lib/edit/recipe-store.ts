@@ -6,6 +6,7 @@ import { configPath, writePrivateJson } from "../llm-settings.ts";
 import { isInsideRoot } from "../path-policy.ts";
 import { getRoot } from "../state.ts";
 import { privateLocation, readRegularText } from "./private-file.ts";
+import { withBom } from "./text-format.ts";
 
 export type { EditRecipe };
 export class RecipeValidationError extends Error {}
@@ -36,7 +37,8 @@ function projectRecipes(root: string): EditRecipe[] {
   const file = join(dir, "recipes.json");
   if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ||
       !lstatSync(file, { throwIfNoEntry: false })?.isFile() || !isInsideRoot(root, file)) return [];
-  const data = JSON.parse(readRegularText(file, 64 * 1024) ?? "[]");
+  const raw = readRegularText(file, 64 * 1024) ?? "[]";
+  const data = JSON.parse(withBom(raw, false));
   const items = Array.isArray(data) ? data : data?.recipes;
   if (!Array.isArray(items)) return [];
   const recipes: EditRecipe[] = [];
@@ -49,10 +51,10 @@ function projectRecipes(root: string): EditRecipe[] {
 }
 
 function userStore(root: string | null) {
-  const file = process.env.UIM_RECIPES_PATH ?? configPath("recipes.json");
+  const file = process.env.UIM_RECIPES_PATH?.trim() || configPath("recipes.json");
   if (!privateLocation(file, root)) throw new Error("レシピの保存先が無効です。");
   const raw = readRegularText(file, 1024 * 1024);
-  const data = raw === undefined ? [] : JSON.parse(raw);
+  const data = raw === undefined ? [] : JSON.parse(withBom(raw, false));
   if (!Array.isArray(data) || data.length > userLimit) throw new Error("レシピの形式が不正です。");
   const recipes = data.map((item): EditRecipe => {
     const input = fields(item);

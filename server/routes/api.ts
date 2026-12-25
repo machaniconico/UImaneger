@@ -2879,7 +2879,9 @@ api.post("/edit/quick", async c => {
     if (!decoded.ok) return c.json({ error: decoded.error }, 400);
     const { text: original, hadBom } = decoded;
     const line = source.lineNumber;
-    const result = applyQuickEdit(original, line, operation, { targetTag: tag, filePath: file });
+    const result = applyQuickEdit(original, line, operation, {
+      targetTag: tag, filePath: file, columnNumber: source.columnNumber,
+    });
     if (!result.ok) return c.json({ ok: false, code: result.code, error: result.reason });
     const proposed = result.content;
     const diff = createUnifiedDiff(original, proposed, relFile);

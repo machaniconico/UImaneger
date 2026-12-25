@@ -183,7 +183,10 @@ export function ViewportToolbar({
 
         {comparison && !streamStatus?.connected && <CompareControls {...comparison} />}
         {onOpenPixelDiff && (
-          <button type="button" aria-haspopup="dialog" onClick={onOpenPixelDiff}
+          <button type="button" aria-haspopup="dialog" onClick={(e) => {
+            e.currentTarget.focus();
+            onOpenPixelDiff();
+          }}
             className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-xs hover:bg-raised hover:text-white">
             差分ヒートマップ
           </button>
