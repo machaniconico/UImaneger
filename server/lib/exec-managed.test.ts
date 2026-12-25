@@ -121,13 +121,13 @@ describe.skipIf(process.platform === "win32")("execManaged", () => {
 
   it("親シェルが先に exit しても同グループのバックグラウンド子を killAllChildrenSync で即終了できる", async () => {
     const start = Date.now();
-    const p = execManaged("sh", ["-c", "sleep 0.8 &"], { timeout: 10_000 });
+    const p = execManaged("sh", ["-c", "sleep 3 &"], { timeout: 10_000 });
     p.catch(() => {});
-    // sh 自体は即 exit するが、同グループの sleep 0.8 がパイプを保持して残っている
+    // sh 自体は即 exit するが、同グループの sleep 3 がパイプを保持して残っている
     await sleep(100);
     killAllChildrenSync();
     await p.catch(() => {});
     const elapsed = Date.now() - start;
-    expect(elapsed).toBeLessThan(600);
+    expect(elapsed).toBeLessThan(2000);
   }, 10_000);
 });

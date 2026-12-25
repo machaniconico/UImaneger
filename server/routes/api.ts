@@ -4229,6 +4229,7 @@ async function classifyGitFile(root: string, file: string, discard: boolean) {
   const nonRegular = new GitRequestError(400, "NOT_REGULAR_FILE", NOT_REGULAR_FILE_ERROR);
   if (stat && !stat.isFile()) throw nonRegular;
   const tree = (await gitBytes(root, "ls-tree", "-lz", head, ...pathspec)).toString();
+  // nosemgrep: ajinabraham.njsscan.dos.regex_dos.regex_dos -- git ls-tree -lz の固定フォーマット先頭行に対する線形正規表現
   const blob = /^100(?:644|755) blob ([a-f0-9]+) +(\d+)\t/.exec(tree);
   if (tree && !blob) throw nonRegular;
   const index = (await gitBytes(root, "ls-files", "-z", ...pathspec)).toString();
