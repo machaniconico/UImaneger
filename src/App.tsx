@@ -621,6 +621,7 @@ export function App() {
             selectedFrom={selection?.pane}
             hasKey={hasKey}
             selectionModeActive={selectMode}
+            webPreview={info?.platform === "web" && info.previewMode === "iframe"}
             streamConnected={streamStatus.connected}
             onDeselect={() => {
               if (!adding) setElements([]);

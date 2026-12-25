@@ -8,6 +8,7 @@ import { applySearchReplacePatches, canPatch, patchInstructions } from "../lib/e
 import { collectEditContext, type SentContext } from "../lib/edit/context-collector.ts";
 import { appendHistory, DIFF_LIMIT, readHistory, type HistoryRecord } from "../lib/edit/history-store.ts";
 import { sliceUtf8Bytes } from "../lib/utf8.ts";
+import { PreviewPathError, getProposalPreviewStatus, startProposalPreview, stopProposalPreview } from "../lib/edit/proposal-preview.ts";
 import { withBom, restoreDominantCrLf } from "../lib/edit/text-format.ts";
 import type { LlmProviderId } from "../../src/lib/types.ts";
 import { getLlmSettings, labels, parseVerify, redactSecrets, resolveActiveLlm, saveLlmSettings, SettingsError } from "../lib/llm-settings.ts";
@@ -87,6 +88,7 @@ import { applySelectedHunks, createUnifiedDiff } from "../lib/diff.ts";
 import { isFdInsideRoot } from "../lib/project-probe.ts";
 import {
   getInfo,
+  getOverrideCommand,
   getRoot,
   getLogs,
   getBefore,
@@ -3153,18 +3155,19 @@ function describeFiles(relFiles: string[]): string {
     : `${relFiles[0]} ほか${relFiles.length - 1}件`;
 }
 
-api.post("/edit/derive", async (c) => {
-  ensureStoresForCurrentRoot();
-  const epoch = projectEpoch;
-  const body = await readJsonBody(c);
-  if (body instanceof Response) return body;
-  const { proposalId, expectedRoot, selections } = body;
+function pendingProposal(c: Context, body: Record<string, unknown>, epoch: number, preview = false) {
+  const { proposalId, expectedRoot } = body;
   if (typeof proposalId !== "string" || !proposalId ||
       typeof expectedRoot !== "string" || !expectedRoot.trim())
     return c.json({ error: "proposalId と expectedRoot が必要です" }, 400);
   const root = getRoot();
   if (!root || pendingSwitches || !isCurrentProject(root, epoch) || checkExpectedRoot(root, expectedRoot))
     return c.json(editFailure("PROJECT_CHANGED", PROJECT_SWITCHED_ERROR), 409);
+  if (preview) {
+    const info = getInfo();
+    if (info?.platform !== "web" || info.previewMode !== "iframe" || getStreamStatus().connected)
+      return c.json({ error: "Web の iframe プレビューでのみ利用できます" }, 400);
+  }
   pruneProposals();
   const parent = proposalStore.get(proposalId);
   if (!parent)
@@ -3173,6 +3176,49 @@ api.post("/edit/derive", async (c) => {
     return c.json(editFailure("PROJECT_CHANGED", PROJECT_SWITCHED_ERROR), 409);
   if (inFlight.has(proposalId)) return c.json({ error: "この提案は現在処理中です。" }, 409);
 
+  return { parent, root, proposalId };
+}
+
+api.get("/edit/proposal-preview", c => c.json(getProposalPreviewStatus()));
+
+api.delete("/edit/proposal-preview", async c => {
+  const stopped = await stopProposalPreview(c.req.query("proposalId"));
+  return c.json({ ok: true, stopped });
+});
+
+api.post("/edit/proposal-preview", async c => {
+  ensureStoresForCurrentRoot();
+  const epoch = projectEpoch;
+  const body = await readJsonBody(c);
+  if (body instanceof Response) return body;
+  const pending = pendingProposal(c, body, epoch, true);
+  if (pending instanceof Response) return pending;
+  const { parent, root, proposalId } = pending;
+  try {
+    const preview = await startProposalPreview({
+      proposalId, root, files: parent.files ?? [parent],
+      framework: getInfo()!.framework, overrideCommand: getOverrideCommand(),
+    });
+    if (pendingSwitches || !isCurrentProject(root, epoch))
+      return c.json(editFailure("PROJECT_CHANGED", PROJECT_SWITCHED_ERROR), 409);
+    return c.json({ ok: true, ...preview });
+  } catch (error) {
+    if (error instanceof PreviewPathError) return c.json({ error: error.message }, 400);
+    if (error instanceof Error && error.name === "AbortError")
+      return c.json({ error: "プレビューの起動をキャンセルしました。" }, 409);
+    return serverError(c, error, parent.relFile);
+  }
+});
+
+api.post("/edit/derive", async (c) => {
+  ensureStoresForCurrentRoot();
+  const epoch = projectEpoch;
+  const body = await readJsonBody(c);
+  if (body instanceof Response) return body;
+  const pending = pendingProposal(c, body, epoch);
+  if (pending instanceof Response) return pending;
+  const { parent } = pending;
+  const { selections } = body;
   const sources = parent.files ?? [parent];
   if (!Array.isArray(selections) || !selections.length || selections.length > sources.length)
     return c.json({ error: "selections の件数が不正です" }, 400);
@@ -3323,6 +3369,7 @@ api.post("/edit/apply", async (c) => {
               appliedAt: new Date().toISOString(),
               kind: "apply",
             });
+            await stopProposalPreview();
             return c.json({
               ok: true,
               file: p.file,
@@ -3396,6 +3443,7 @@ api.post("/edit/apply", async (c) => {
           appliedAt: new Date().toISOString(),
           kind: "apply",
         });
+        await stopProposalPreview();
         return c.json({
           ok: true,
           file: p.file,
@@ -3435,7 +3483,9 @@ api.post("/edit/reject", async (c) => {
   if (inFlight.has(proposalId))
     return c.json({ error: "この提案は現在処理中です。" }, 409);
   pruneProposals();
-  if (!proposalStore.delete(proposalId))
+  const deleted = proposalStore.delete(proposalId);
+  await stopProposalPreview();
+  if (!deleted)
     return c.json(editFailure("PROPOSAL_EXPIRED", "提案が見つかりません。"), 404);
   return c.json({ ok: true });
 });

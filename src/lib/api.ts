@@ -517,6 +517,12 @@ export const api = {
     );
   },
   /** 提案を適用(実書き込み)。 */
+  startProposalPreview: (proposalId: string, expectedRoot: string) =>
+    post<{ ok: true; proposalId: string; previewUrl: string; port: number }>(
+      "/api/edit/proposal-preview", { proposalId, expectedRoot }),
+  stopProposalPreview: (proposalId?: string) => post<{ ok: true; stopped: boolean }>(
+    "/api/edit/proposal-preview" + (proposalId === undefined ? "" : "?proposalId=" + encodeURIComponent(proposalId)),
+    {}, {}, "DELETE"),
   applyEdit: (proposalId: string, expectedRoot?: string) =>
     post<{
       ok: boolean;

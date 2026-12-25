@@ -61,6 +61,18 @@ test("opens, selects, proposes, applies and undoes an edit with live HMR", async
     await expect(live.getByRole("heading", { name: originalHeading, exact: true })).toBeVisible();
   });
 
+  await test.step("Inspect the proposal in isolation before approval", async () => {
+    const trigger = page.getByRole("button", { name: "承認前プレビュー" });
+    await trigger.click();
+    const preview = page.frameLocator('iframe[title="承認前ライブプレビュー"]');
+    await expect(preview.getByRole("heading", { name: editedHeading, exact: true })).toBeVisible();
+    await expect(preview.locator("script[data-uim-inspector]")).toHaveCount(0);
+    expect(await readFile(app.file, "utf8")).toBe(app.original);
+    await expect(live.getByRole("heading", { name: originalHeading, exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+  });
+
   // Vite は HMR で更新するため、適用・undo でも iframe は作り直さない。別タブ(observer)でも
   // 見出しの更新とカウンタの保持を確認し、Fast Refresh で反映されていることを示す。
   const observer = await context.newPage();

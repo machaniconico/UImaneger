@@ -1,3 +1,6 @@
+import { stopProposalPreview } from "./edit/proposal-preview.ts";
+import { getPreviewParentOrigins } from "./preview-origins.ts";
+export { getPreviewParentOrigins, setPreviewParentOrigins } from "./preview-origins.ts";
 import { GitRequestError } from "./git-error.ts";
 import { basename, resolve } from "node:path";
 import {
@@ -48,16 +51,8 @@ interface Session {
 
 let session: Session | null = null;
 
-// プレビューを埋め込める親 origin。createApp が自身のポートから設定する
-// (未設定ならプロキシが env と本番判定から導出する)。
-let previewParentOriginList: readonly string[] | undefined;
-
-export function setPreviewParentOrigins(origins: readonly string[]): void {
-  previewParentOriginList = [...origins];
-}
-
-export function getPreviewParentOrigins(): readonly string[] | undefined {
-  return previewParentOriginList;
+export function getOverrideCommand(): string | null {
+  return session?.overrideCommand ?? null;
 }
 
 // --- S3: セッションライフサイクルを直列化する promise-chain mutex ---
@@ -193,7 +188,7 @@ async function _startProject(): Promise<ProjectInfo> {
     targetAfter.port,
     afterProxyPort,
     targetAfter.host,
-    { parentOrigins: previewParentOriginList }
+    { parentOrigins: getPreviewParentOrigins() }
   );
   session.proxy = session.proxyAfter; // legacy alias
 
@@ -207,7 +202,7 @@ async function _startProject(): Promise<ProjectInfo> {
         session.targetBefore.port,
         beforeProxyPort,
         session.targetBefore.host,
-        { parentOrigins: previewParentOriginList }
+        { parentOrigins: getPreviewParentOrigins() }
       );
     } catch (e) {
       console.warn("[UImaneger] before proxy 起動失敗:", e);
@@ -232,6 +227,7 @@ async function _startProject(): Promise<ProjectInfo> {
 }
 
 async function _stopProject(): Promise<void> {
+  await stopProposalPreview();
   if (!session) return;
 
   // before プロキシ停止 (after と別物のみ)

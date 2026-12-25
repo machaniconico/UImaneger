@@ -18,6 +18,7 @@ type Props = Pick<EditProposal, "validation" | "usage" | "evidence"> & {
   confidence?: "high" | "medium" | "low";
   busy?: boolean;
   expanded?: boolean;
+  onPreview?: () => void;
   onExpand?: () => void;
 } & (
   | { readOnly: true; onApply?: never; onReject?: never }
@@ -87,6 +88,7 @@ export const DiffView = memo(function DiffView({
   expanded,
   onExpand,
   readOnly = false,
+  onPreview,
   onApply,
   onReject,
 }: Props) {
@@ -386,7 +388,7 @@ export const DiffView = memo(function DiffView({
 
       {!readOnly && choices && !choices.some(s => s.include !== false) &&
         <p role="status" className="text-xs text-warning">変更を1つ以上選択してください。</p>}
-      {!readOnly && <div className="flex gap-2">
+      {!readOnly && <div className="flex flex-wrap gap-2">
         {choices ? (
           <button type="button" disabled={busy || !onDerive || !choices.some(s => s.include !== false)}
             onClick={() => onDerive?.(choices)}
@@ -404,6 +406,11 @@ export const DiffView = memo(function DiffView({
             : isMulti
             ? `全 ${sections.length} ファイルを承認して適用`
             : "承認して適用"}
+        </button>}
+        {onPreview && <button type="button" disabled={busy}
+          onClick={event => { event.currentTarget.focus(); onPreview(); }}
+          className="rounded-md border border-neutral-600 px-2 py-1.5 text-xs text-neutral-200 hover:bg-neutral-800 disabled:opacity-50">
+          承認前プレビュー
         </button>}
         <button
           onClick={onReject}

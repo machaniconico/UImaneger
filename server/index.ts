@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { env, dotenvPath, dotenvResult, formatDotEnvStatusLog } from "./lib/env.ts";
 import { stopProject } from "./lib/state.ts";
 import { killAllChildrenSync } from "./lib/runner.ts";
+import { cleanupProposalPreviewSync, sweepStaleProposalPreviewDirs } from "./lib/edit/proposal-preview.ts";
 import { cleanupAllBefore, sweepStaleBeforeDirs } from "./lib/worktree.ts";
 import { cleanupActiveCloneDirsSync, sweepStaleCloneDirs } from "./routes/api.ts";
 import { reapOrphanedChildren } from "./lib/orphans.ts";
@@ -36,6 +37,7 @@ if (resolved.warning && config.warnings.length === 0) {
 const app = createApp({ bindHost: resolved.address });
 
 sweepStaleBeforeDirs();
+sweepStaleProposalPreviewDirs();
 sweepStaleCloneDirs();
 reapOrphanedChildren();
 
@@ -98,6 +100,7 @@ async function gracefulExit(code: number): Promise<void> {
       );
     }
     try {
+      cleanupProposalPreviewSync();
       cleanupAllBefore();
     } catch (err) {
       safeErrorLog(
@@ -136,6 +139,7 @@ async function gracefulExit(code: number): Promise<void> {
       safeErrorLog("[UImaneger] child cleanup during shutdown failed:", err);
     }
     try {
+      cleanupProposalPreviewSync();
       cleanupAllBefore();
     } catch (err) {
       safeErrorLog("[UImaneger] before cleanup during shutdown failed:", err);

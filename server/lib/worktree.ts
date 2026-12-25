@@ -19,12 +19,14 @@ import {
   existsSync,
   lstatSync,
   mkdtempSync,
+  mkdirSync,
   readFileSync,
   readlinkSync,
   renameSync,
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -238,7 +240,7 @@ function pidFromBeforeEntry(entry: string): number | null {
   return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
-function isPidAlive(pid: number): boolean {
+export function isPidAlive(pid: number): boolean {
   if (pid === process.pid) return true;
   try {
     process.kill(pid, 0);
@@ -254,6 +256,7 @@ function isPidAlive(pid: number): boolean {
  */
 const LINKED_DEPENDENCY_DIRS = ["node_modules", "vendor", ".venv", "venv"] as const;
 const LINKED_DEPENDENCY_DIR_SET = new Set<string>(LINKED_DEPENDENCY_DIRS);
+const WORKSPACE_BUILD_DIRS = ["dist", "build", "target"] as const;
 
 function linkDirectory(src: string, dst: string): void {
   if (!existsSync(src) || existsSync(dst)) return;
@@ -276,7 +279,7 @@ function linkDependencyDirs(root: string, dir: string): void {
 }
 
 /** tmpdir 直下に uim-<kind>-<pid>-<time>-XXXXXX を排他的に作る。 */
-function makeTempDir(kind: "before" | "snap"): string {
+export function makeTempDir(kind: "before" | "snap" | "proposal-preview"): string {
   return mkdtempSync(join(tmpdir(), `uim-${kind}-${process.pid}-${Date.now()}-`));
 }
 
@@ -320,6 +323,144 @@ async function rollbackWorktreeDir(
       // ベストエフォート
     }
   }
+}
+
+function linkNodeModulesEntries(
+  src: string, dst: string, rootReal: string, snapDir: string, workspacePackages: Set<string>,
+  state: { copyWorkspaceDir(source: string, destination: string, rel: string): void }
+) {
+  // Vite writes .vite and .vite-temp here. Keep cache directories private.
+  mkdirSync(dst);
+  function linkPackage(entry: string, dest: string) {
+    if (!existsSync(entry)) return;
+    if (lstatSync(entry).isSymbolicLink()) {
+      const target = realpathSync.native(entry);
+      const rel = relative(rootReal, target);
+      if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep)) {
+        const segments = rel.split(sep);
+        if (segments.includes(".next") || segments.includes(".output")) return;
+        const snapTarget = join(snapDir, rel);
+        if (rel !== "" && !segments.some(segment => LINKED_DEPENDENCY_DIR_SET.has(segment)) &&
+            !segments.includes(".git") && lstatSync(target).isDirectory()) {
+          state.copyWorkspaceDir(target, snapTarget, rel);
+        }
+        if (existsSync(snapTarget)) {
+          if (rel !== "") workspacePackages.add(rel);
+          return linkDirectory(snapTarget, dest);
+        }
+      }
+    }
+    linkDirectory(entry, dest);
+  }
+  for (const name of readdirSync(src)) {
+    if (name.startsWith(".") && name !== ".bin" && name !== ".pnpm") continue;
+    const entry = join(src, name);
+    const dest = join(dst, name);
+    if (name.startsWith("@") && lstatSync(entry).isDirectory()) {
+      mkdirSync(dest);
+      for (const pkg of readdirSync(entry)) linkPackage(join(entry, pkg), join(dest, pkg));
+    } else {
+      linkPackage(entry, dest);
+    }
+  }
+}
+
+export function copySnapshot(
+  absRoot: string, snapDir: string, limits?: SnapshotLimits, preview = false
+): void {
+  const maxFiles = limits?.maxFiles ?? DEFAULT_SNAPSHOT_MAX_FILES;
+  const maxBytes = limits?.maxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES;
+  let copiedEntries = 0;
+  let copiedBytes = 0;
+  const skippedDepRelPaths: string[] = [];
+  const fullyCopiedDirs = new Set<string>();
+  // Workspace build outputs share the source tree's snapshot budget.
+  const copyTree = (source: string, destination: string) => cpSync(source, destination, {
+    recursive: true,
+    force: !preview,
+    filter: (src, dst) => {
+      if (src === absRoot) return true;
+      const base = src.split(/[/\\]/).pop() || "";
+      // node_modules/.git/vendor/.venv 等は subtree ごと除外される。
+      if (src !== source && SKIP_DIRS.has(base)) {
+        if (source === absRoot && LINKED_DEPENDENCY_DIR_SET.has(base)) {
+          const relPath = relative(absRoot, src);
+          if (relPath && !relPath.startsWith("..") && !isAbsolute(relPath)) {
+            skippedDepRelPaths.push(relPath);
+          }
+        }
+        return false;
+      }
+      const st = lstatSync(src);
+      if (preview) {
+        if (st.isSymbolicLink()) return false;
+        const existing = lstatSync(dst, { throwIfNoEntry: false });
+        if (existing) return st.isDirectory() && existing.isDirectory();
+      }
+      copiedEntries += 1;
+      if (copiedEntries > maxFiles) {
+        throw new SnapshotLimitError(
+          `snapshot entry count limit exceeded (>${maxFiles})`
+        );
+      }
+      if (!st.isDirectory()) {
+        copiedBytes += st.size;
+        if (copiedBytes > maxBytes) {
+          throw new SnapshotLimitError(
+            `snapshot size limit exceeded (>${maxBytes} bytes)`
+          );
+        }
+      }
+      return true;
+    },
+  });
+  const state = {
+    copyWorkspaceDir(source: string, destination: string, rel: string) {
+      for (let parent = rel; parent !== "."; parent = dirname(parent)) {
+        if (fullyCopiedDirs.has(parent)) return;
+        // A parent copy excludes subtrees whose names are in SKIP_DIRS.
+        if (SKIP_DIRS.has(basename(parent))) break;
+      }
+      copyTree(source, destination);
+      fullyCopiedDirs.add(rel);
+    },
+  };
+  copyTree(absRoot, snapDir);
+  const rootReal = preview ? realpathSync.native(absRoot) : absRoot;
+  const workspacePackages = new Set<string>();
+  for (const relPath of skippedDepRelPaths) {
+    const src = join(absRoot, relPath);
+    const dst = join(snapDir, relPath);
+    if (preview && basename(relPath) === "node_modules" && existsSync(src)) {
+      linkNodeModulesEntries(src, dst, rootReal, snapDir, workspacePackages, state);
+    }
+  }
+  // Keep the private node_modules directories created above. Fill only missing paths in copied packages.
+  const snapshotRoot = preview ? realpathSync.native(snapDir) : snapDir;
+  for (const rel of workspacePackages) {
+    const snapshotPkgDir = join(snapshotRoot, rel);
+    if (!lstatSync(snapshotPkgDir).isDirectory() || realpathSync.native(snapshotPkgDir) !== snapshotPkgDir) continue;
+    const sourcePkgDir = join(absRoot, rel);
+    for (const name of WORKSPACE_BUILD_DIRS) {
+      const src = join(sourcePkgDir, name);
+      const dst = join(snapshotPkgDir, name);
+      if (lstatSync(src, { throwIfNoEntry: false })?.isDirectory()) {
+        state.copyWorkspaceDir(src, dst, join(rel, name));
+      }
+    }
+    const sourceModules = join(sourcePkgDir, "node_modules");
+    const snapshotModules = join(snapshotPkgDir, "node_modules");
+    if (!lstatSync(snapshotModules, { throwIfNoEntry: false }) && lstatSync(sourceModules, { throwIfNoEntry: false })?.isDirectory()) {
+      linkNodeModulesEntries(sourceModules, snapshotModules, rootReal, snapDir, workspacePackages, state);
+    }
+  }
+  // Install shared dependency links after the private copies are complete.
+  for (const relPath of skippedDepRelPaths) {
+    if (!preview || basename(relPath) !== "node_modules") {
+      linkDirectory(join(absRoot, relPath), join(snapDir, relPath));
+    }
+  }
+  if (!preview) linkDependencyDirs(absRoot, snapDir);
 }
 
 /**
@@ -408,51 +549,10 @@ export async function prepareBefore(
   }
 
   // 2. snapshot モード: 作業ツリーをコピー (エントリ数・総バイト数上限付き)
-  const maxFiles = options?.snapshotLimits?.maxFiles ?? DEFAULT_SNAPSHOT_MAX_FILES;
-  const maxBytes = options?.snapshotLimits?.maxBytes ?? DEFAULT_SNAPSHOT_MAX_BYTES;
   let snapDir = "";
-  let copiedEntries = 0;
-  let copiedBytes = 0;
-  const skippedDepRelPaths: string[] = [];
   try {
     snapDir = makeTempDir("snap");
-    cpSync(absRoot, snapDir, {
-      recursive: true,
-      filter: (src: string) => {
-        if (src === absRoot || src === snapDir) return true;
-        const base = src.split(/[/\\]/).pop() || "";
-        // node_modules/.git/vendor/.venv 等は subtree ごと除外される。
-        if (SKIP_DIRS.has(base)) {
-          if (LINKED_DEPENDENCY_DIR_SET.has(base)) {
-            const relPath = relative(absRoot, src);
-            if (relPath && !relPath.startsWith("..") && !isAbsolute(relPath)) {
-              skippedDepRelPaths.push(relPath);
-            }
-          }
-          return false;
-        }
-        const st = lstatSync(src);
-        copiedEntries += 1;
-        if (copiedEntries > maxFiles) {
-          throw new SnapshotLimitError(
-            `snapshot entry count limit exceeded (>${maxFiles})`
-          );
-        }
-        if (!st.isDirectory()) {
-          copiedBytes += st.size;
-          if (copiedBytes > maxBytes) {
-            throw new SnapshotLimitError(
-              `snapshot size limit exceeded (>${maxBytes} bytes)`
-            );
-          }
-        }
-        return true;
-      },
-    });
-    for (const relPath of skippedDepRelPaths) {
-      linkDirectory(join(absRoot, relPath), join(snapDir, relPath));
-    }
-    linkDependencyDirs(absRoot, snapDir);
+    copySnapshot(absRoot, snapDir, options?.snapshotLimits);
     return trackBefore({
       dir: snapDir,
       mode: "snapshot",

@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { sliceUtf8Bytes } from "./utf8.ts";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { accessSync, constants, readFileSync, readdirSync, statSync } from "node:fs";
@@ -1811,16 +1812,19 @@ export function splitOutputChunk(
 export async function startTarget(
   root: string,
   port: number,
-  override?: { command?: string; framework?: string },
+  override?: { command?: string; framework?: string; signal?: AbortSignal },
   onLog?: (line: string) => void
 ): Promise<RunningTarget> {
+  const signal = override?.signal;
+  signal?.throwIfAborted();
   const plan = detectRunner(root, port, override);
   const logs: string[] = [];
 
-  if (port > 0 && (await isListening(port))) {
+  if (port > 0 && (await startupWait(isListening(port), signal))) {
     throw new Error(`対象の起動ポート ${port} は既に使用されています。`);
   }
 
+  signal?.throwIfAborted();
   const { command, args, ...spawnOptions } = prepareCommandInvocation(plan.command, plan.args, {
     shell: plan.shell,
     detached: true,
@@ -1834,6 +1838,40 @@ export async function startTarget(
   });
   registerChild(proc);
 
+  let killing: Promise<void> | undefined;
+  const abort = () => { killing = killGroup(proc, { graceMs: 100 }); };
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    return await waitForTarget(proc, plan, port, logs, onLog, signal);
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    if (killing) {
+      await killing;
+      signal?.throwIfAborted();
+    }
+  }
+}
+
+// Interrupt a pending port probe or polling delay without leaving a polling loop running.
+async function startupWait<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return pending;
+  signal.throwIfAborted();
+  let abort: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    return await Promise.race([pending, cancelled]);
+  } finally {
+    signal.removeEventListener("abort", abort!);
+  }
+}
+
+async function waitForTarget(
+  proc: ChildProcess, plan: RunnerPlan, port: number, logs: string[],
+  onLog?: (line: string) => void, signal?: AbortSignal
+): Promise<RunningTarget> {
   let spawnFailed = false;
   let spawnErrorMessage = "";
   proc.on("error", (e) => {
@@ -1842,19 +1880,9 @@ export async function startTarget(
   });
 
   try {
-    await new Promise<void>((resolve, reject) => {
-      const onSpawn = () => {
-        proc.off("error", onError);
-        resolve();
-      };
-      const onError = (error: Error) => {
-        proc.off("spawn", onSpawn);
-        reject(error);
-      };
-      proc.once("spawn", onSpawn);
-      proc.once("error", onError);
-    });
+    await once(proc, "spawn", { signal });
   } catch (error) {
+    signal?.throwIfAborted();
     throw new Error(
       `${plan.command} を起動できません: ${String(
         (error as Error)?.message ?? error
@@ -1938,10 +1966,10 @@ export async function startTarget(
     for (const candidate of portsToProbe) {
       if (lastSeen && candidate === lastSeen.port) {
         const host = lastSeen.host;
-        const confirmed = await probeHost(host, candidate).then(
+        const confirmed = await startupWait(probeHost(host, candidate).then(
           () => true,
           () => false
-        );
+        ), signal);
         if (confirmed) {
           // 再確認の待ち中に出力から新しい port が検出されたら、確定を見送り次の poll で最新の候補順から調べ直す。
           if (detectedPort === detectedAtPollStart) return { proc, plan, port: candidate, host, logs };
@@ -1949,14 +1977,14 @@ export async function startTarget(
           break;
         }
       }
-      const host = await findListeningHost(candidate);
+      const host: LoopbackHost | null = await startupWait(findListeningHost(candidate), signal);
       if (host) {
         found = { port: candidate, host };
         break;
       }
     }
     lastSeen = found;
-    await sleep(300);
+    await startupWait(sleep(300), signal);
   }
   // deadline 超過: プロセスグループを確実に停止してから reject。
   return failStartup(

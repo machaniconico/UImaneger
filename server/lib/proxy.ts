@@ -372,6 +372,7 @@ export function startProxy(
   targetHostname: "127.0.0.1" | "::1" = "127.0.0.1",
   options: {
     parentOrigins?: readonly string[];
+    inspector?: boolean;
     upstreamHeaderTimeoutMs?: number;
   } = {}
 ): Promise<ProxyHandle> {
@@ -444,7 +445,7 @@ export function startProxy(
       setOutgoingHeader(
         next,
         "content-security-policy",
-        rewriteCspHeader(next["content-security-policy"], frameAncestors, isHtml)
+        rewriteCspHeader(next["content-security-policy"], frameAncestors, isHtml && options.inspector !== false)
       );
       return next;
     };
@@ -489,7 +490,7 @@ export function startProxy(
     const sendBufferedResponse = (rawBody: Buffer, isHtml: boolean) => {
       if (upstreamErrored || res.destroyed || res.writableEnded) return;
       const outgoingHeaders = responseHeaders(isHtml);
-      if (!isHtml || !injectableCharset(ct)) {
+      if (!isHtml || options.inspector === false || !injectableCharset(ct)) {
         res.writeHead(proxyRes.statusCode || 200, outgoingHeaders);
         res.end(rawBody);
         return;
@@ -514,7 +515,7 @@ export function startProxy(
 
     const streamHtmlResponse = (initialChunks: Buffer[] = []) => {
       const outgoingHeaders = responseHeaders(true);
-      const tag = inspectorTag();
+      const tag = options.inspector === false ? "" : inspectorTag();
       if (!tag || !injectableCharset(ct)) {
         res.writeHead(proxyRes.statusCode || 200, outgoingHeaders);
         for (const chunk of initialChunks) res.write(chunk);
@@ -616,7 +617,7 @@ export function startProxy(
       // 不正な URL は upstream に委ねる。
     }
     if (requestPath === INSPECTOR_ROUTE) {
-      const script = inspectorScriptFor(parentOrigins);
+      const script = options.inspector === false ? null : inspectorScriptFor(parentOrigins);
       if (!script) {
         res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
         res.end("Inspector script is unavailable");
