@@ -77,7 +77,7 @@ export function StreamPreview({ label, selectMode, onSelect, onDisconnect }: Pro
           <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
           <span>ネイティブプレビュー: {label}</span>
           {frame && (
-            <span className="text-[10px] text-neutral-500">
+            <span className="text-[10px] text-neutral-400">
               {frame.width}×{frame.height}
             </span>
           )}

@@ -1,7 +1,9 @@
-import { IdeLink } from "./IdeLink.tsx";
+import { TargetCard, descriptorLabel } from "./chat/TargetCard.tsx";
+import { EditMessageLog, type Generation, type Msg } from "./chat/EditMessageLog.tsx";
+import { ImageAttachmentTray } from "./chat/ImageAttachmentTray.tsx";
 import { createPortal } from "react-dom";
 import { ReviewDock } from "./ReviewDock.tsx";
-import { recoveryCode, recoveryHints, invalidatesProposal, type Recovery } from "../lib/edit-recovery.ts";
+import { recoveryCode, invalidatesProposal, type Recovery } from "../lib/edit-recovery.ts";
 import type { LlmProviderId } from "../lib/types.ts";
 import { useEffect, useRef, useState } from "react";
 import type {
@@ -23,24 +25,15 @@ import { DIFF_LINE_LIMIT, DiffView, splitDiffLines } from "./DiffView.tsx";
 import { Candidates, toRelativePath } from "./Candidates.tsx";
 import { FileChips, FilePicker, FILE_PICKER_MAX } from "./FilePicker.tsx";
 import {
-  IMAGE_ACCEPT,
   IMAGE_MAX_BYTES_EACH,
-  IMAGE_MAX_COUNT,
   base64Bytes,
   checkNewImage,
-  imageDataUrl,
   imageFilesFromTransfer,
   newImageId,
   readFileAsBase64,
   shrinkToLimit,
 } from "../lib/image-attach.ts";
 import type { AttachedImage } from "../lib/image-attach.ts";
-
-interface Msg {
-  role: "user" | "system";
-  text: string;
-  ok?: boolean;
-}
 
 interface Props {
   draftRequest?: { instruction: string };
@@ -84,12 +77,6 @@ function sameList(a: readonly string[], b: readonly string[]) {
 /** 適用・取り消し・やり直しの表示名(複数ファイルは「a, b」)。 */
 function fileLabel(relFile?: string, relFiles?: string[]) {
   return relFiles && relFiles.length > 1 ? relFiles.join(", ") : relFile || "";
-}
-
-function descriptorLabel(d: DomDescriptor) {
-  return `<${d.tag}${d.id ? ` #${d.id}` : ""}>${
-    d.textSnippet ? ` "${d.textSnippet}"` : ""
-  }`;
 }
 
 function sameDescriptor(a: DomDescriptor, b: DomDescriptor) {
@@ -237,7 +224,6 @@ export function Chat({
   // (読込中の画像が送信から漏れたり、失敗時の復元で消えたりしないようにする)。
   const [attachingCount, setAttachingCount] = useState(0);
   const attachingCountRef = useRef(0);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const [targetFiles, setTargetFiles] = useState<string[]>([]);
   // 提案を生成した時点のピン留めファイル
   const [editFiles, setEditFiles] = useState<string[]>([]);
@@ -278,12 +264,7 @@ export function Chat({
 
   // sentContext のない旧形式は新規生成を既定にし、明示的な追加修正も許可する。
   const [continueMulti, setContinueMulti] = useState(false);
-  const [generation, setGeneration] = useState<{
-    stage: "resolving" | "generating";
-    file?: string;
-    chars?: number;
-    tail?: string;
-  } | null>(null);
+  const [generation, setGeneration] = useState<Generation | null>(null);
   // 提案/候補を生成した時点の要素を固定保持 (その後 selected が変わっても誤マッチを防ぐ)
   const [editDescriptor, setEditDescriptor] = useState<DomDescriptor | null>(
     null
@@ -1037,10 +1018,8 @@ export function Chat({
   });
 
   const sameTarget = canEdit && sameElements && sameList(editFiles, targetFiles);
-  const sent = proposal?.sentContext;
   const hasDraft = Boolean((instruction && instruction !== lastInstruction) ||
     images.some(image => !lastImagesRef.current.includes(image)));
-  const canRetry = recovery === "STALE_PROPOSAL" || recovery === "PROPOSAL_EXPIRED" || recovery === "RATE_LIMITED";
   function appendInstruction(text: string) {
     setInstruction(prev => prev ? prev + "\n" + text : text);
     textareaRef.current?.focus();
@@ -1133,85 +1112,16 @@ export function Chat({
         </div>
       )}
       {/* 選択中の要素 */}
-      <div className="border-b border-neutral-800 px-3 py-2 text-xs">
-        {selected ? (
-          <div className="space-y-1.5 rounded-lg border border-neutral-800 bg-neutral-900 p-2.5 shadow-sm">
-            {!!selected.ancestors?.length && (
-              <nav aria-label="選択要素の階層" className="flex flex-wrap items-center gap-1 font-mono">
-                {[...selected.ancestors].reverse().map((a, i) => (
-                  <span key={i} className="flex min-w-0 items-center gap-1">
-                    <button className="uim-chip truncate" title={a.domPath}
-                      disabled={!onSelectPath || projectBusy || selectionModeActive}
-                      onClick={() => onSelectPath?.(a.domPath)}>
-                      {a.componentName || a.tag}{a.id && "#" + a.id}
-                    </button>
-                    <span aria-hidden="true">›</span>
-                  </span>
-                ))}
-                <span aria-current="true" className="truncate text-accent-300">{selected.tag}</span>
-              </nav>
-            )}
-            <div className="flex items-center justify-between gap-2">
-              <div className="truncate font-mono text-accent-300" title={descriptorLabel(selected)}>
-                &lt;{selected.tag}
-                {selected.id ? ` #${selected.id}` : ""}&gt;
-              </div>
-              <span
-                className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                  selected.source
-                    ? "bg-green-500/10 text-green-400 ring-1 ring-inset ring-green-500/20"
-                    : "bg-cyan-500/10 text-cyan-400 ring-1 ring-inset ring-cyan-500/20"
-                }`}
-              >
-                {selected.source ? "ソース特定済み" : "推定候補"}
-              </span>
-            </div>
-            {selectedFrom && (
-              <div className="text-[11px] font-medium text-accent-300">
-                {selectedFrom === "after" ? "変更後" : "編集前"}のプレビューから選択
-              </div>
-            )}
-            {selected.textSnippet && (
-              <div className="truncate text-neutral-300" title={selected.textSnippet}>
-                “{selected.textSnippet}”
-              </div>
-            )}
-            {selected.classes.length > 0 && (
-              <div className="truncate text-neutral-300" title={`.${selected.classes.join(" .")}`}>
-                .{selected.classes.join(" .")}
-              </div>
-            )}
-            <div className="text-[11px] text-neutral-300">
-              {selected.source
-                ? `${selected.source.fileName
-                    .split(/[\\/]/)
-                    .slice(-1)}:${selected.source.lineNumber}`
-                : "要素の特徴からソースを検索します"}
-            </div>
-            {selected.styles && <div className="flex flex-wrap gap-1 font-mono [overflow-wrap:anywhere]">
-              {(["fontSize", "color", "backgroundColor", "padding", "borderRadius", "gap"] as const).map(key =>
-                selected.styles?.[key] && <span key={key} className="rounded bg-raised px-1.5 py-1">
-                  <span className="text-neutral-400">{key}</span> {selected.styles[key]}
-                </span>)}
-              {selected.styles.contrastPassAA === false &&
-                <strong className="rounded bg-amber-950 px-2 py-1 text-warning">
-                  AA 未達 {selected.styles.contrastRatio != null && selected.styles.contrastRatio + ":1"}
-                </strong>}
-            </div>}
-            <div className="flex flex-wrap items-center gap-1">
-              {selected.source && <IdeLink root={root} file={toRelativePath(selected.source.fileName, root)}
-                line={selected.source.lineNumber} />}
-              {onAddElement && <button className="uim-chip" onClick={onAddElement}
-                disabled={descriptors.length >= 5 || projectBusy || selectionModeActive}>＋要素を追加</button>}
-              {onAddElement && <span className="tabular-nums text-neutral-400">{descriptors.length}/5</span>}
-            </div>
-          </div>
-        ) : (
-          <div className="text-neutral-400">
-            「要素を選択」で対象をクリックするか、下でファイルを直接指定してください
-          </div>
-        )}
-      </div>
+      <TargetCard
+        selected={selected}
+        selectedFrom={selectedFrom}
+        descriptorCount={descriptors.length}
+        root={root}
+        projectBusy={projectBusy}
+        selectionModeActive={selectionModeActive}
+        onSelectPath={onSelectPath}
+        onAddElement={onAddElement}
+      />
 
       {/* ファイルのピン留め */}
       <div className="border-b border-neutral-800 px-3 py-2">
@@ -1226,97 +1136,25 @@ export function Chat({
       </div>
 
       {/* ログ + 提案 */}
-      <div
-        ref={logRef}
-        className="min-h-28 h-0 flex-1 space-y-2 overflow-y-auto px-3 py-2 text-sm"
+      <EditMessageLog
+        logRef={logRef}
+        msgs={msgs}
+        generation={generation}
+        busy={busy}
+        onCancel={cancellable ? cancelCurrent : undefined}
+        proposal={proposal}
+        showSummary={hasPendingSuggestion && (!!editDescriptor || editFiles.length > 0)}
+        editTargets={editTargets}
+        editFiles={editFiles}
+        descriptorMismatch={descriptorMismatch}
+        recovery={recovery}
+        sameTarget={sameTarget}
+        hasDraft={hasDraft}
+        retryDisabled={busy || projectBusy || attachingCount > 0 || !hasKey}
+        onRetry={() => void send(true)}
+        onEditInstruction={() => textareaRef.current?.focus()}
+        onShowGit={onShowGit}
       >
-        <div
-          role="log"
-          aria-live="polite"
-          aria-relevant="additions"
-          className="space-y-2"
-        >
-          {msgs.map((m, i) => (
-            <div
-              key={i}
-              className={`break-words [overflow-wrap:anywhere] ${
-                m.role === "user"
-                  ? "ml-8 rounded-lg rounded-br-sm bg-neutral-800 px-2.5 py-1.5 text-neutral-200"
-                  : m.ok === true
-                  ? "mr-8 rounded-lg rounded-bl-sm bg-green-500/10 px-2.5 py-1.5 text-green-400"
-                  : m.ok === false
-                  ? "mr-8 rounded-lg rounded-bl-sm bg-red-500/10 px-2.5 py-1.5 text-red-400"
-                  : "mr-8 rounded-lg rounded-bl-sm bg-neutral-900 px-2.5 py-1.5 text-neutral-400"
-              }`}
-            >
-              {m.text}
-            </div>
-          ))}
-        </div>
-        {generation ? (
-          <div
-            role="status"
-            className="mr-8 rounded-lg rounded-bl-sm bg-neutral-900 px-2.5 py-2 text-neutral-400"
-          >
-            <div>
-              {generation.stage === "resolving"
-                ? "解決中…"
-                : `生成中: ${generation.file ?? ""}${
-                    generation.chars != null
-                      ? ` (${generation.chars}文字)`
-                      : ""
-                  }`}
-            </div>
-            <div className="h-4 truncate font-mono text-xs text-neutral-600">
-              {generation.tail ?? ""}
-            </div>
-          </div>
-        ) : busy ? (
-          <div
-            role="status"
-            className="mr-8 flex items-center gap-1 rounded-lg rounded-bl-sm bg-neutral-900 px-2.5 py-2 text-neutral-400"
-          >
-            <span className="sr-only">処理中…</span>
-            {[0, 1, 2].map((index) => (
-              <span
-                key={index}
-                className="h-1.5 w-1.5 animate-bounce rounded-full bg-neutral-500 motion-reduce:animate-none"
-                style={{ animationDelay: `${index * 120}ms` }}
-              />
-            ))}
-          </div>
-        ) : null}
-        {cancellable && (
-          <button
-            type="button"
-            onClick={cancelCurrent}
-            className="cursor-pointer rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-xs text-neutral-300 transition-colors duration-150 hover:border-neutral-600 hover:bg-neutral-700"
-          >
-            中止
-          </button>
-        )}
-
-        {hasPendingSuggestion && (editDescriptor || editFiles.length > 0) && (
-          <div className="rounded-lg border border-neutral-800 bg-neutral-900 px-2.5 py-2 text-xs text-neutral-400">
-            {proposal?.summary && <p className="mb-1 font-medium text-neutral-200 [overflow-wrap:anywhere]">{proposal.summary}</p>}
-            <div className="break-words [overflow-wrap:anywhere]">
-              提案対象:{" "}
-              {[...editTargets.map(descriptorLabel), ...editFiles].join(", ")}
-            </div>
-            {sent && <div role="group" aria-label="送信済みコンテキスト" className="mt-1 flex flex-wrap gap-1 text-[11px] text-neutral-300 [&_span]:rounded [&_span]:bg-raised [&_span]:px-1.5 [&_span]:py-0.5 [overflow-wrap:anywhere]">
-              <span title={sent.targetFiles.join("\n")}>対象 {sent.targetFiles.length} 件</span>
-              {!!sent.conventions.length && <span>規約 {sent.conventions.join(", ")}</span>}
-              {!!sent.attachedTokens.length && <span>トークン {sent.attachedTokens.join(", ")}</span>}
-              {sent.patchMode != null && <span>{sent.patchMode ? "パッチ" : "全文"}</span>}
-            </div>}
-            {descriptorMismatch && (
-              <div className="mt-1 text-amber-300">
-                この差分は別の選択要素のものです
-              </div>
-            )}
-          </div>
-        )}
-
         {candidates.length > 0 && (
           <Candidates candidates={candidates} busy={busy || projectBusy || selectionModeActive} onPick={pickCandidate} />
         )}
@@ -1335,26 +1173,7 @@ export function Chat({
               </ReviewDock>, dock)}
           </>
         ) : review)}
-        {recovery && (
-          <div role="alert" className="space-y-2 rounded border border-warning/40 bg-surface p-2 text-xs leading-relaxed text-warning">
-            <p>{recoveryHints[recovery]}</p>
-            {canRetry && (
-              <>
-                {!sameTarget && <p>元の編集対象を選び直してください。</p>}
-                {hasDraft && <p>新しい下書きや添付があるため、内容を確認してから送信してください。</p>}
-                <button disabled={!sameTarget || hasDraft || busy || projectBusy || attachingCount > 0 || !hasKey}
-                  className="rounded bg-accent-600 px-3 py-2 text-white hover:bg-accent-500 disabled:opacity-50"
-                  onClick={() => void send(true)}>
-                  {recovery === "STALE_PROPOSAL" ? "最新の内容から再提案"
-                    : recovery === "PROPOSAL_EXPIRED" ? "指示を復元して再生成" : "再試行"}
-                </button>
-              </>
-            )}
-            {recovery === "OUTPUT_TRUNCATED" && <button className="underline" onClick={() => textareaRef.current?.focus()}>指示を修正</button>}
-            {recovery === "ROLLBACK_INCOMPLETE" && onShowGit && <button className="underline" onClick={onShowGit}>Git で確認</button>}
-          </div>
-        )}
-      </div>
+      </EditMessageLog>
 
       {/* 入力 */}
       <div className="border-t border-neutral-800 p-2">
@@ -1403,132 +1222,67 @@ export function Chat({
               : "border-neutral-700"
           }`}
         >
-          {images.length > 0 && (
-            <ul aria-label="添付画像" className="flex flex-wrap gap-2 px-2.5 pt-2.5">
-              {images.map((image, i) => (
-                <li key={image.id} className="relative">
-                  <img
-                    src={imageDataUrl(image)}
-                    alt={`添付画像 ${i + 1}: ${image.name}`}
-                    title={`${image.name}(${Math.max(1, Math.round(image.bytes / 1024))} KB)`}
-                    className="h-14 w-14 rounded-md border border-neutral-700 bg-neutral-950 object-cover"
-                  />
-                  <button
-                    type="button"
-                    aria-label={`添付画像 ${i + 1}(${image.name})を削除`}
-                    disabled={busy || projectBusy}
-                    onClick={() => removeImage(image.id)}
-                    className="absolute -right-1.5 -top-1.5 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border border-neutral-600 bg-raised text-neutral-200 shadow-sm transition-colors duration-150 hover:bg-neutral-600 disabled:cursor-default disabled:opacity-50"
-                  >
-                    <svg aria-hidden="true" viewBox="0 0 16 16" className="h-2.5 w-2.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                      <path d="M4 4l8 8M12 4l-8 8" />
-                    </svg>
-                  </button>
-                  {onReference && !streamConnected &&
-                    <button className="uim-chip mt-1" aria-pressed={referenceId === image.id}
-                      onClick={() => onReference(referenceId === image.id ? null : image)}>
-                      プレビューに重ねる
-                    </button>}
-                </li>
+          <ImageAttachmentTray
+            images={images}
+            disabled={busy || projectBusy}
+            streamConnected={streamConnected}
+            capturing={capturing}
+            referenceId={referenceId}
+            onReference={onReference}
+            onRemove={removeImage}
+            onAddFiles={addImageFiles}
+            onCapture={attachStreamFrame}
+          >
+            {selected && <div className="flex flex-wrap gap-1 px-2 pt-2">
+              {["余白を広げる", "文字を大きく", "角を丸く", "コントラスト改善"].map(action =>
+                <button key={action} className="uim-chip" disabled={busy || projectBusy}
+                  onClick={() => appendInstruction(action)}>{action}</button>)}
+            </div>}
+            <div role="group" aria-label="送信コンテキスト"
+              className="flex max-h-32 flex-wrap items-center gap-1 overflow-auto px-2 pt-1 text-[11px] text-neutral-400 [&_button:focus-visible]:outline-accent-400">
+              {descriptors.map((d, i) => (
+                <button key={i} className="uim-chip max-w-full truncate font-mono" title={descriptorLabel(d)}
+                  aria-label={`選択要素 ${i + 1} ${d.tag} を解除`}
+                  disabled={busy || projectBusy || selectionModeActive || !(onRemoveElement || onDeselect)}
+                  onClick={() => onRemoveElement ? onRemoveElement(i) : onDeselect?.()}>
+                  {d.id ? "#" + d.id : d.tag} ×
+                </button>
               ))}
-            </ul>
-          )}
-          {selected && <div className="flex flex-wrap gap-1 px-2 pt-2">
-            {["余白を広げる", "文字を大きく", "角を丸く", "コントラスト改善"].map(action =>
-              <button key={action} className="uim-chip" disabled={busy || projectBusy}
-                onClick={() => appendInstruction(action)}>{action}</button>)}
-          </div>}
-          <div role="group" aria-label="送信コンテキスト"
-            className="flex max-h-32 flex-wrap items-center gap-1 overflow-auto px-2 pt-1 text-[11px] text-neutral-400 [&_button:focus-visible]:outline-accent-400">
-            {descriptors.map((d, i) => (
-              <button key={i} className="uim-chip max-w-full truncate font-mono" title={descriptorLabel(d)}
-                aria-label={`選択要素 ${i + 1} ${d.tag} を解除`}
-                disabled={busy || projectBusy || selectionModeActive || !(onRemoveElement || onDeselect)}
-                onClick={() => onRemoveElement ? onRemoveElement(i) : onDeselect?.()}>
-                {d.id ? "#" + d.id : d.tag} ×
-              </button>
-            ))}
-            <FileChips selected={targetFiles} onChange={setTargetFiles} root={root} disabled={busy || projectBusy} />
-            {!!preview?.conventions?.length && <span className="[overflow-wrap:anywhere]">規約 {preview.conventions.join(", ")}</span>}
-            {!!preview?.attachedTokens?.length && <span className="[overflow-wrap:anywhere]">トークン {preview.attachedTokens.join(", ")}</span>}
-            {(preview || images.length > 0) && <span>画像 {images.length} 枚</span>}
-          </div>
-          <textarea
-            ref={textareaRef}
-            value={instruction}
-            onChange={(e) => setInstruction(e.target.value)}
-            onPaste={(e) => {
-              const files = imageFilesFromTransfer(e.clipboardData);
-              if (files.length === 0) return;
-              // 画像がある貼り付けだけ奪う。テキストの貼り付けは通常どおり
-              e.preventDefault();
-              if (!busy && !projectBusy) addImageFiles(files);
-            }}
-            aria-label="編集指示"
-            placeholder={
-              selected
-                ? "例: この見出しを大きく赤くして / 余白を広げて / 角を丸く"
-                : targetFiles.length > 0
-                ? "指定したファイルへの変更を入力(画像のペーストも可)"
-                : "先に要素を選択、またはファイルを指定"
-            }
-            disabled={!canEdit || busy || projectBusy}
-            rows={3}
-            className="w-full resize-none border-0 bg-transparent px-2.5 py-2 text-sm outline-none placeholder:text-neutral-400 disabled:text-neutral-400"
-          />
-          <div className="flex flex-wrap items-center gap-1.5 border-t border-neutral-800 px-2 py-1.5">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept={IMAGE_ACCEPT}
-              multiple
-              aria-label="添付する画像ファイル"
-              tabIndex={-1}
-              className="sr-only"
-              onChange={(e) => {
-                addImageFiles(Array.from(e.target.files ?? []));
-                e.target.value = "";
+              <FileChips selected={targetFiles} onChange={setTargetFiles} root={root} disabled={busy || projectBusy} />
+              {!!preview?.conventions?.length && <span className="[overflow-wrap:anywhere]">規約 {preview.conventions.join(", ")}</span>}
+              {!!preview?.attachedTokens?.length && <span className="[overflow-wrap:anywhere]">トークン {preview.attachedTokens.join(", ")}</span>}
+              {(preview || images.length > 0) && <span>画像 {images.length} 枚</span>}
+            </div>
+            <textarea
+              ref={textareaRef}
+              value={instruction}
+              onChange={(e) => setInstruction(e.target.value)}
+              onPaste={(e) => {
+                const files = imageFilesFromTransfer(e.clipboardData);
+                if (files.length === 0) return;
+                // 画像がある貼り付けだけ奪う。テキストの貼り付けは通常どおり
+                e.preventDefault();
+                if (!busy && !projectBusy) addImageFiles(files);
               }}
+              aria-label="編集指示"
+              placeholder={
+                selected
+                  ? "例: この見出しを大きく赤くして / 余白を広げて / 角を丸く"
+                  : targetFiles.length > 0
+                  ? "指定したファイルへの変更を入力(画像のペーストも可)"
+                  : "先に要素を選択、またはファイルを指定"
+              }
+              disabled={!canEdit || busy || projectBusy}
+              rows={3}
+              className="w-full resize-none border-0 bg-transparent px-2.5 py-2 text-sm outline-none placeholder:text-neutral-400 disabled:text-neutral-400"
             />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={busy || projectBusy || images.length >= IMAGE_MAX_COUNT}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs text-neutral-300 transition-colors duration-150 hover:border-neutral-600 hover:bg-neutral-700 disabled:cursor-default disabled:opacity-50"
-            >
-              <svg aria-hidden="true" viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" />
-                <circle cx="5.5" cy="6.25" r="1.1" />
-                <path d="M2.5 12l3.5-3.5 2.5 2.5 2-2 3 3" />
-              </svg>
-              画像を添付
-            </button>
-            {streamConnected && (
-              <button
-                type="button"
-                onClick={() => void attachStreamFrame()}
-                disabled={
-                  capturing || busy || projectBusy || images.length >= IMAGE_MAX_COUNT
-                }
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs text-neutral-300 transition-colors duration-150 hover:border-neutral-600 hover:bg-neutral-700 disabled:cursor-default disabled:opacity-50"
-              >
-                <svg aria-hidden="true" viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="4.25" y="1.75" width="7.5" height="12.5" rx="1.5" />
-                  <path d="M7 12.25h2" />
-                </svg>
-                {capturing ? "取得中…" : "画面スクショを添付"}
-              </button>
-            )}
-            <span className="ml-auto text-[11px] tabular-nums text-neutral-300">
-              {images.length}/{IMAGE_MAX_COUNT} 枚・ペースト/ドロップも可
-            </span>
-          </div>
+          </ImageAttachmentTray>
           <button
             onClick={() => void send()}
             disabled={
               !canEdit || busy || projectBusy || !instruction.trim() || attachingCount > 0
             }
-            className="w-full border-t border-accent-500/30 bg-accent-600 py-1.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-accent-500 disabled:cursor-default disabled:bg-neutral-800 disabled:text-neutral-300"
+            className="w-full border-t border-accent-500/30 bg-accent-600 py-1.5 text-sm font-medium text-white transition-colors duration-150 enabled:hover:bg-accent-500 disabled:cursor-default disabled:border-neutral-800 disabled:bg-neutral-900 disabled:text-neutral-500"
           >
             差分を生成 (⌘/Ctrl+Enter)
           </button>

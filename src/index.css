@@ -16,6 +16,11 @@
   --font-mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", "Noto Sans Mono CJK JP", monospace;
 }
 
+html {
+  color-scheme: dark;
+  line-break: strict;
+}
+
 html,
 body,
 #root {

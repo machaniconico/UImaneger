@@ -299,11 +299,11 @@ function SettingsDialog({ onClose, onSaved, onOpenerFocus }: Props) {
               </div>
             </fieldset>
             {warnings[view.storage.status] && (
-              <p className="text-amber-300">{warnings[view.storage.status]}</p>
+              <p className="max-w-[34em] text-pretty text-amber-300">{warnings[view.storage.status]}</p>
             )}
           </>
         )}
-        <p className="border-l-2 border-accent-400 pl-3 text-xs leading-5 text-neutral-300">
+        <p className="max-w-[34em] border-l-2 border-accent-400 pl-3 text-xs leading-5 text-neutral-300 text-balance">
           編集時は対象ファイル全文・指示・添付画像が、選択したプロバイダへ送信されます。DOM
           の補助情報も含まれます。キーはこの端末に平文で保存されます。
         </p>

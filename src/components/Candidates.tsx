@@ -112,7 +112,7 @@ export function Candidates({ candidates, busy, root, onPick }: Props) {
                 <span className="min-w-0 truncate">{rel}</span>
                 <span className="shrink-0">:{c.line}</span>
               </div>
-              <div className="truncate text-neutral-500">{c.preview}</div>
+              <div className="truncate text-neutral-400">{c.preview}</div>
             </button>
           );
         })}

@@ -321,13 +321,13 @@ export function PreviewPane({
         ) : (
           <div className="flex h-full items-center justify-center bg-neutral-950 p-6">
             {errorMessage ? null : (
-              <div className="flex max-w-xs flex-col items-center rounded-xl border border-neutral-800 bg-neutral-900/80 px-8 py-7 text-center shadow-xl shadow-black/20">
+              <div className="flex max-w-sm flex-col items-center rounded-xl border border-neutral-800 bg-neutral-900/80 px-6 py-7 text-center shadow-xl shadow-black/20">
                 <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-lg border border-neutral-700 bg-neutral-800">
                   <div className="h-4 w-6 rounded-sm border border-neutral-500">
                     <div className="mx-auto mt-4 h-px w-3 bg-neutral-500" />
                   </div>
                 </div>
-                <span className="text-sm leading-6 text-neutral-400">
+                <span className="text-balance text-sm leading-6 text-neutral-300">
                   プロジェクトを開くと{before ? "編集前の画面" : "変更後のプレビュー"}が表示されます
                 </span>
               </div>

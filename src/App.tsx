@@ -525,7 +525,7 @@ export function App() {
         style={{ "--sidebar-width": width + "px" } as React.CSSProperties}
         className={`${
           mobileTab === "controls" ? "flex" : "hidden"
-        } min-h-0 flex-1 flex-col overflow-y-auto border-r border-neutral-800 bg-surface lg:flex lg:w-(--sidebar-width) [&>*]:shrink-0 lg:flex-none lg:shrink-0`}
+        } min-h-0 flex-1 flex-col overflow-y-auto border-r border-neutral-800 bg-surface lg:flex lg:w-(--sidebar-width) [&>*]:shrink-0 lg:flex-none lg:shrink-0 lg:border-r-0`}
       >
         <SettingsModal
           open={settingsOpen}

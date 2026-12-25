@@ -158,7 +158,7 @@ export function FilePicker({
       </div>
 
       {elementSelected && (
-        <p className="text-[11px] text-neutral-500">
+        <p className="text-[11px] text-neutral-400">
           要素を選択中は、その要素が編集対象になります。選択を解除するとファイルを直接指定できます。
         </p>
       )}
@@ -187,7 +187,7 @@ export function FilePicker({
             spellCheck={false}
             className="w-full rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-xs text-neutral-200 outline-none transition-colors duration-150 placeholder:text-neutral-500 focus:border-accent-500 focus:ring-1 focus:ring-accent-500/30"
           />
-          <div className="flex items-center justify-between text-[11px] text-neutral-500">
+          <div className="flex items-center justify-between text-[11px] text-neutral-400">
             <span>
               編集するファイルを選択(最大 {FILE_PICKER_MAX} 件)
             </span>
@@ -217,7 +217,7 @@ export function FilePicker({
               className="max-h-44 overflow-y-auto rounded-md border border-neutral-800 bg-neutral-950"
             >
               {status === "ready" && files.length === 0 && (
-                <li role="presentation" className="px-2 py-2 text-neutral-500">
+                <li role="presentation" className="px-2 py-2 text-neutral-400">
                   {query ? "該当するファイルがありません" : "編集できるファイルがありません"}
                 </li>
               )}
@@ -257,14 +257,14 @@ export function FilePicker({
                     <span className={`truncate font-mono ${checked ? "font-semibold text-accent-300" : "text-neutral-200"}`}>
                       {base}
                     </span>
-                    {dir && <span className="truncate font-mono text-[11px] text-neutral-500">{dir}</span>}
+                    {dir && <span className="truncate font-mono text-[11px] text-neutral-400">{dir}</span>}
                   </li>
                 );
               })}
             </ul>
           )}
           {truncated && status === "ready" && (
-            <p className="text-[11px] text-neutral-500">
+            <p className="text-[11px] text-neutral-400">
               件数が多いため一部のみ表示しています。検索で絞り込んでください。
             </p>
           )}

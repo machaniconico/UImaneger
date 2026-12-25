@@ -17,7 +17,7 @@ export function ResizeHandle({ label, vertical, value, min, max, onChange }: Pro
     <div role="separator" tabIndex={0} aria-label={label}
       aria-orientation={vertical ? "vertical" : "horizontal"}
       aria-valuenow={value} aria-valuemin={min} aria-valuemax={max} aria-valuetext={value + "px"}
-      className={`relative z-10 hidden shrink-0 touch-none select-none items-center justify-center bg-raised hover:bg-accent-500 focus-visible:bg-accent-500 lg:flex ${
+      className={`group relative z-10 hidden shrink-0 touch-none select-none items-center justify-center lg:flex ${
         vertical ? "w-1.5 cursor-ew-resize" : "h-1.5 cursor-ns-resize"
       }`}
       onKeyDown={e => {
@@ -41,7 +41,18 @@ export function ResizeHandle({ label, vertical, value, min, max, onChange }: Pro
       onPointerCancel={() => { drag.current = null; }}
       onPointerUp={() => { drag.current = null; }}
     >
-      <span className={vertical ? "h-10 w-px bg-neutral-400" : "h-px w-10 bg-neutral-400"} />
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute bg-neutral-800 group-hover:bg-accent-500 group-focus-visible:bg-accent-500 ${
+          vertical ? "inset-y-0 left-1/2 w-px -translate-x-1/2" : "inset-x-0 top-1/2 h-px -translate-y-1/2"
+        }`}
+      />
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none relative rounded-full bg-neutral-700 group-hover:bg-accent-400 group-focus-visible:bg-accent-400 ${
+          vertical ? "h-10 w-0.5" : "h-0.5 w-10"
+        }`}
+      />
     </div>
   );
 }
