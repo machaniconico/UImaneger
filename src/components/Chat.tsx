@@ -1,8 +1,10 @@
+import { ChatComposer } from "./chat/ChatComposer.tsx";
+import { fileLabel, isShown, mergeImages, sameDescriptor, sameList } from "./chat/chat-utils.ts";
+import { useChatAttachments } from "./chat/useChatAttachments.ts";
+import { useEditHistory } from "./chat/useEditHistory.ts";
 import { QuickEditBar } from "./chat/QuickEditBar.tsx";
-import { RecipePicker } from "./chat/RecipePicker.tsx";
-import { TargetCard, descriptorLabel } from "./chat/TargetCard.tsx";
+import { TargetCard } from "./chat/TargetCard.tsx";
 import { EditMessageLog, type Generation, type Msg } from "./chat/EditMessageLog.tsx";
-import { ImageAttachmentTray } from "./chat/ImageAttachmentTray.tsx";
 import { createPortal } from "react-dom";
 import { ReviewDock } from "./ReviewDock.tsx";
 import { recoveryCode, invalidatesProposal, type Recovery } from "../lib/edit-recovery.ts";
@@ -27,16 +29,7 @@ import type { EditModel, EditSelection } from "../lib/api.ts";
 import { ProposalPreviewModal } from "./chat/ProposalPreviewModal.tsx";
 import { DIFF_LINE_LIMIT, DiffView, splitDiffLines } from "./DiffView.tsx";
 import { Candidates, toRelativePath } from "./Candidates.tsx";
-import { FileChips, FilePicker, FILE_PICKER_MAX } from "./FilePicker.tsx";
-import {
-  IMAGE_MAX_BYTES_EACH,
-  base64Bytes,
-  checkNewImage,
-  imageFilesFromTransfer,
-  newImageId,
-  readFileAsBase64,
-  shrinkToLimit,
-} from "../lib/image-attach.ts";
+import { FilePicker, FILE_PICKER_MAX } from "./FilePicker.tsx";
 import type { AttachedImage } from "../lib/image-attach.ts";
 
 interface Props {
@@ -73,62 +66,6 @@ interface Props {
   webPreview?: boolean;
   /** ストリームプレビュー(CDP / Flutter / Android)に接続中なら現在フレームを添付できる */
   streamConnected?: boolean;
-}
-
-function sameList(a: readonly string[], b: readonly string[]) {
-  return a.length === b.length && a.every((value, i) => value === b[i]);
-}
-
-/** 適用・取り消し・やり直しの表示名(複数ファイルは「a, b」)。 */
-function fileLabel(relFile?: string, relFiles?: string[]) {
-  return relFiles && relFiles.length > 1 ? relFiles.join(", ") : relFile || "";
-}
-
-function sameDescriptor(a: DomDescriptor, b: DomDescriptor) {
-  return (
-    a.domPath === b.domPath &&
-    a.tag === b.tag &&
-    (a.id ?? "") === (b.id ?? "") &&
-    (a.textSnippet ?? "") === (b.textSnippet ?? "") &&
-    a.source?.fileName === b.source?.fileName &&
-    a.source?.lineNumber === b.source?.lineNumber &&
-    Boolean(a.source?.approximate) === Boolean(b.source?.approximate)
-  );
-}
-
-/** 提案に紐づく参考画像へ追加分を足す。同じ内容は除き、添付上限(枚数・合計バイト数)内で古い順に残す。 */
-function mergeImages(chain: AttachedImage[], added: AttachedImage[]) {
-  const merged = [...chain];
-  for (const image of added) {
-    if (merged.some((m) => m.mediaType === image.mediaType && m.data === image.data)) continue;
-    const problem = checkNewImage(merged, {
-      name: image.name,
-      type: image.mediaType,
-      bytes: image.bytes,
-    });
-    if (!problem) merged.push(image);
-  }
-  return merged;
-}
-
-/**
- * 要素が画面に出ているか。jsdom では offsetParent が使えないため祖先をたどって判定する。
- * ignoreHiddenClass: 広域幅では `hidden lg:flex` の祖先が表示されているので、クラス名では判定しない。
- */
-function isShown(el: HTMLElement | null, ignoreHiddenClass: boolean) {
-  if (!el || el.closest("[hidden]")) return false;
-  if (!ignoreHiddenClass && el.closest(".hidden")) return false;
-  for (let node: HTMLElement | null = el; node; node = node.parentElement) {
-    const style = getComputedStyle(node);
-    if (
-      style.display === "none" ||
-      style.visibility === "hidden" ||
-      style.visibility === "collapse"
-    ) {
-      return false;
-    }
-  }
-  return true;
 }
 
 export function Chat({
@@ -215,30 +152,14 @@ export function Chat({
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [lastInstruction, setLastInstruction] = useState("");
   const [instructionChain, setInstructionChain] = useState<string[]>([]);
-  /** instructionChain の各指示に添付した参考画像。失効後の再提案で送り直す */
-  const [imageChain, setImageChain] = useState<AttachedImage[]>([]);
-  // 参考画像(Vision)・ファイル直接指定
-  const [images, setImages] = useState<AttachedImage[]>([]);
-  const imagesRef = useRef<AttachedImage[]>([]);
-  imagesRef.current = images;
-  const lastImagesRef = useRef<AttachedImage[]>([]);
-  /** 送信失敗で lastImagesRef の画像を入力欄へ戻した後か(以後は入力欄に残っている分だけを送る) */
-  const lastImagesRestoredRef = useRef(false);
-  const addQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const [imageError, setImageError] = useState("");
-  const [dragActive, setDragActive] = useState(false);
-  const [capturing, setCapturing] = useState(false);
-  // 非同期読み込み中の添付(ファイル読込・画面スクショ取得)の数。0 より大きい間は送信できない
-  // (読込中の画像が送信から漏れたり、失敗時の復元で消えたりしないようにする)。
-  const [attachingCount, setAttachingCount] = useState(0);
-  const attachingCountRef = useRef(0);
+  const attachments = useChatAttachments(busy || projectBusy, referenceId, onReference);
+  const {
+    imageChain, setImageChain, images, imagesRef, lastImagesRef, lastImagesRestoredRef,
+    setImageError, attachingCount, attachingCountRef, replaceImages, restoreSentImages,
+  } = attachments;
   const [targetFiles, setTargetFiles] = useState<string[]>([]);
   // 提案を生成した時点のピン留めファイル
   const [editFiles, setEditFiles] = useState<string[]>([]);
-  const [undoDepth, setUndoDepth] = useState(0);
-  const [redoDepth, setRedoDepth] = useState(0);
-  /** 操作の応答で undo/redo 件数を更新するたびに進める(初回 status の古い結果を捨てるため) */
-  const depthVersionRef = useRef(0);
   const [editModels, setEditModels] = useState<EditModel[]>([]);
   const [editModel, setEditModel] = useState("");
   const editModelRef = useRef("");
@@ -324,38 +245,9 @@ export function Chat({
     };
   }, [provider, llmModel]);
 
-  useEffect(() => {
-    let alive = true;
-    // 初回取得より後に適用・undo・redo の応答で件数が確定していたら、古い取得結果では上書きしない
-    const versionAtStart = depthVersionRef.current;
-    const isStale = () => !alive || depthVersionRef.current !== versionAtStart;
-    api
-      .status()
-      .then((s) => {
-        if (isStale()) return;
-        setUndoDepth(s.undoDepth ?? 0);
-        setRedoDepth(s.redoDepth ?? 0);
-      })
-      .catch(() => {
-        // 取得に失敗しても件数は初期値 0 のまま。後から確定した値を 0 で消さない
-      });
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    const onApplied = (event: Event) => {
-      const detail = event instanceof CustomEvent ? event.detail : undefined;
-      if (!detail || (detail.root ?? "") !== root ||
-          typeof detail.undoDepth !== "number" || typeof detail.redoDepth !== "number") return;
-      depthVersionRef.current++;
-      setUndoDepth(detail.undoDepth);
-      setRedoDepth(detail.redoDepth);
-    };
-    window.addEventListener("uim:applied", onApplied);
-    return () => window.removeEventListener("uim:applied", onApplied);
-  }, [root]);
+  const { undoDepth, redoDepth, undo, redo, recordApply } = useEditHistory({
+    root, busy, projectBusy, aliveRef, setBusy, setRecovery, log, reportFailure,
+  });
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -378,159 +270,6 @@ export function Chat({
 
   function log(m: Msg) {
     setMsgs((prev) => [...prev, m]);
-  }
-
-  async function refreshUndoDepth() {
-    const s = await api.status();
-    depthVersionRef.current++;
-    setUndoDepth(s.undoDepth ?? 0);
-  }
-
-  async function refreshDepths() {
-    const s = await api.status();
-    depthVersionRef.current++;
-    setUndoDepth(s.undoDepth ?? 0);
-    setRedoDepth(s.redoDepth ?? 0);
-  }
-
-  /** 添付一覧を差し替える。ref も同時に更新し、非同期処理が常に最新の一覧を基準にできるようにする。 */
-  function replaceImages(next: AttachedImage[]) {
-    imagesRef.current = next;
-    setImages(next);
-  }
-
-  function changeAttachingCount(delta: number) {
-    attachingCountRef.current += delta;
-    setAttachingCount(attachingCountRef.current);
-  }
-
-  /**
-   * 送信失敗時に送った画像を入力欄へ戻す。送信後に新しく添付された画像(現在の一覧)は消さず、
-   * 送った画像をその前に戻す。上限(枚数・合計バイト数)を超える分の送信済み画像だけは戻さない。
-   */
-  function restoreSentImages(sent: AttachedImage[]) {
-    // 戻した後は入力欄が正。ユーザーが入力欄から消した画像を候補の再選択で再送しない
-    lastImagesRestoredRef.current = true;
-    const current = imagesRef.current;
-    const currentIds = new Set(current.map((image) => image.id));
-    const kept: AttachedImage[] = [];
-    let dropped = false;
-    for (const image of sent) {
-      if (currentIds.has(image.id)) continue;
-      const problem = checkNewImage([...current, ...kept], {
-        name: image.name,
-        type: image.mediaType,
-        bytes: image.bytes,
-      });
-      if (problem) {
-        dropped = true;
-        continue;
-      }
-      kept.push(image);
-    }
-    replaceImages([...kept, ...current]);
-    if (dropped) {
-      setImageError("添付の上限を超えるため、送信した画像の一部を入力欄へ戻せませんでした");
-    }
-  }
-
-  /** 選択・ペースト・ドロップされたファイルを検証して添付する(同時実行は直列化して取りこぼさない)。 */
-  function addImageFiles(files: File[]) {
-    if (files.length === 0) return;
-    changeAttachingCount(1);
-    addQueueRef.current = addQueueRef.current.then(async () => {
-      let error = "";
-      for (const file of files) {
-        const candidate = { name: file.name, type: file.type, bytes: file.size };
-        // 読み込み前の確認(明らかに添付できないファイルは読まない)
-        const early = checkNewImage(imagesRef.current, candidate);
-        if (early) {
-          error = early;
-          break;
-        }
-        let data: string;
-        try {
-          data = await readFileAsBase64(file);
-        } catch {
-          error = `「${file.name || "画像"}」を読み込めませんでした`;
-          break;
-        }
-        // 読み込み中に別の画像が削除・追加・送信されていることがある。読み込み開始時点の一覧ではなく
-        // 現在の一覧を基準に、最大枚数・合計バイト数を確認して追加する(削除済みの画像を復活させない)。
-        const latest = imagesRef.current;
-        const problem = checkNewImage(latest, candidate);
-        if (problem) {
-          error = problem;
-          break;
-        }
-        replaceImages([
-          ...latest,
-          {
-            id: newImageId(),
-            name: file.name || "画像",
-            mediaType: file.type as AttachedImage["mediaType"],
-            data,
-            bytes: file.size,
-          },
-        ]);
-      }
-      setImageError(error);
-    }).finally(() => changeAttachingCount(-1));
-  }
-
-  /** ストリームプレビューの現在フレームを参考画像として添付する。 */
-  async function attachStreamFrame() {
-    if (capturing || busy || projectBusy) return;
-    setCapturing(true);
-    changeAttachingCount(1);
-    setImageError("");
-    try {
-      const { frame } = await api.streamFrame();
-      let image: { mediaType: AttachedImage["mediaType"]; data: string } = {
-        mediaType: frame.mimeType,
-        data: frame.dataBase64,
-      };
-      if (base64Bytes(image.data) > IMAGE_MAX_BYTES_EACH) {
-        const shrunk = await shrinkToLimit(image, IMAGE_MAX_BYTES_EACH);
-        if (!shrunk) {
-          setImageError(
-            "画面スクショが大きすぎるため添付できません(1 枚 1 MiB まで)。画面サイズを小さくしてお試しください"
-          );
-          return;
-        }
-        image = shrunk;
-      }
-      const bytes = base64Bytes(image.data);
-      const problem = checkNewImage(imagesRef.current, {
-        name: "画面スクショ",
-        type: image.mediaType,
-        bytes,
-      });
-      if (problem) {
-        setImageError(problem);
-        return;
-      }
-      replaceImages([
-        ...imagesRef.current,
-        { id: newImageId(), name: "画面スクショ", ...image, bytes },
-      ]);
-    } catch (e) {
-      setImageError("画面スクショを取得できませんでした: " + getErrorMessage(e));
-    } finally {
-      setCapturing(false);
-      changeAttachingCount(-1);
-    }
-  }
-
-  function removeImage(id: string) {
-    if (referenceId === id) onReference?.(null);
-    replaceImages(imagesRef.current.filter((image) => image.id !== id));
-    // 失敗で戻した画像を消した場合、候補の再選択で再送しない
-    lastImagesRef.current = lastImagesRef.current.filter(
-      (image) => image.id !== id
-    );
-    setImageChain((chain) => chain.filter((image) => image.id !== id));
-    setImageError("");
   }
 
   function reportFailure(value: unknown) {
@@ -859,9 +598,7 @@ export function Chat({
           ok: true,
           text: `✓ ${fileLabel(res.relFile || proposal.relFile, res.relFiles)} に適用しました`,
         });
-        depthVersionRef.current++;
-        setUndoDepth((depth) => res.undoDepth ?? depth + 1);
-        setRedoDepth(0);
+        recordApply(res);
         window.dispatchEvent(new CustomEvent("uim:applied"));
         setProposal(null);
         setEditDescriptor(null);
@@ -909,89 +646,6 @@ export function Chat({
       if (!aliveRef.current) return;
       reportFailure(e);
       log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  // 履歴操作の競合では、直前の指示を別の対象に再送しない。
-  function reportHistoryFailure(error: unknown) {
-    const code = recoveryCode(error);
-    if (code === "ROLLBACK_INCOMPLETE" || code === "PROJECT_CHANGED") reportFailure(error);
-  }
-
-  async function undo() {
-    if (busy || projectBusy || undoDepth <= 0) return;
-    setBusy(true);
-    try {
-      const res = await (root ? api.undoEdit(root) : api.undoEdit());
-      if (!aliveRef.current) return;
-      if (res.ok) {
-        setRecovery(undefined);
-        log({
-          role: "system",
-          ok: true,
-          text: `↩ ${fileLabel(res.relFile, res.relFiles)} を元に戻しました`,
-        });
-        window.dispatchEvent(new CustomEvent("uim:applied"));
-        depthVersionRef.current++;
-        setUndoDepth(res.undoDepth ?? 0);
-        setRedoDepth((depth) => res.redoDepth ?? depth + 1);
-      } else {
-        reportHistoryFailure(res);
-        log({ role: "system", ok: false, text: "✗ " + (res.error || "undo失敗") });
-        if (res.undoDepth != null) {
-          depthVersionRef.current++;
-          setUndoDepth(res.undoDepth);
-        } else {
-          await refreshUndoDepth().catch((statusError) => {
-            console.error(statusError);
-          });
-        }
-      }
-    } catch (e) {
-      if (!aliveRef.current) return;
-      reportHistoryFailure(e);
-      log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
-      await refreshUndoDepth().catch((statusError) => {
-        console.error(statusError);
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function redo() {
-    if (busy || projectBusy || redoDepth <= 0) return;
-    setBusy(true);
-    try {
-      const res = await (root ? api.redoEdit(root) : api.redoEdit());
-      if (!aliveRef.current) return;
-      if (res.ok) {
-        setRecovery(undefined);
-        log({
-          role: "system",
-          ok: true,
-          text: `↪ ${fileLabel(res.relFile, res.relFiles)} をやり直しました`,
-        });
-        window.dispatchEvent(new CustomEvent("uim:applied"));
-        depthVersionRef.current++;
-        setUndoDepth((depth) => res.undoDepth ?? depth + 1);
-        setRedoDepth(res.redoDepth ?? 0);
-      } else {
-        reportHistoryFailure(res);
-        log({ role: "system", ok: false, text: "✗ " + (res.error || "redo失敗") });
-        await refreshDepths().catch((statusError) => {
-          console.error(statusError);
-        });
-      }
-    } catch (e) {
-      if (!aliveRef.current) return;
-      reportHistoryFailure(e);
-      log({ role: "system", ok: false, text: "✗ " + getErrorMessage(e) });
-      await refreshDepths().catch((statusError) => {
-        console.error(statusError);
-      });
     } finally {
       setBusy(false);
     }
@@ -1241,126 +895,35 @@ export function Chat({
         ) : review)}
       </EditMessageLog>
 
-      {/* 入力 */}
-      <div className="relative border-t border-neutral-800 p-2">
-        {!hasKey && (
-          <div className="mb-1 text-xs text-red-400">
-            <span>{providerLabel} の API キーが未設定です</span>{" "}
-            <button type="button" onClick={onOpenSettings} className="rounded px-1 py-1 text-accent-300 underline underline-offset-2">設定を開く</button>
-          </div>
-        )}
-        {proposal?.diff && (
-          <div className="mb-1 text-xs text-neutral-400">
-            {proposal.files ? <label className="flex min-h-7 items-center gap-2">
-              <input type="checkbox" checked={sameTarget && continueMulti} disabled={!sameTarget || busy || projectBusy}
-                className="accent-accent-400 focus-visible:outline-accent-400"
-                onChange={e => setContinueMulti(e.target.checked)} />
-              同じ対象の提案に追加修正する
-            </label> : "続けて指示すると提案を追い込めます（例: もっと大きく）"}
-          </div>
-        )}
-        <div
-          onDragEnter={(e) => {
-            if (busy || projectBusy || !e.dataTransfer?.types?.includes("Files")) return;
-            e.preventDefault();
-            setDragActive(true);
-          }}
-          onDragOver={(e) => {
-            if (busy || projectBusy || !e.dataTransfer?.types?.includes("Files")) return;
-            e.preventDefault();
-            e.dataTransfer.dropEffect = "copy";
-            setDragActive(true);
-          }}
-          onDragLeave={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-              setDragActive(false);
-            }
-          }}
-          onDrop={(e) => {
-            setDragActive(false);
-            if (busy || projectBusy || !e.dataTransfer?.files?.length) return;
-            e.preventDefault();
-            addImageFiles(Array.from(e.dataTransfer.files));
-          }}
-          className={`overflow-hidden rounded-lg border bg-neutral-900 transition-colors duration-150 focus-within:border-accent-500 focus-within:ring-2 focus-within:ring-accent-500/30 ${
-            dragActive
-              ? "border-accent-500 ring-2 ring-accent-500/40"
-              : "border-neutral-700"
-          }`}
-        >
-          <ImageAttachmentTray
-            images={images}
-            disabled={busy || projectBusy}
-            streamConnected={streamConnected}
-            capturing={capturing}
-            referenceId={referenceId}
-            onReference={onReference}
-            onRemove={removeImage}
-            onAddFiles={addImageFiles}
-            onCapture={attachStreamFrame}
-          >
-            <div className="flex flex-wrap gap-1 px-2 pt-2">
-              <RecipePicker key={root} root={root} instruction={instruction} onPick={appendInstruction}
-                disabled={busy || projectBusy} />
-              {selected && ["余白を広げる", "文字を大きく", "角を丸く", "コントラスト改善"].map(action =>
-                <button key={action} className="uim-chip" disabled={busy || projectBusy}
-                  onClick={() => appendInstruction(action)}>{action}</button>)}
-            </div>
-            <div role="group" aria-label="送信コンテキスト"
-              className="flex max-h-32 flex-wrap items-center gap-1 overflow-auto px-2 pt-1 text-[11px] text-neutral-400 [&_button:focus-visible]:outline-accent-400">
-              {descriptors.map((d, i) => (
-                <button key={i} className="uim-chip max-w-full truncate font-mono" title={descriptorLabel(d)}
-                  aria-label={`選択要素 ${i + 1} ${d.tag} を解除`}
-                  disabled={busy || projectBusy || selectionModeActive || !(onRemoveElement || onDeselect)}
-                  onClick={() => onRemoveElement ? onRemoveElement(i) : onDeselect?.()}>
-                  {d.id ? "#" + d.id : d.tag} ×
-                </button>
-              ))}
-              <FileChips selected={targetFiles} onChange={setTargetFiles} root={root} disabled={busy || projectBusy} />
-              {!!preview?.conventions?.length && <span className="[overflow-wrap:anywhere]">規約 {preview.conventions.join(", ")}</span>}
-              {!!preview?.attachedTokens?.length && <span className="[overflow-wrap:anywhere]">トークン {preview.attachedTokens.join(", ")}</span>}
-              {(preview || images.length > 0) && <span>画像 {images.length} 枚</span>}
-            </div>
-            <textarea
-              ref={textareaRef}
-              value={instruction}
-              onChange={(e) => setInstruction(e.target.value)}
-              onPaste={(e) => {
-                const files = imageFilesFromTransfer(e.clipboardData);
-                if (files.length === 0) return;
-                // 画像がある貼り付けだけ奪う。テキストの貼り付けは通常どおり
-                e.preventDefault();
-                if (!busy && !projectBusy) addImageFiles(files);
-              }}
-              aria-label="編集指示"
-              placeholder={
-                selected
-                  ? "例: この見出しを大きく赤くして / 余白を広げて / 角を丸く"
-                  : targetFiles.length > 0
-                  ? "指定したファイルへの変更を入力(画像のペーストも可)"
-                  : "先に要素を選択、またはファイルを指定"
-              }
-              disabled={!canEdit || busy || projectBusy}
-              rows={3}
-              className="w-full resize-none border-0 bg-transparent px-2.5 py-2 text-sm outline-none placeholder:text-neutral-400 disabled:text-neutral-400"
-            />
-          </ImageAttachmentTray>
-          <button
-            onClick={() => void send()}
-            disabled={
-              !canEdit || busy || projectBusy || !instruction.trim() || attachingCount > 0
-            }
-            className="w-full border-t border-accent-500/30 bg-accent-600 py-1.5 text-sm font-medium text-white transition-colors duration-150 enabled:hover:bg-accent-500 disabled:cursor-default disabled:border-neutral-800 disabled:bg-neutral-900 disabled:text-neutral-500"
-          >
-            差分を生成 (⌘/Ctrl+Enter)
-          </button>
-        </div>
-        {imageError && (
-          <div role="alert" className="mt-1 text-xs text-red-400">
-            ✗ {imageError}
-          </div>
-        )}
-      </div>
+      <ChatComposer
+        root={root}
+        disabled={busy || projectBusy}
+        hasKey={hasKey}
+        providerLabel={providerLabel}
+        onOpenSettings={onOpenSettings}
+        proposal={proposal}
+        sameTarget={sameTarget}
+        continueMulti={continueMulti}
+        setContinueMulti={setContinueMulti}
+        attachments={attachments}
+        streamConnected={streamConnected}
+        referenceId={referenceId}
+        onReference={onReference}
+        selected={selected}
+        descriptors={descriptors}
+        selectionModeActive={selectionModeActive}
+        onRemoveElement={onRemoveElement}
+        onDeselect={onDeselect}
+        targetFiles={targetFiles}
+        setTargetFiles={setTargetFiles}
+        preview={preview}
+        textareaRef={textareaRef}
+        instruction={instruction}
+        setInstruction={setInstruction}
+        appendInstruction={appendInstruction}
+        canEdit={canEdit}
+        send={send}
+      />
     </div>
   );
 }
