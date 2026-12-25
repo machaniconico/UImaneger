@@ -27,7 +27,8 @@ export function ReviewDock({ children, minimized, onMinimize, summary, projectRo
         <h2 className="shrink-0 font-semibold text-accent-300">変更レビュー</h2>
         {selecting && <span className="shrink-0 text-info">部分選択中</span>}
         <span className="flex-1 truncate" title={summary}>{summary}</span>
-        <IdeLink root={projectRoot} file={relFile} />
+        {/* 展開中は DiffView 側がファイル単位のリンクを出すので、最小化中だけ表示する */}
+        {minimized && <IdeLink root={projectRoot} file={relFile} />}
         {!minimized && <button className={button} onClick={() => setLarge(!large)}>{large ? "元の高さに戻す" : "拡大"}</button>}
         <button className={button} aria-expanded={!minimized} aria-controls="review-body"
           onClick={() => onMinimize(!minimized)}>{minimized ? "展開" : "最小化"}</button>

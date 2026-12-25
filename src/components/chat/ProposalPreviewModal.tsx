@@ -51,7 +51,7 @@ export function ProposalPreviewModal({ proposalId, expectedRoot, onClose }: Prop
 
   return (
     <dialog ref={dialog} aria-label="承認前ライブプレビュー"
-      className="m-auto h-[90dvh] w-[94vw] rounded-lg border border-neutral-700 bg-surface text-sm text-neutral-200 shadow-xl backdrop:bg-black/60"
+      className="m-auto h-[90dvh] w-[94vw] rounded-lg border border-neutral-700 bg-surface text-sm text-neutral-200 shadow-xl backdrop:bg-black/75 backdrop:backdrop-blur-[1px]"
       onCancel={event => { event.preventDefault(); onClose(); }}
       onClick={event => { if (event.target === event.currentTarget) onClose(); }}
       onKeyDown={event => {
@@ -62,8 +62,11 @@ export function ProposalPreviewModal({ proposalId, expectedRoot, onClose }: Prop
       }}>
       <div className="flex h-full flex-col">
         <header className="flex items-center justify-between gap-3 border-b border-neutral-700 px-4 py-2">
-          <h2 className="font-semibold text-warning">承認前ライブプレビュー（PoC）— 提案は一時複製にのみ反映し、実ファイルには書き込みません。開発サーバーはローカルで同じユーザー権限で動作します。</h2>
-          <button type="button" className="shrink-0 rounded px-3 py-2 hover:bg-raised" onClick={onClose}>閉じる</button>
+          <div className="min-w-0 leading-relaxed">
+            <h2 className="font-semibold text-warning">承認前ライブプレビュー（PoC）— 実ファイルには書き込みません</h2>
+            <p className="text-xs text-neutral-400">提案は一時複製にのみ反映します。開発サーバーはローカルで同じユーザー権限で動作します。</p>
+          </div>
+          <button type="button" className="shrink-0 rounded-md border border-neutral-600 px-3 py-2 hover:border-neutral-400 hover:bg-raised" onClick={onClose}>閉じる</button>
         </header>
         {error ? <div role="alert" className="m-auto space-y-4 p-6 text-center">
           <p>{error}</p>

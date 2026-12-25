@@ -127,10 +127,10 @@ export function PixelDiffModal({ streamConnected, onClose }: Props) {
         e.stopPropagation();
         onClose();
       }}>
-      <div className="space-y-4 p-4">
+      <div className="max-h-[80vh] space-y-4 overflow-y-auto p-4">
         <header className="flex items-center justify-between">
           <h2 className="font-semibold">差分ヒートマップ</h2>
-          <button type="button" className="rounded px-3 py-2 hover:bg-raised" onClick={onClose}>閉じる</button>
+          <button type="button" className="rounded-md border border-neutral-600 px-3 py-2 hover:border-neutral-400 hover:bg-raised" onClick={onClose}>閉じる</button>
         </header>
         {!streamConnected && (
           <p className="text-xs leading-relaxed text-neutral-400">
@@ -161,12 +161,21 @@ export function PixelDiffModal({ streamConnected, onClose }: Props) {
             </p>}
           </div>
         )}
+        {diff && (
+          <p className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-neutral-300">
+            <span className="flex items-center gap-1.5">
+              <span aria-hidden="true" className="h-3 w-6 rounded-sm bg-linear-to-r from-[#facc15] to-[#ef4444]" />
+              黄〜赤 = 変化した画素（赤いほど差が大きい）
+            </span>
+            <span>色なし = 変化なし・比較範囲外</span>
+          </p>
+        )}
         {after && (
           <div className="relative bg-base">
             <canvas ref={base} width={after.width} height={after.height} aria-label="After"
-              className="block h-auto w-full" />
+              className="block h-[30vh] w-full max-w-full object-contain" />
             {diff && <canvas ref={overlay} width={after.width} height={after.height} aria-label="差分"
-              className="absolute inset-0 h-auto w-full" style={{ opacity: 1 - transparency / 100 }} />}
+              className="absolute inset-0 h-full w-full object-contain" style={{ opacity: 1 - transparency / 100 }} />}
           </div>
         )}
       </div>

@@ -90,21 +90,23 @@ function Checkpoints({ root }: { root?: string }) {
       <ul className="max-h-40 overflow-y-auto">
         {items.map(cp => (
           <li key={cp.id} className="flex flex-wrap items-center gap-1">
-            {confirm === cp.id && (
-              <p className="w-full text-amber-200 [overflow-wrap:anywhere]">
-                「{cp.label}」以降の編集をまとめて取り消しますか？
-              </p>
-            )}
             <span className="min-w-0 flex-1 truncate text-neutral-200" title={cp.label}>{cp.label}</span>
             <time dateTime={cp.createdAt}>{formatTime(cp.createdAt)}</time>
-            {confirm === cp.id ? <>
-              <button className="text-amber-300" onClick={() => run(async () => {
-                const result = await api.restoreCheckpoint(cp.id, root);
-                setMessage(`${result.restoredSteps} 手戻しました。`);
-                window.dispatchEvent(new CustomEvent("uim:applied", { detail: { ...result, root } }));
-              })}>復元を確定</button>
-              <button onClick={() => setConfirm(undefined)}>キャンセル</button>
-            </> : <>
+            {confirm === cp.id ? (
+              <div className="my-1 w-full space-y-2 rounded-md border border-amber-700 bg-amber-950/40 p-2">
+                <p className="leading-relaxed text-amber-200 [overflow-wrap:anywhere]">
+                  「{cp.label}」以降の編集をまとめて取り消しますか？
+                </p>
+                <div className="flex flex-wrap justify-between gap-3">
+                  <button className="border border-amber-500 font-semibold text-amber-300" onClick={() => run(async () => {
+                    const result = await api.restoreCheckpoint(cp.id, root);
+                    setMessage(`${result.restoredSteps} 手戻しました。`);
+                    window.dispatchEvent(new CustomEvent("uim:applied", { detail: { ...result, root } }));
+                  })}>復元を確定</button>
+                  <button className="border border-neutral-600" onClick={() => setConfirm(undefined)}>キャンセル</button>
+                </div>
+              </div>
+            ) : <>
               <button className="text-accent-300" disabled={busy} onClick={() => setConfirm(cp.id)}>復元</button>
               <button disabled={busy} onClick={() => run(async () => {
                 await api.deleteCheckpoint(cp.id, root);

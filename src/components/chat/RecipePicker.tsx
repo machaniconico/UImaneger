@@ -68,7 +68,8 @@ export function RecipePicker({ root, instruction, disabled, onPick }: Props) {
   }
 
   return <>
-    <button ref={trigger} type="button" className="uim-chip" aria-expanded={open}
+    <button ref={trigger} type="button" className="uim-chip aria-expanded:border-accent-400 aria-expanded:bg-accent-950 aria-expanded:text-accent-300"
+      aria-expanded={open}
       disabled={disabled || pending} onClick={() => setOpen(!open)}>レシピ</button>
     {open && <div ref={panel} role="dialog" aria-label="編集レシピ"
       className="absolute inset-x-2 bottom-full z-30 max-h-[45dvh] overflow-auto rounded-lg border border-neutral-700 bg-surface p-2 text-xs shadow-xl">
@@ -87,8 +88,8 @@ export function RecipePicker({ root, instruction, disabled, onPick }: Props) {
             className="min-w-0 flex-1 rounded p-2 text-left hover:bg-raised focus-visible:outline-accent-400"
             onClick={() => { setOpen(false); onPick(recipe.instruction); }}>
             <span className="break-words font-medium">{recipe.title}</span>
-            <span className="ml-2 text-neutral-400">{labels[recipe.source]}</span>
-            <span className="mt-1 block truncate text-neutral-400" title={recipe.instruction}>{recipe.instruction}</span>
+            <span className="ml-2 inline-block rounded-full border border-neutral-700 bg-neutral-900 px-1.5 text-[11px] text-neutral-400">{labels[recipe.source]}</span>
+            <span className="mt-1 line-clamp-2 leading-relaxed text-neutral-400 [overflow-wrap:anywhere]" title={recipe.instruction}>{recipe.instruction}</span>
           </button>
           {recipe.source === "user" && <button type="button" className="uim-chip" disabled={disabled || pending}
             aria-label={`${recipe.title} を削除`} onClick={() => void update(recipe.id)}>削除</button>}

@@ -342,11 +342,11 @@ export const DiffView = memo(function DiffView({
             <div
               key={i}
               ref={i === DIFF_LINE_LIMIT ? firstRevealedLineRef : undefined}
-              className={`${cls} w-max min-w-full rounded-sm px-1 transition-colors duration-150 hover:bg-neutral-800/80`}
+              className={`${cls} w-max min-w-full scroll-mb-16 rounded-sm px-1 transition-colors duration-150 hover:bg-neutral-800/80`}
             >
               {!readOnly && hunk != null && (
                 <input type="checkbox" aria-label={`ハンク ${hunk + 1} を含める`}
-                  className="mr-2 h-7 w-4 align-middle accent-accent-400" disabled={busy}
+                  className="mr-2 h-7 w-4 scroll-mb-16 align-middle accent-accent-400" disabled={busy}
                   checked={activeHunks.has(hunk)} onChange={() => toggle(active, hunk)} />
               )}
               <span className="diff-gutter" data-old={old ?? ""} data-new={next ?? ""}
@@ -358,7 +358,7 @@ export const DiffView = memo(function DiffView({
               )}
               <span className="diff-code">
                 {parts ? <>{ln[0]}{parts.map((part, j) => part.changed
-                  ? <mark key={j} className={old == null ? "bg-green-700 text-white" : "bg-red-700 text-white"}>{part.text}</mark>
+                  ? <mark key={j} className={old == null ? "bg-emerald-500/30 text-emerald-100" : "bg-red-500/30 text-red-100"}>{part.text}</mark>
                   : part.text)}</> : ln || " "}
               </span>
             </div>
@@ -388,7 +388,7 @@ export const DiffView = memo(function DiffView({
 
       {!readOnly && choices && !choices.some(s => s.include !== false) &&
         <p role="status" className="text-xs text-warning">変更を1つ以上選択してください。</p>}
-      {!readOnly && <div className="flex flex-wrap gap-2">
+      {!readOnly && <div className="sticky -bottom-2 z-10 -mx-2.5 -mb-2.5 flex flex-wrap gap-2 rounded-b-lg border-t border-neutral-700 bg-neutral-900 px-2.5 py-2">
         {choices ? (
           <button type="button" disabled={busy || !onDerive || !choices.some(s => s.include !== false)}
             onClick={() => onDerive?.(choices)}
