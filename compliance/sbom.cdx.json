@@ -2,10 +2,10 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:6417c7fd-e712-4ab0-bb75-446420bfc021",
+  "serialNumber": "urn:uuid:565c3269-ec5a-4fd1-aff2-61be7a328ac8",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-25T12:12:39.891Z",
+    "timestamp": "2026-12-25T14:01:37.283Z",
     "lifecycles": [
       {
         "phase": "build"
@@ -15,13 +15,13 @@
       {
         "vendor": "npm",
         "name": "cli",
-        "version": "12.2.3"
+        "version": "11.10.1"
       }
     ],
     "component": {
       "bom-ref": "uimaneger@0.1.0",
       "type": "library",
-      "name": "uimaneger",
+      "name": "UImaneger",
       "version": "0.1.0",
       "scope": "required",
       "description": "ローカルで動く リアルタイムプレビュー × 自然言語UI編集 アプリ",
@@ -3265,14 +3265,14 @@
       ]
     },
     {
-      "bom-ref": "entities@8.0.0",
+      "bom-ref": "entities@9.0.0",
       "type": "library",
       "name": "entities",
-      "version": "8.0.0",
+      "version": "9.0.0",
       "scope": "required",
       "author": "Felix Boehm <me@feedic.com>",
       "description": "Encode & decode XML and HTML entities with ease & speed",
-      "purl": "pkg:npm/entities@8.0.0",
+      "purl": "pkg:npm/entities@9.0.0",
       "properties": [
         {
           "name": "cdx:npm:package:development",
@@ -3282,7 +3282,7 @@
       "externalReferences": [
         {
           "type": "distribution",
-          "url": "https://registry.npmjs.org/entities/-/entities-8.0.0.tgz"
+          "url": "https://registry.npmjs.org/entities/-/entities-9.0.0.tgz"
         },
         {
           "type": "vcs",
@@ -3292,7 +3292,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "cf07f325e710fd47a3eadbac32ac00a94ffa28bd97681d95676260e7825ee9a84d046347e8493a8378e33421747c6f4459028664d75d3635391756509ffb019c"
+          "content": "a0914d0c98379133f0003d5c367dbe5a652ae30168a34f67a5cdd875fd43ec40f8b264625abb0a9da2f1ca4ad35a0c8611cbac73cecfe5dc650257a897d92992"
         }
       ],
       "licenses": [
@@ -3699,19 +3699,19 @@
       ]
     },
     {
-      "bom-ref": "hono@4.13.19",
+      "bom-ref": "hono@4.13.28",
       "type": "library",
       "name": "hono",
-      "version": "4.13.19",
+      "version": "4.13.28",
       "scope": "required",
       "author": "Yusuke Wada <yusuke@kamawada.com> (https://github.com/yusukebe)",
       "description": "Web framework built on Web Standards",
-      "purl": "pkg:npm/hono@4.13.19",
+      "purl": "pkg:npm/hono@4.13.28",
       "properties": [],
       "externalReferences": [
         {
           "type": "distribution",
-          "url": "https://registry.npmjs.org/hono/-/hono-4.13.19.tgz"
+          "url": "https://registry.npmjs.org/hono/-/hono-4.13.28.tgz"
         },
         {
           "type": "vcs",
@@ -3725,7 +3725,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "2a65ef4005f07001d5fa6bb36c8c28276de78840799cca0356bf56711914f26be35040a6ff5fbbbf8260a7b3fb6be1fa30b16b87ebd7ac6a271ab192f9141f90"
+          "content": "2dab0a3daab664f9154c03998f7ef8b61ee50f5517271dcf97a741986ccc8b5280a0b77d2488910013fc9a5037a0a285e49426543dc4b413148d563a0ad0b0b7"
         }
       ],
       "licenses": [
@@ -4298,14 +4298,14 @@
       ]
     },
     {
-      "bom-ref": "parse5@8.0.1",
+      "bom-ref": "parse5@8.1.1",
       "type": "library",
       "name": "parse5",
-      "version": "8.0.1",
+      "version": "8.1.1",
       "scope": "required",
       "author": "Ivan Nikulin <ifaaan@gmail.com> (https://github.com/inikulin)",
       "description": "HTML parser and serializer.",
-      "purl": "pkg:npm/parse5@8.0.1",
+      "purl": "pkg:npm/parse5@8.1.1",
       "properties": [
         {
           "name": "cdx:npm:package:development",
@@ -4315,7 +4315,7 @@
       "externalReferences": [
         {
           "type": "distribution",
-          "url": "https://registry.npmjs.org/parse5/-/parse5-8.0.1.tgz"
+          "url": "https://registry.npmjs.org/parse5/-/parse5-8.1.1.tgz"
         },
         {
           "type": "vcs",
@@ -4329,7 +4329,7 @@
       "hashes": [
         {
           "alg": "SHA-512",
-          "content": "cf57bf1cc1bdd286d219e89d9658b7863edc6e8728bb4ff06b91da72f237012c77e0f79c36335079a1cda395886695a87cdf64824a95d6ae58bd77b71741683f"
+          "content": "11c47fe960dc53b6f6377bd04b12802c293d9571ad50c4315e2a34d3c38430113491abeeffb24b7c111e14fce2e379cca950d26c49f74022be04c09cf733bfff"
         }
       ],
       "licenses": [
@@ -6684,7 +6684,7 @@
       "dependsOn": [
         "@anthropic-ai/sdk@0.106.0",
         "@hono/node-server@2.1.9",
-        "hono@4.13.19",
+        "hono@4.13.28",
         "tsx@4.22.4",
         "@playwright/test@1.65.0",
         "@tailwindcss/vite@4.3.5",
@@ -6809,7 +6809,7 @@
     {
       "ref": "@hono/node-server@2.1.9",
       "dependsOn": [
-        "hono@4.13.19"
+        "hono@4.13.28"
       ]
     },
     {
@@ -7182,7 +7182,7 @@
       ]
     },
     {
-      "ref": "entities@8.0.0",
+      "ref": "entities@9.0.0",
       "dependsOn": []
     },
     {
@@ -7232,7 +7232,7 @@
       "dependsOn": []
     },
     {
-      "ref": "hono@4.13.19",
+      "ref": "hono@4.13.28",
       "dependsOn": []
     },
     {
@@ -7267,7 +7267,7 @@
         "html-encoding-sniffer@6.0.0",
         "is-potential-custom-element-name@1.0.1",
         "lru-cache@11.5.1",
-        "parse5@8.0.1",
+        "parse5@8.1.1",
         "saxes@6.0.0",
         "symbol-tree@3.2.4",
         "tough-cookie@6.0.1",
@@ -7324,9 +7324,9 @@
       "dependsOn": []
     },
     {
-      "ref": "parse5@8.0.1",
+      "ref": "parse5@8.1.1",
       "dependsOn": [
-        "entities@8.0.0"
+        "entities@9.0.0"
       ]
     },
     {

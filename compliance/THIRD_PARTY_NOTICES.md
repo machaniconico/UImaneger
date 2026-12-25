@@ -39,7 +39,7 @@
 | esbuild | 0.28.1 | MIT |
 | fast-sha256 | 1.3.0 | Unlicense |
 | fsevents | 2.3.3 | MIT (platform-specific) |
-| hono | 4.13.19 | MIT |
+| hono | 4.13.28 | MIT |
 | json-schema-to-ts | 3.1.1 | MIT |
 | react | 19.2.7 | MIT |
 | react-dom | 19.2.7 | MIT |
@@ -369,7 +369,7 @@ License: MIT
 
 プラットフォーム別バイナリ。ライセンス本文は同じ配布元の主パッケージを参照してください。
 
-## hono@4.13.19
+## hono@4.13.28
 
 License: MIT
 
