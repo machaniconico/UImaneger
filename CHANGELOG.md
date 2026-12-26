@@ -1,0 +1,33 @@
+# 変更履歴
+
+UImaneger の主な変更を記録します。形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に準拠します。
+
+## [Unreleased]
+
+### 修正
+
+- `PixelDiffModal` の操作ラベルを見直し、表示ラベルをアクセシブルな名前に含める WCAG 2.5.3 の要件に対応しました（Track 1）。
+- `ProposalPreviewModal` で iframe の読み込み中にオーバーレイを表示するようにしました（Track 1）。
+- `inspector-client.js` で `MutationObserver` を使い、HMR や Shadow DOM の変更後に選択オーバーレイを再同期するようにしました（Track 1）。
+
+### 変更
+
+- 受け入れテスト `AC-3C-96` を AST ベースの検証に切り替えました（Track 1）。
+- `server/routes/api.ts` のルート定義を機能領域ごとのサブルーターに分割しました（Track 2）。
+- `React.lazy` でコード分割し、遅延読み込み時のエラーを `DeferredFeature` のエラーバウンダリで処理するようにしました（Track 3）。
+
+## [0.1.0] - 2026-12-26
+
+### 追加
+
+- ローカルプロジェクトのリアルタイムプレビューと、自然言語の指示による UI 編集。
+- プレビュー上の要素を選んでソース候補を探せる要素インスペクター。React 19 の `_debugStack` はソース位置を推定する手がかりとして使用します。
+- 変更案の承認前に動作を確認できるライブプレビュー。
+- コード差分と、ピクセル差分のヒートマップ・オーバーレイ・ワイプによる比較。
+- 編集履歴、取り消し・やり直し、チェックポイントへの復元。
+- Git リポジトリの取り込みと、HEAD に対する作業ツリーの差分表示。
+- 複数のランタイムやフレームワークの自動検出と開発サーバーの起動。
+- Tauri v2 ベースのデスクトップインストーラー。Linux は DEB、Windows は NSIS と MSI、macOS は DMG を提供します。
+
+[Unreleased]: https://github.com/machaniconico/UImaneger/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/machaniconico/UImaneger/releases/tag/v0.1.0
