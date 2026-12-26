@@ -2,10 +2,10 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:565c3269-ec5a-4fd1-aff2-61be7a328ac8",
+  "serialNumber": "urn:uuid:7e644521-401d-4237-9e85-ef5a2bbfa483",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-25T14:01:37.283Z",
+    "timestamp": "2026-12-26T13:44:03.681Z",
     "lifecycles": [
       {
         "phase": "build"
@@ -15,17 +15,17 @@
       {
         "vendor": "npm",
         "name": "cli",
-        "version": "11.10.1"
+        "version": "12.2.3"
       }
     ],
     "component": {
-      "bom-ref": "uimaneger@0.2.0",
+      "bom-ref": "uimaneger@0.3.0",
       "type": "library",
-      "name": "UImaneger",
-      "version": "0.2.0",
+      "name": "uimaneger",
+      "version": "0.3.0",
       "scope": "required",
       "description": "ローカルで動く リアルタイムプレビュー × 自然言語UI編集 アプリ",
-      "purl": "pkg:npm/uimaneger@0.2.0",
+      "purl": "pkg:npm/uimaneger@0.3.0",
       "properties": [
         {
           "name": "cdx:npm:package:private",
@@ -6680,7 +6680,7 @@
   ],
   "dependencies": [
     {
-      "ref": "uimaneger@0.2.0",
+      "ref": "uimaneger@0.3.0",
       "dependsOn": [
         "@anthropic-ai/sdk@0.106.0",
         "@hono/node-server@2.1.9",

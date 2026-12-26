@@ -4,6 +4,28 @@ UImaneger の主な変更を記録します。形式は [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
+### 追加
+
+- 差分画面に、モデル別の単価と入出力トークン数から算出した LLM の推定料金（米ドル）を表示するようにしました。
+- チャットにセッション中の入出力トークン数と推定料金の累計を追加しました。累計は手動でリセットでき、プロジェクトの切り替え時にもリセットされます。
+- デスクトップ版の配布形式に Linux x64 向けの AppImage と Intel Mac（x86_64）向けの DMG を追加しました。
+
+### 変更
+
+- `runner.ts` をランタイム検出とプロセス管理、`resolver.ts` をパス解決とソース候補の採点に分け、それぞれ専用のモジュールに移しました。
+- リリース時の Rust キャッシュをプラットフォーム別に分け、Linux x64 のビルド環境を Ubuntu 22.04 に固定しました。AppImage に必要なファイルが含まれていることも検証するようにしました。
+- `SECURITY.md` に、版番号付きリリースのうち最新のものをセキュリティサポートの対象とすることを明記しました。
+- `DeferredFeature` の読み込み失敗時の表示や、読み込み中の Escape キーの動作を検証するテストを追加しました。
+
+### 修正
+
+- IME での変換中に Escape キーを押しても設定画面が閉じないようにしました。
+- 変更案のプレビューを閉じたときに、開く前の操作要素にフォーカスが戻るようにしました。
+- リリースノートの抽出時に、コードブロック内の見出しをリリースの区切りと誤認しないようにしました。
+- 受け入れテスト `AC-3A-45` 専用の一時ディレクトリを用意し、並行して動く他のテストのファイルを誤検出しないようにしました。
+
 ## [0.2.0] - 2026-12-26
 
 ### 修正
@@ -32,6 +54,7 @@ UImaneger の主な変更を記録します。形式は [Keep a Changelog](https
 - 複数のランタイムやフレームワークの自動検出と開発サーバーの起動。
 - Tauri v2 ベースのデスクトップインストーラー。Linux は DEB、Windows は NSIS と MSI、macOS は DMG を提供します。
 
-[Unreleased]: https://github.com/machaniconico/UImaneger/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/machaniconico/UImaneger/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/machaniconico/UImaneger/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/machaniconico/UImaneger/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/machaniconico/UImaneger/releases/tag/v0.1.0
