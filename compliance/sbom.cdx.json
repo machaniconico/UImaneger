@@ -19,13 +19,13 @@
       }
     ],
     "component": {
-      "bom-ref": "uimaneger@0.1.0",
+      "bom-ref": "uimaneger@0.2.0",
       "type": "library",
       "name": "UImaneger",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "scope": "required",
       "description": "ローカルで動く リアルタイムプレビュー × 自然言語UI編集 アプリ",
-      "purl": "pkg:npm/uimaneger@0.1.0",
+      "purl": "pkg:npm/uimaneger@0.2.0",
       "properties": [
         {
           "name": "cdx:npm:package:private",
@@ -6680,7 +6680,7 @@
   ],
   "dependencies": [
     {
-      "ref": "uimaneger@0.1.0",
+      "ref": "uimaneger@0.2.0",
       "dependsOn": [
         "@anthropic-ai/sdk@0.106.0",
         "@hono/node-server@2.1.9",

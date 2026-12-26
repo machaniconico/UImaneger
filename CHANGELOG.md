@@ -4,6 +4,8 @@ UImaneger の主な変更を記録します。形式は [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
 ### 修正
 
 - `PixelDiffModal` の操作ラベルを見直し、表示ラベルをアクセシブルな名前に含める WCAG 2.5.3 の要件に対応しました（Track 1）。
@@ -15,6 +17,7 @@ UImaneger の主な変更を記録します。形式は [Keep a Changelog](https
 - 受け入れテスト `AC-3C-96` を AST ベースの検証に切り替えました（Track 1）。
 - `server/routes/api.ts` のルート定義を機能領域ごとのサブルーターに分割しました（Track 2）。
 - `React.lazy` でコード分割し、遅延読み込み時のエラーを `DeferredFeature` のエラーバウンダリで処理するようにしました（Track 3）。
+- `release.yml` で、リリースタグに対応するリリースノートを `CHANGELOG.md` から自動抽出するようにしました（Track 4）。
 
 ## [0.1.0] - 2026-12-26
 
@@ -29,5 +32,6 @@ UImaneger の主な変更を記録します。形式は [Keep a Changelog](https
 - 複数のランタイムやフレームワークの自動検出と開発サーバーの起動。
 - Tauri v2 ベースのデスクトップインストーラー。Linux は DEB、Windows は NSIS と MSI、macOS は DMG を提供します。
 
-[Unreleased]: https://github.com/machaniconico/UImaneger/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/machaniconico/UImaneger/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/machaniconico/UImaneger/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/machaniconico/UImaneger/releases/tag/v0.1.0
