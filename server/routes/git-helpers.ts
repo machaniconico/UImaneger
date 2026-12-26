@@ -12,7 +12,7 @@ import { getRoot } from "../lib/state.ts";
 import { __limits, MAX_EDIT_FILE_BYTES } from "./api-limits.ts";
 import { checkExpectedRoot, EXPECTED_ROOT_MISMATCH_ERROR, portableRelative } from "./project-paths.ts";
 
-const pExecFile = promisify(execFile);
+export const pExecFile = promisify(execFile);
 const DEFAULT_COMMIT_MESSAGE = "UImaneger edit";
 const COMMIT_MESSAGE_MAX_CHARS = 500;
 export const GIT_OPERATION_TIMEOUT_MS = 30_000;
