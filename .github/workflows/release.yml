@@ -67,18 +67,24 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux-x64
-            bundles: deb
+            bundles: 'deb,appimage'
           - os: windows-latest
             platform: windows-x64
             bundles: 'nsis,msi'
           - os: macos-latest
             platform: macos-arm64
             bundles: dmg
+          - os: macos-latest
+            platform: macos-x64
+            bundles: dmg
+            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
       PLATFORM: ${{ matrix.platform }}
       BUNDLES: ${{ matrix.bundles }}
+      TARGET: ${{ matrix.target }}
+      APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -86,6 +92,8 @@ jobs:
           node-version: '22'
           cache: 'npm'
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri -> target
@@ -96,12 +104,23 @@ jobs:
       - run: npm ci
       - name: Build desktop installers
         shell: bash
-        run: npm run desktop:build -- --bundles "$BUNDLES" -- --locked
+        run: |
+          if [[ -n "$TARGET" ]]; then
+            npm run desktop:build -- --target "$TARGET" --bundles "$BUNDLES" -- --locked
+          else
+            npm run desktop:build -- --bundles "$BUNDLES" -- --locked
+          fi
       - name: Verify Debian package resources
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          for package in desktop/src-tauri/target/release/bundle/deb/*.deb; do
+          shopt -s nullglob
+          packages=(desktop/src-tauri/target/release/bundle/deb/*.deb)
+          if (( ${#packages[@]} == 0 )); then
+            echo 'Missing Debian package' >&2
+            exit 1
+          fi
+          for package in "${packages[@]}"; do
             dpkg-deb -c "$package" > "$RUNNER_TEMP/deb-contents"
             for resource in dist/index.html dist-server/index.mjs \
               dist-server/node_modules/typescript/lib/typescript.js THIRD_PARTY_NOTICES.md; do
@@ -117,12 +136,13 @@ jobs:
           node --input-type=module <<'NODE'
           import { createHash } from 'node:crypto';
           import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+          const targetDir = process.env.TARGET ? `desktop/src-tauri/target/${process.env.TARGET}/release/bundle` : 'desktop/src-tauri/target/release/bundle';
           const out = 'release-out';
           mkdirSync(out);
           const sums = [];
           for (const format of process.env.BUNDLES.split(',')) {
-            const dir = `desktop/src-tauri/target/release/bundle/${format}`;
-            const ext = format === 'nsis' ? 'exe' : format;
+            const dir = `${targetDir}/${format}`;
+            const ext = { nsis: 'exe', appimage: 'AppImage' }[format] ?? format;
             const files = readdirSync(dir).filter(name => name.endsWith('.' + ext)).sort();
             if (!files.length) throw new Error(`Missing ${format} installer`);
             for (const name of files) {
@@ -164,9 +184,9 @@ jobs:
         working-directory: artifacts
         run: |
           export LC_ALL=C
-          sort -k2 SHA256SUMS-{linux-x64,windows-x64,macos-arm64}.txt > SHA256SUMS.txt
+          sort -k2 SHA256SUMS-{linux-x64,windows-x64,macos-arm64,macos-x64}.txt > SHA256SUMS.txt
           # Match every installer to exactly one entry after the 64 hex digits and two spaces.
-          diff -u <(printf '%s\n' *.deb *.exe *.msi *.dmg | sort) <(cut -c67- SHA256SUMS.txt)
+          diff -u <(printf '%s\n' *.deb *.AppImage *.exe *.msi *.dmg | sort) <(cut -c67- SHA256SUMS.txt)
           sha256sum --strict --check SHA256SUMS.txt
           cp ../compliance/{sbom.cdx.json,THIRD_PARTY_NOTICES.md} .
       - name: Create or refresh draft release
@@ -175,7 +195,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          assets=(artifacts/*.{deb,exe,msi,dmg} artifacts/{SHA256SUMS.txt,sbom.cdx.json,THIRD_PARTY_NOTICES.md})
+          assets=(artifacts/*.{deb,AppImage,exe,msi,dmg} artifacts/{SHA256SUMS.txt,sbom.cdx.json,THIRD_PARTY_NOTICES.md})
           release_lookup=$(mktemp -d)
           trap 'rm -rf -- "$release_lookup"' EXIT
 
