@@ -9,7 +9,8 @@ import { createPortal } from "react-dom";
 import { ReviewDock } from "./ReviewDock.tsx";
 import { recoveryCode, invalidatesProposal, type Recovery } from "../lib/edit-recovery.ts";
 import type { LlmProviderId } from "../lib/types.ts";
-import { useEffect, useRef, useState } from "react";
+import { lazy, useEffect, useRef, useState } from "react";
+import { DeferredFeature } from "./DeferredFeature.tsx";
 import type {
   Candidate,
   DomDescriptor,
@@ -26,11 +27,14 @@ import {
 } from "../lib/draft.ts";
 import type { InspectorRuntimeError } from "../lib/types.ts";
 import type { EditModel, EditSelection } from "../lib/api.ts";
-import { ProposalPreviewModal } from "./chat/ProposalPreviewModal.tsx";
 import { DIFF_LINE_LIMIT, DiffView, splitDiffLines } from "./DiffView.tsx";
 import { Candidates, toRelativePath } from "./Candidates.tsx";
 import { FilePicker, FILE_PICKER_MAX } from "./FilePicker.tsx";
 import type { AttachedImage } from "../lib/image-attach.ts";
+
+const ProposalPreviewModal = lazy(() =>
+  import("./chat/ProposalPreviewModal.tsx").then(m => ({ default: m.ProposalPreviewModal }))
+);
 
 interface Props {
   draftRequest?: { instruction: string };
@@ -736,6 +740,7 @@ export function Chat({
     runtimeError.source && runtimeError.source + (runtimeError.line != null ? ":" + runtimeError.line : ""),
   ].filter(Boolean).join(" ");
   const previewable = webPreview && !streamConnected && root && proposal?.proposalId;
+  const closePreview = () => setPreviewId(undefined);
   const review = proposal?.diff && (
     <DiffView
       key={proposal.proposalId}
@@ -762,8 +767,11 @@ export function Chat({
 
   return (
     <div ref={rootRef} className="flex flex-auto flex-col bg-neutral-950 text-neutral-200">
-      {root && previewable && previewable === previewId &&
-        <ProposalPreviewModal proposalId={previewId} expectedRoot={root} onClose={() => setPreviewId(undefined)} />}
+      {root && previewable && previewable === previewId && (
+        <DeferredFeature onDismiss={closePreview}>
+          <ProposalPreviewModal proposalId={previewId} expectedRoot={root} onClose={closePreview} />
+        </DeferredFeature>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-1 border-b border-neutral-800 px-3 py-2 text-sm font-semibold">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1.5">
           <span className="shrink-0">自然言語で編集</span>

@@ -1,13 +1,13 @@
-import { PixelDiffModal } from "./components/PixelDiffModal.tsx";
-import { CommandPalette } from "./components/CommandPalette.tsx";
 import { ResizeHandle } from "./components/ResizeHandle.tsx";
 import { SidebarTabs } from "./components/SidebarTabs.tsx";
 import { comparisonCommands, shortcut, sidebarTabs, type Command, type SidebarTab } from "./lib/shortcuts.ts";
 import {
   readSidebarWidth, saveSidebarWidth, SIDEBAR_MIN, SIDEBAR_MAX, readViewPrefs, saveViewPrefs,
 } from "./lib/view-prefs.ts";
-import { SettingsModal } from "./components/SettingsModal.tsx";
-import { useEffect, useRef, useState } from "react";
+import { lazy, useEffect, useRef, useState } from "react";
+import { PixelDiffModal } from "./components/PixelDiffModal.tsx";
+import { CommandPalette } from "./components/CommandPalette.tsx";
+import { DeferredFeature } from "./components/DeferredFeature.tsx";
 import { imageDataUrl, type AttachedImage } from "./lib/image-attach.ts";
 import type { DomDescriptor, InspectorRuntimeError, ProjectInfo } from "./lib/types.ts";
 import { api, getErrorMessage, type StatusResp } from "./lib/api.ts";
@@ -23,7 +23,6 @@ import { DEFAULT_COMPARISON, percent, type FrameStatus } from "./lib/comparison.
 import { PreviewComparison } from "./components/PreviewComparison.tsx";
 import { BeforePreview } from "./components/BeforePreview.tsx";
 import { AfterPreview } from "./components/AfterPreview.tsx";
-import { StreamPreview } from "./components/StreamPreview.tsx";
 import { ViewportToolbar, type StreamTargetInfo } from "./components/ViewportToolbar.tsx";
 import { Chat } from "./components/Chat.tsx";
 import { GitPanel } from "./components/GitPanel.tsx";
@@ -31,6 +30,9 @@ import { StatusPanel } from "./components/StatusPanel.tsx";
 import { HistoryPanel } from "./components/HistoryPanel.tsx";
 import { INITIAL_NAVIGATION } from "./components/useFramePath.ts";
 import { createPreviewSync, type PaneId, type PreviewPeer } from "./lib/preview-sync.ts";
+
+const SettingsModal = lazy(() => import("./components/SettingsModal.tsx").then(m => ({ default: m.SettingsModal })));
+const StreamPreview = lazy(() => import("./components/StreamPreview.tsx").then(m => ({ default: m.StreamPreview })));
 
 type MobileTab = "controls" | "before" | "after";
 
@@ -79,6 +81,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsRef = useRef<HTMLButtonElement>(null);
   const openSettings = () => setSettingsOpen(true);
+  const focusSettingsOpener = () => settingsRef.current?.focus();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [warning, setWarning] = useState("");
@@ -532,16 +535,20 @@ export function App() {
           mobileTab === "controls" ? "flex" : "hidden"
         } min-h-0 flex-1 flex-col overflow-y-auto border-r border-neutral-800 bg-surface lg:flex lg:w-(--sidebar-width) [&>*]:shrink-0 lg:flex-none lg:shrink-0 lg:border-r-0`}
       >
-        <SettingsModal
-          open={settingsOpen}
-          onClose={() => setSettingsOpen(false)}
-          onOpenerFocus={() => settingsRef.current?.focus()}
-          onSaved={({ activeProvider, providers }) => {
-            statusGenRef.current++;
-            const { model, hasKey } = providers[activeProvider];
-            setStatus(prev => ({ info: null, logs: [], ...prev, provider: activeProvider, model, hasKey }));
-          }}
-        />
+        {settingsOpen && (
+          <DeferredFeature onDismiss={() => { setSettingsOpen(false); focusSettingsOpener(); }}>
+            <SettingsModal
+              open
+              onClose={() => setSettingsOpen(false)}
+              onOpenerFocus={focusSettingsOpener}
+              onSaved={({ activeProvider, providers }) => {
+                statusGenRef.current++;
+                const { model, hasKey } = providers[activeProvider];
+                setStatus(prev => ({ info: null, logs: [], ...prev, provider: activeProvider, model, hasKey }));
+              }}
+            />
+          </DeferredFeature>
+        )}
         <ProjectBar
           settingsRef={settingsRef}
           provider={providerLabel}
@@ -694,12 +701,14 @@ export function App() {
         )}
         {streamStatus.connected ? (
           <div className="min-h-0 flex-1">
-            <StreamPreview
-              label={streamStatus.label ?? streamStatus.kind ?? "native"}
-              selectMode={selectMode}
-              onSelect={(d) => onSelect(d, null)}
-              onDisconnect={handleDisconnectStream}
-            />
+            <DeferredFeature>
+              <StreamPreview
+                label={streamStatus.label ?? streamStatus.kind ?? "native"}
+                selectMode={selectMode}
+                onSelect={(d) => onSelect(d, null)}
+                onDisconnect={handleDisconnectStream}
+              />
+            </DeferredFeature>
           </div>
         ) : (
           <PreviewComparison
