@@ -9,7 +9,7 @@ import { createPortal } from "react-dom";
 import { ReviewDock } from "./ReviewDock.tsx";
 import { recoveryCode, invalidatesProposal, type Recovery } from "../lib/edit-recovery.ts";
 import type { LlmProviderId } from "../lib/types.ts";
-import { lazy, useEffect, useRef, useState } from "react";
+import { lazy, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { DeferredFeature } from "./DeferredFeature.tsx";
 import type {
   Candidate,
@@ -146,6 +146,7 @@ export function Chat({
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [busy, setBusy] = useState(false);
   const [previewId, setPreviewId] = useState<string>();
+  const previewOpener = useRef<HTMLElement | null>(null);
   const [proposal, setProposal] = useState<EditProposal | null>(null);
   const [selectionDraft, setSelectionDraft] = useState<{ id?: string; selections: EditSelection[] }>();
   const selections = selectionDraft?.id === proposal?.proposalId ? selectionDraft?.selections : undefined;
@@ -740,6 +741,15 @@ export function Chat({
     runtimeError.source && runtimeError.source + (runtimeError.line != null ? ":" + runtimeError.line : ""),
   ].filter(Boolean).join(" ");
   const previewable = webPreview && !streamConnected && root && proposal?.proposalId;
+  const openPreviewId = previewable === previewId ? previewId : undefined;
+  useLayoutEffect(() => {
+    if (openPreviewId) return;
+    const opener = previewOpener.current;
+    previewOpener.current = null;
+    if (opener?.isConnected && !document.activeElement?.closest("dialog[open], [role=alertdialog]")) {
+      opener.focus();
+    }
+  }, [openPreviewId]);
   const closePreview = () => setPreviewId(undefined);
   const review = proposal?.diff && (
     <DiffView
@@ -759,7 +769,11 @@ export function Chat({
       busy={busy || projectBusy}
       expanded={diffExpanded}
       onExpand={() => setDiffExpanded(true)}
-      onPreview={previewable ? () => setPreviewId(previewable) : undefined}
+      onPreview={previewable ? () => {
+        const focused = document.activeElement;
+        previewOpener.current = focused instanceof HTMLElement ? focused : null;
+        setPreviewId(previewable);
+      } : undefined}
       onApply={apply}
       onReject={reject}
     />
@@ -767,9 +781,9 @@ export function Chat({
 
   return (
     <div ref={rootRef} className="flex flex-auto flex-col bg-neutral-950 text-neutral-200">
-      {root && previewable && previewable === previewId && (
+      {openPreviewId && (
         <DeferredFeature onDismiss={closePreview}>
-          <ProposalPreviewModal proposalId={previewId} expectedRoot={root} onClose={closePreview} />
+          <ProposalPreviewModal proposalId={openPreviewId} expectedRoot={root} onClose={closePreview} />
         </DeferredFeature>
       )}
       <div className="flex flex-wrap items-center justify-between gap-1 border-b border-neutral-800 px-3 py-2 text-sm font-semibold">

@@ -122,9 +122,9 @@ function SettingsDialog({ onClose, onSaved, onOpenerFocus }: Props) {
   }
   function keyboard(e: KeyboardEvent<HTMLDialogElement>) {
     e.stopPropagation();
-    if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+    if (e.key === "Escape") {
       e.preventDefault();
-      close();
+      if (!e.nativeEvent.isComposing && e.keyCode !== 229) close();
     }
     if (e.key !== "Tab") return;
     const items = Array.from(

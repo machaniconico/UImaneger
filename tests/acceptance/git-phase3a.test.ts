@@ -1135,15 +1135,29 @@ if (hasGit) describe("Phase 3-A git panel", () => {
     await stopProject();
 
     // (b) stopProject と並行
-    const leftoverBefore = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("uim-before-")));
-    await startSession(root());
-    put(repo, "app/a.txt", "a2\n");
-    expect((await commit()).status).toBe(200);
-    const [r, ,] = await Promise.all([resync(), stopProject()]);
-    if (r.status !== 200) expectErr(r, 409, "BEFORE_NOT_RUNNING", "stop と並行");
-    const leftoverAfter = readdirSync(tmpdir()).filter((n) => n.startsWith("uim-before-") && !leftoverBefore.has(n));
-    expect(leftoverAfter, "uim-before-* の残骸なし").toEqual([]);
-    const wts = git(["worktree", "list", "--porcelain"], repo).split("\n").filter((l) => l.startsWith("worktree "));
-    expect(wts.length, "余分な worktree 登録なし").toBe(1);
+    const isolatedTmp = mkdtempSync(join(tmpdir(), "uim-3a-45-"));
+    try {
+      vi.stubEnv("TMPDIR", isolatedTmp);
+      if (process.platform === "win32") {
+        vi.stubEnv("TEMP", isolatedTmp);
+        vi.stubEnv("TMP", isolatedTmp);
+      }
+      await startSession(root());
+      put(repo, "app/a.txt", "a2\n");
+      expect((await commit()).status).toBe(200);
+      const [r] = await Promise.all([resync(), stopProject()]);
+      if (r.status !== 200) expectErr(r, 409, "BEFORE_NOT_RUNNING", "stop と並行");
+      const leftoverAfter = readdirSync(tmpdir()).filter((n) => n.startsWith("uim-before-"));
+      expect(leftoverAfter, "uim-before-* の残骸なし").toEqual([]);
+      const wts = git(["worktree", "list", "--porcelain"], repo).split("\n").filter((l) => l.startsWith("worktree "));
+      expect(wts.length, "余分な worktree 登録なし").toBe(1);
+    } finally {
+      try {
+        await stopProject();
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(isolatedTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    }
   }, 60_000);
 });

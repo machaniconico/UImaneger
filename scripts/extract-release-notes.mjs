@@ -13,13 +13,66 @@ export function extractReleaseNotes(changelogMarkdown, tag) {
 
   const lines = changelogMarkdown.split(/\r?\n/);
   const versionHeading = /^## \[([^\]]+)\](?: - \d{4}-\d{2}-\d{2})?[ \t]*$/;
-  const heading = lines.findIndex((line) => versionHeading.exec(line)?.[1] === version);
-  if (heading === -1) return null;
+  const fenceLine = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+  const thematicBreak = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+  const listItem = /^ {0,3}(?:[-+*]|\d{1,9}[.)])( +|$)/;
+  const listIndents = [];
+  let start = -1;
+  let end = lines.length;
+  let fence = "";
+  for (const [index, line] of lines.entries()) {
+    if (!line.trim()) continue;
 
-  const start = heading + 1;
-  let end = lines.findIndex((line, index) => index >= start && line.startsWith("## "));
-  if (end === -1) {
-    end = lines.length;
+    let extraColumns = 0;
+    const expanded = line.replace(/\t/g, (_, offset) => {
+      const width = 4 - (offset + extraColumns) % 4;
+      extraColumns += width - 1;
+      return " ".repeat(width);
+    });
+    const indent = /^ */.exec(expanded)[0].length;
+    let contentIndent = listIndents.at(-1) ?? 0;
+    if (indent < contentIndent) {
+      // A dedent ends a list item's fence. Process this line in the outer container.
+      fence = "";
+      while (indent < contentIndent) {
+        listIndents.pop();
+        contentIndent = listIndents.at(-1) ?? 0;
+      }
+    }
+
+    let content = expanded.slice(contentIndent);
+    if (fence) {
+      const marker = fenceLine.exec(content);
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+        fence = "";
+      }
+      continue;
+    }
+
+    if (thematicBreak.test(content)) continue;
+    for (let item = listItem.exec(content); item; item = listItem.exec(content)) {
+      const padding = item[1].length;
+      const markerWidth = item[0].length - padding;
+      const itemIndent = markerWidth + (padding <= 4 && item[0].length < content.length ? padding : 1);
+      contentIndent += itemIndent;
+      listIndents.push(contentIndent);
+      content = content.slice(itemIndent);
+    }
+    const marker = fenceLine.exec(content);
+    if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+      fence = marker[1];
+      continue;
+    }
+    if (start === -1) {
+      if (versionHeading.exec(line)?.[1] === version) start = index + 1;
+    } else if (line.startsWith("## ")) {
+      end = index;
+      break;
+    }
+  }
+  if (start === -1) return null;
+
+  if (end === lines.length && !fence) {
     const linkReference = /^\[[^\]]+\]:[ \t]*\S/;
     while (end > start && (!lines[end - 1].trim() || linkReference.test(lines[end - 1]))) {
       end--;
