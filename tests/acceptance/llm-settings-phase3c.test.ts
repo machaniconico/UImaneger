@@ -26,6 +26,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2066,36 +2067,42 @@ describe("Phase 3-C 互換・境界", () => {
     });
   });
 
-  it("AC-3C-96: api.ts と resolver.ts が claude.ts から import する値は complete・streamComplete・hasKey・stripCodeFence・TruncatedError の範囲に収まる", () => {
+  it("AC-3C-96: server/routes と resolver.ts が claude.ts から import する値は complete・streamComplete・hasKey・stripCodeFence・TruncatedError の範囲に収まる", () => {
+    const ts = createRequire(import.meta.url)("typescript") as typeof import("typescript");
     const allowed = new Set(["complete", "streamComplete", "hasKey", "stripCodeFence", "TruncatedError"]);
-    const scan = (src: string): { names: string[]; nonNamed: boolean } => {
-      const names: string[] = [];
-      let nonNamed = false;
-      const re = /import\s+(type\s+)?([^;]*?)\s+from\s+["'][^"']*\/claude(?:\.[jt]s)?["']/g;
-      for (const m of src.matchAll(re)) {
-        if (m[1]) continue; // import type は実行時に消える
-        const clause = m[2].trim();
-        const brace = clause.match(/\{([\s\S]*)\}/);
-        if (clause.replace(/\{[\s\S]*\}/, "").replace(/,/g, "").trim()) nonNamed = true;
-        for (const raw of (brace?.[1] ?? "").split(",")) {
-          const t = raw.trim();
-          if (!t || /^type\s/.test(t)) continue;
-          names.push(t.split(/\s+as\s+/)[0].trim());
+    const find = (cands: string[]): string[] => cands.map((c) => join(ROOT, c)).filter((p) => existsSync(p));
+    const routesDir = join(ROOT, "server/routes");
+    const apiFiles = readdirSync(routesDir)
+      .filter(f => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+      .map(f => join(routesDir, f));
+    const resolverFiles = find(["server/lib/resolver.ts", "server/resolver.ts", "server/routes/resolver.ts"]);
+    expect(resolverFiles.length, "resolver.ts が見つからない").toBeGreaterThan(0);
+
+    const checkImports = (file: string) => {
+      const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
+      let count = 0;
+      for (const statement of source.statements) {
+        if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)
+          || !/\/claude(?:\.[jt]s)?$/.test(statement.moduleSpecifier.text)) continue;
+        const clause = statement.importClause;
+        if (clause?.isTypeOnly) continue;
+        const bindings = clause?.namedBindings;
+        expect(clause?.name, `${file}: default import`).toBeUndefined();
+        expect(bindings && ts.isNamedImports(bindings), `${file}: 名前付き import が必要`).toBe(true);
+        if (!bindings || !ts.isNamedImports(bindings)) continue;
+        for (const specifier of bindings.elements) {
+          if (specifier.isTypeOnly) continue;
+          const name = (specifier.propertyName ?? specifier.name).text;
+          expect(allowed.has(name), `${file}: claude.ts から ${name} を import している`).toBe(true);
+          count++;
         }
       }
-      return { names, nonNamed };
+      return count;
     };
-    const find = (cands: string[]): string[] => cands.map((c) => join(ROOT, c)).filter((p) => existsSync(p));
-    const apiFiles = find(["server/routes/api.ts"]);
-    const resolverFiles = find(["server/lib/resolver.ts", "server/resolver.ts", "server/routes/resolver.ts"]);
-    expect(apiFiles.length, "server/routes/api.ts が見つからない").toBe(1);
-    expect(resolverFiles.length, "resolver.ts が見つからない").toBeGreaterThan(0);
-    const apiScan = scan(readFileSync(apiFiles[0], "utf8"));
-    expect(apiScan.names.length, "api.ts が claude.ts から何も import していない(検出失敗)").toBeGreaterThan(0);
-    for (const f of [...apiFiles, ...resolverFiles]) {
-      const s = scan(readFileSync(f, "utf8"));
-      expect(s.nonNamed, `${f}: 名前空間 / default import`).toBe(false);
-      for (const n of s.names) expect(allowed.has(n), `${f}: claude.ts から ${n} を import している`).toBe(true);
+    const routeImportCount = apiFiles.reduce((total, file) => total + checkImports(file), 0);
+    expect(routeImportCount, "server/routes が claude.ts から何も import していない(検出失敗)").toBeGreaterThan(0);
+    for (const file of resolverFiles) {
+      if (!apiFiles.includes(file)) checkImports(file);
     }
   });
 

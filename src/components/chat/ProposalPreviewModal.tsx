@@ -9,6 +9,7 @@ export function ProposalPreviewModal({ proposalId, expectedRoot, onClose }: Prop
   const [attempt, setAttempt] = useState(0);
   const [url, setUrl] = useState("");
   const [error, setError] = useState("");
+  const [iframeLoaded, setIframeLoaded] = useState(false);
 
   useLayoutEffect(() => {
     const previous = document.activeElement;
@@ -22,6 +23,10 @@ export function ProposalPreviewModal({ proposalId, expectedRoot, onClose }: Prop
     };
   }, []);
 
+  useLayoutEffect(() => {
+    setIframeLoaded(false);
+  }, [url, attempt]);
+
   useEffect(() => {
     return () => {
       const id = startedProposal.current;
@@ -33,6 +38,8 @@ export function ProposalPreviewModal({ proposalId, expectedRoot, onClose }: Prop
 
   useEffect(() => {
     let disposed = false;
+    setUrl("");
+    setError("");
     // StrictMode の初回マウント検査ではサーバーを二重起動しない。
     queueMicrotask(async () => {
       if (disposed) return;
@@ -72,9 +79,19 @@ export function ProposalPreviewModal({ proposalId, expectedRoot, onClose }: Prop
           <p>{error}</p>
           <button type="button" className="rounded bg-neutral-800 px-4 py-2 hover:bg-neutral-700"
             onClick={() => { setError(""); setAttempt(n => n + 1); }}>再試行</button>
-        </div> : url ? (
-          <iframe className="min-h-0 w-full flex-1 bg-white" src={url} title="承認前ライブプレビュー" />
-        ) : <p role="status" className="m-auto">プレビューを起動しています…</p>}
+        </div> : (
+          <div className="relative flex min-h-0 flex-1">
+            {url && (
+              <iframe className={`w-full bg-white${iframeLoaded ? "" : " invisible"}`}
+                src={url} title="承認前ライブプレビュー" onLoad={() => setIframeLoaded(true)} />
+            )}
+            {!iframeLoaded && (
+              <div role="status" className="absolute inset-0 grid place-items-center bg-surface px-4 text-center text-accent-300">
+                {url ? "プレビューを読み込んでいます…" : "プレビューを起動しています…"}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </dialog>
   );

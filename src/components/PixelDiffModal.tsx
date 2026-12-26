@@ -64,8 +64,8 @@ function ImageInput({ side, streamConnected, onChange }: {
     <fieldset disabled={loading} className="min-w-0 space-y-2 rounded-md bg-raised p-3">
       <div className="font-medium">{side}</div>
       <label className="relative flex min-h-11 w-fit cursor-pointer items-center rounded-md border border-neutral-600 bg-surface px-3 text-xs font-medium text-accent-300 has-enabled:hover:border-neutral-400 has-enabled:active:bg-raised has-disabled:cursor-not-allowed has-disabled:opacity-50 focus-within:outline-2 focus-within:outline-accent-400">
-        <span>画像を選択</span>
-        <input type="file" accept={IMAGE_ACCEPT} aria-label={side + " 画像"} className="sr-only"
+        <span>{side} 画像を選択</span>
+        <input type="file" accept={IMAGE_ACCEPT} aria-label={side + " 画像を選択"} className="sr-only"
           onChange={e => {
             const file = e.currentTarget.files?.[0];
             e.currentTarget.value = "";

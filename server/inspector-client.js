@@ -19,6 +19,7 @@
   var currentEl = null;
   var rafPending = false;
   var resizeObs = null;
+  var mutationObs = null;
   var trustedParentOrigin = null;
   var readySent = false;
   var lastRoute = null;
@@ -668,17 +669,41 @@
     }
   }
 
-  // 選択中要素のサイズ変化を ResizeObserver で追従 (previewCss 注入等のレイアウト変化)
+  // 選択中要素のサイズ変化と DOM 更新 (HMR 等) に追従
   function observeCurrent(el) {
     if (resizeObs) {
       try { resizeObs.disconnect(); } catch (e) {}
       resizeObs = null;
     }
-    if (!el || typeof ResizeObserver === "undefined") return;
-    try {
-      resizeObs = new ResizeObserver(function () { scheduleOverlayFollow(); });
-      resizeObs.observe(el);
-    } catch (e) {}
+    if (mutationObs) {
+      mutationObs.disconnect();
+      mutationObs = null;
+    }
+    if (!el) return;
+    if (typeof ResizeObserver !== "undefined") {
+      try {
+        resizeObs = new ResizeObserver(function () { scheduleOverlayFollow(); });
+        resizeObs.observe(el);
+      } catch (e) {}
+    }
+    var documentRoot = document.documentElement || document.body;
+    if (typeof MutationObserver !== "undefined" && documentRoot) {
+      var opts = { childList: true, subtree: true, characterData: true, attributes: true };
+      mutationObs = new MutationObserver(function (mutations) {
+        for (var i = 0; i < mutations.length; i++) {
+          var target = mutations[i].target;
+          if (overlay && (target === overlay || overlay.contains(target))) continue;
+          scheduleOverlayFollow();
+          return;
+        }
+      });
+      mutationObs.observe(documentRoot, opts);
+      var root = el.getRootNode ? el.getRootNode() : null;
+      while (root && root.nodeType === 11 && root.host) {
+        mutationObs.observe(root, opts);
+        root = root.host.getRootNode ? root.host.getRootNode() : null;
+      }
+    }
   }
 
   function setCurrentEl(el) {
@@ -1059,7 +1084,7 @@
     });
   }
 
-  // スクロール/リサイズ時にオーバーレイが要素へ追従するよう再位置決め
+  // スクロール・リサイズ・DOM 更新時にオーバーレイを再位置決め
   function scheduleOverlayFollow() {
     if (rafPending) return;
     rafPending = true;
@@ -1067,7 +1092,7 @@
       rafPending = false;
       if (!enabled || !currentEl || !currentEl.isConnected) {
         hideOverlay();
-        observeCurrent(null);
+        setCurrentEl(null);
         return;
       }
       moveOverlay(currentEl);

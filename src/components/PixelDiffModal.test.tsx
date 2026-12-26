@@ -52,10 +52,14 @@ describe("PixelDiffModal", () => {
   it("画像の共通領域を比較し、感度と透明度を個別に反映する", async () => {
     const { putImageData, after, sources } = mockCanvas();
     render(<PixelDiffModal streamConnected={false} onClose={vi.fn()} />);
-    expect(screen.getAllByText("画像を選択")).toHaveLength(2);
+    expect(screen.getAllByText(/^(Before|After) 画像を選択$/)).toHaveLength(2);
     for (const side of ["Before", "After"]) {
       const file = new File([side], side + ".png", { type: "image/png" });
-      await userEvent.upload(screen.getByLabelText(side + " 画像"), file);
+      const label = side + " 画像を選択";
+      const input = screen.getByLabelText(label);
+      expect(input.closest("label")?.textContent).toBe(label);
+      expect(input.getAttribute("aria-label")).toBe(label);
+      await userEvent.upload(input, file);
       await screen.findByText(new RegExp(side + ".png"));
     }
     expect(sources).toEqual(["Before", "After"].map(s => "data:image/png;base64," + btoa(s)));
@@ -86,7 +90,7 @@ describe("PixelDiffModal", () => {
     const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
     render(<PixelDiffModal streamConnected={false} onClose={vi.fn()} />);
     const file = new File(["oversized"], "invalid.png", { type: "image/png" });
-    await userEvent.upload(screen.getByLabelText("After 画像"), file);
+    await userEvent.upload(screen.getByLabelText("After 画像を選択"), file);
     expect((await screen.findByRole("alert")).textContent).toBe(message);
     expect(createElement).not.toHaveBeenCalledWith("canvas");
     expect(getContext).not.toHaveBeenCalled();

@@ -30,8 +30,14 @@ afterEach(() => {
 it("loads the preview, ignores IME Escape and restores focus on Escape", async () => {
   const { start, stop, button } = setup();
   expect(screen.getByText(/一時複製.*同じユーザー権限/)).toBeTruthy();
-  expect(screen.getByRole("status")).toBeTruthy();
-  expect((await screen.findByTitle("承認前ライブプレビュー")).getAttribute("src")).toBe(result.previewUrl);
+  const status = screen.getByRole("status");
+  expect(status.textContent).toBe("プレビューを起動しています…");
+  const iframe = await screen.findByTitle("承認前ライブプレビュー");
+  expect(iframe.getAttribute("src")).toBe(result.previewUrl);
+  expect(screen.getByRole("status")).toBe(status);
+  expect(status.textContent).toBe("プレビューを読み込んでいます…");
+  fireEvent.load(iframe);
+  expect(screen.queryByRole("status")).toBeNull();
   expect(start).toHaveBeenCalledWith("p", "/project");
   const dialog = screen.getByRole("dialog");
   fireEvent.keyDown(dialog, { key: "Escape", isComposing: true });
@@ -47,10 +53,32 @@ it("retries after a failed start and stops only on close", async () => {
   start.mockRejectedValueOnce(new Error("起動失敗"));
   expect((await screen.findByRole("alert")).textContent).toContain("起動失敗");
   fireEvent.click(screen.getByText("再試行"));
-  await screen.findByTitle("承認前ライブプレビュー");
+  expect(screen.getByRole("status").textContent).toBe("プレビューを起動しています…");
+  const iframe = await screen.findByTitle("承認前ライブプレビュー");
+  expect(screen.getByRole("status").textContent).toBe("プレビューを読み込んでいます…");
+  fireEvent.load(iframe);
+  expect(screen.queryByRole("status")).toBeNull();
   expect(start).toHaveBeenCalledTimes(2);
   expect(stop).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("閉じる"));
+  expect(stop).toHaveBeenCalledExactlyOnceWith("p");
+});
+
+it("resets iframe loading when the preview URL changes and stops on unmount", async () => {
+  const nextUrl = "http://localhost:5281/";
+  vi.spyOn(api, "startProposalPreview").mockResolvedValueOnce(result)
+    .mockResolvedValueOnce({ ...result, previewUrl: nextUrl, port: 5281 });
+  const stop = vi.spyOn(api, "stopProposalPreview").mockResolvedValue({ ok: true, stopped: true });
+  const onClose = vi.fn();
+  const { rerender, unmount } = render(<ProposalPreviewModal proposalId="p" expectedRoot="/project" onClose={onClose} />);
+  fireEvent.load(await screen.findByTitle("承認前ライブプレビュー"));
+  expect(screen.queryByRole("status")).toBeNull();
+
+  rerender(<ProposalPreviewModal proposalId="p" expectedRoot="/new-project" onClose={onClose} />);
+  const iframe = await screen.findByTitle("承認前ライブプレビュー");
+  expect(iframe.getAttribute("src")).toBe(nextUrl);
+  expect(screen.getByRole("status").textContent).toBe("プレビューを読み込んでいます…");
+  unmount();
   expect(stop).toHaveBeenCalledExactlyOnceWith("p");
 });
 

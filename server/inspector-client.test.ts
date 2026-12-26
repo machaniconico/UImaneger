@@ -86,6 +86,7 @@ function loadInspector(referrer = "https://editor.example/projects/1"): {
     clearTimeout,
     ResizeObserver:
       typeof ResizeObserver === "undefined" ? undefined : ResizeObserver,
+    MutationObserver,
     requestAnimationFrame: (callback: (time: number) => void) =>
       setTimeout(() => callback(Date.now()), 0),
   });
@@ -495,6 +496,156 @@ describe("inspector-client helpers", () => {
     expect(dispatchKey(win, doc, "ArrowRight").defaultPrevented).toBe(false);
     expect(dispatchKey(win, doc, "Enter").defaultPrevented).toBe(false);
     expect(messages).toEqual([]);
+  });
+});
+
+describe("inspector overlay follows DOM mutations", () => {
+  async function flushOverlayFollow() {
+    await Promise.resolve();
+    vi.runOnlyPendingTimers();
+  }
+
+  it("repositions after a text change and hides when the selected node is replaced", async () => {
+    vi.useFakeTimers();
+    const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+    try {
+      const { doc, dispatchParentMessage: send } = loadInspector();
+      doc.body.innerHTML = `<button id="target">Target</button>`;
+      const target = doc.querySelector("button")!;
+      stubVisibleRect(target, 0);
+      send({ type: "uim:setEnabled", value: true }, PARENT_ORIGINS[0]);
+      vi.runOnlyPendingTimers();
+      const overlay = doc.documentElement.lastElementChild as HTMLElement;
+      expect(overlay.style.display).toBe("block");
+      expect(overlay.style.top).toBe("0px");
+      await flushOverlayFollow();
+
+      stubVisibleRect(target, 2);
+      (target.firstChild as Text).data = "Updated target";
+      await flushOverlayFollow();
+      expect(overlay.style.top).toBe("80px");
+
+      target.replaceWith(target.cloneNode(true));
+      await flushOverlayFollow();
+      expect(overlay.style.display).toBe("none");
+      expect(disconnect).toHaveBeenCalledOnce();
+    } finally {
+      disconnect.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["class", "style"])("repositions after a %s attribute change", async (attribute) => {
+    vi.useFakeTimers();
+    try {
+      const { doc, dispatchParentMessage: send } = loadInspector();
+      const target = doc.createElement("button");
+      doc.body.appendChild(target);
+      stubVisibleRect(target, 0);
+      send({ type: "uim:setEnabled", value: true }, PARENT_ORIGINS[0]);
+      vi.runOnlyPendingTimers();
+      const overlay = doc.documentElement.lastElementChild as HTMLElement;
+      expect(overlay.style.top).toBe("0px");
+      await flushOverlayFollow();
+
+      stubVisibleRect(target, 2);
+      if (attribute === "class") target.classList.add("shifted");
+      else target.style.marginTop = "80px";
+      await flushOverlayFollow();
+      expect(overlay.style.top).toBe("80px");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["button", "nested host"])("hides after replacing the %s in open Shadow DOM", async (node) => {
+    vi.useFakeTimers();
+    try {
+      const { doc, dispatchParentMessage: send } = loadInspector();
+      const host = doc.body.appendChild(doc.createElement("div"));
+      const outerRoot = host.attachShadow({ mode: "open" });
+      const nestedHost = outerRoot.appendChild(doc.createElement("div"));
+      const innerRoot = nestedHost.attachShadow({ mode: "open" });
+      const target = innerRoot.appendChild(doc.createElement("button"));
+      stubVisibleRect(target, 2);
+      send({ type: "uim:setEnabled", value: true }, PARENT_ORIGINS[0]);
+      target.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, composed: true }));
+      vi.runOnlyPendingTimers();
+      const overlay = doc.documentElement.lastElementChild as HTMLElement;
+      expect(overlay.style.display).toBe("block");
+      expect(overlay.style.top).toBe("80px");
+      await flushOverlayFollow();
+
+      const replaced = node === "button" ? target : nestedHost;
+      replaced.replaceWith(doc.createElement(replaced.localName));
+      await flushOverlayFollow();
+      expect(overlay.style.display).toBe("none");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hides when document.body is replaced", async () => {
+    vi.useFakeTimers();
+    try {
+      const { doc, dispatchParentMessage: send } = loadInspector();
+      const target = doc.body.appendChild(doc.createElement("button"));
+      stubVisibleRect(target, 0);
+      send({ type: "uim:setEnabled", value: true }, PARENT_ORIGINS[0]);
+      vi.runOnlyPendingTimers();
+      const overlay = doc.documentElement.lastElementChild as HTMLElement;
+      expect(overlay.style.display).toBe("block");
+      await flushOverlayFollow();
+
+      doc.body.replaceWith(doc.createElement("body"));
+      await flushOverlayFollow();
+      expect(overlay.style.display).toBe("none");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not schedule another overlay frame for changes to its own style", async () => {
+    vi.useFakeTimers();
+    try {
+      const { doc, dispatchParentMessage: send } = loadInspector();
+      const target = doc.body.appendChild(doc.createElement("button"));
+      stubVisibleRect(target, 0);
+      send({ type: "uim:setEnabled", value: true }, PARENT_ORIGINS[0]);
+      vi.runOnlyPendingTimers();
+      const overlay = doc.documentElement.lastElementChild as HTMLElement;
+      // The initial insertion targets documentElement and may schedule a follow-up frame.
+      await flushOverlayFollow();
+      await Promise.resolve();
+      expect(vi.getTimerCount()).toBe(0);
+
+      overlay.style.top = "80px";
+      await Promise.resolve();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("disconnects the mutation observer when inspection is disabled", () => {
+    vi.useFakeTimers();
+    const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+    try {
+      const { doc, dispatchParentMessage: send } = loadInspector();
+      doc.body.innerHTML = "<button>Target</button>";
+      stubVisibleRect(doc.querySelector("button")!, 0);
+      send({ type: "uim:setEnabled", value: true }, PARENT_ORIGINS[0]);
+      vi.runOnlyPendingTimers();
+      const overlay = doc.documentElement.lastElementChild as HTMLElement;
+      expect(overlay.style.display).toBe("block");
+
+      send({ type: "uim:setEnabled", value: false }, PARENT_ORIGINS[0]);
+      expect(overlay.style.display).toBe("none");
+      expect(disconnect).toHaveBeenCalledOnce();
+    } finally {
+      disconnect.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 
