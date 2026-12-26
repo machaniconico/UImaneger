@@ -1,6 +1,7 @@
 import { IdeLink } from "./IdeLink.tsx";
 import type { EditSelection } from "../lib/api.ts";
 import { diffRows, hunkHeader } from "../lib/diff-rows.ts";
+import { estimateUsageCostUsd, formatTokenCount, formatUsdCost } from "../lib/llm-cost.ts";
 import type { EditProposal } from "../lib/types.ts";
 import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
@@ -201,6 +202,8 @@ export const DiffView = memo(function DiffView({
       .catch(() => {});
   }
 
+  const cost = usage ? estimateUsageCostUsd(usage) : null;
+
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-neutral-700 bg-neutral-900 p-2.5 shadow-sm">
       <div className="flex items-center justify-between text-xs">
@@ -257,9 +260,10 @@ export const DiffView = memo(function DiffView({
       )}
       {usage && (
         <div className="flex flex-wrap gap-x-3 text-xs tabular-nums text-neutral-400">
-          {usage.inputTokens != null && <span>入力 {usage.inputTokens} トークン</span>}
-          {usage.outputTokens != null && <span>出力 {usage.outputTokens} トークン</span>}
-          <span>所要時間 {usage.durationMs / 1000} 秒</span>
+          {usage.inputTokens != null && <span>入力 {formatTokenCount(usage.inputTokens)} トークン</span>}
+          {usage.outputTokens != null && <span>出力 {formatTokenCount(usage.outputTokens)} トークン</span>}
+          <span>所要時間 {Number((usage.durationMs / 1000).toFixed(2))} 秒</span>
+          {cost !== null && <span title={`${usage.model} の参考見積もり`}>推定 {formatUsdCost(cost)}</span>}
         </div>
       )}
 

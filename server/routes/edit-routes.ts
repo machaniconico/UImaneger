@@ -14,6 +14,7 @@ import type { DomDescriptor, ResolveResult } from "../lib/types.ts";
 import {
   EditFileReadError,
   PROJECT_SWITCHED_ERROR,
+  WriteTargetRejectedError,
   decodeEditableUtf8,
   editFailure,
   editFileReadErrorMessage,
@@ -36,13 +37,14 @@ import {
   buildMultiFileProposal,
   buildProposalForFile,
   storeFileProposal,
+  takeAttachedUsage,
   type EditFlowHooks,
   type ProposalResult,
 } from "./edit-generation.ts";
 import { promptReference } from "./edit-prompts.ts";
 import { checkedFileTarget } from "./git-helpers.ts";
 import { checkExpectedRoot, parseExpectedRoot, portableRelative } from "./project-paths.ts";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -541,7 +543,10 @@ function finalizeProposalResult(
   if (!isCurrentProject(root, epoch)) {
     return {
       status: 409,
-      body: editFailure("PROJECT_CHANGED", PROJECT_SWITCHED_ERROR),
+      body: {
+        ...editFailure("PROJECT_CHANGED", PROJECT_SWITCHED_ERROR),
+        ...(result.usage ? { usage: result.usage } : {}),
+      },
     };
   }
   if (!result.ok && result.status === 413) {
@@ -596,6 +601,17 @@ async function runTargetFileFlow(
   return finalizeProposalResult(root, epoch, result);
 }
 
+function editServerError(c: Context, e: unknown) {
+  const usage = takeAttachedUsage(e);
+  if (!usage) return serverError(c, e);
+  if (e instanceof LlmProviderError) {
+    const status = ["NO_KEY", "INVALID_MODEL", "IMAGE_UNSUPPORTED"].includes(e.code) ? 400 : 502;
+    return c.json({ ...llmFailure(e), usage }, status);
+  }
+  if (e instanceof WriteTargetRejectedError) return c.json({ error: e.message, usage }, 403);
+  return c.json({ ...serverErrorPayload(c, e), usage }, 500);
+}
+
 export function registerEditRoutes(api: Hono<ApiAppEnv>): void {
   api.post("/edit", async (c) => {
     const entryRoot = getRoot();
@@ -619,7 +635,7 @@ export function registerEditRoutes(api: Hono<ApiAppEnv>): void {
       const result = await runEditFlow(request, { signal: c.req.raw.signal });
       return c.json(result.body, result.status);
     } catch (e) {
-      return serverError(c, e);
+      return editServerError(c, e);
     } finally {
       release?.();
     }
@@ -674,7 +690,13 @@ export function registerEditRoutes(api: Hono<ApiAppEnv>): void {
           ...(result.status === 200 ? result.body : { ok: false, ...result.body }),
         });
       } catch (e) {
-        send({ type: "result", ok: false, ...(e instanceof LlmProviderError ? llmFailure(e) : serverErrorPayload(c, e)) });
+        const usage = takeAttachedUsage(e);
+        send({
+          type: "result",
+          ok: false,
+          ...(e instanceof LlmProviderError ? llmFailure(e) : serverErrorPayload(c, e)),
+          ...(usage ? { usage } : {}),
+        });
       } finally {
         release();
       }
@@ -836,7 +858,7 @@ export function registerEditRoutes(api: Hono<ApiAppEnv>): void {
       }
       return c.json(result);
     } catch (e) {
-      return serverError(c, e);
+      return editServerError(c, e);
     } finally {
       release();
     }

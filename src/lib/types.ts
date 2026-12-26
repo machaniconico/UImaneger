@@ -136,6 +136,8 @@ export interface OutputValidationResult {
 }
 
 export interface GenerationUsage {
+  provider?: LlmProviderId;
+  model?: string;
   inputTokens?: number;
   outputTokens?: number;
   durationMs: number;

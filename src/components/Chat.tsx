@@ -8,6 +8,7 @@ import { EditMessageLog, type Generation, type Msg } from "./chat/EditMessageLog
 import { createPortal } from "react-dom";
 import { ReviewDock } from "./ReviewDock.tsx";
 import { recoveryCode, invalidatesProposal, type Recovery } from "../lib/edit-recovery.ts";
+import { estimateUsageCostUsd, formatTokenCount, formatUsdCost } from "../lib/llm-cost.ts";
 import type { LlmProviderId } from "../lib/types.ts";
 import { lazy, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { DeferredFeature } from "./DeferredFeature.tsx";
@@ -35,6 +36,15 @@ import type { AttachedImage } from "../lib/image-attach.ts";
 const ProposalPreviewModal = lazy(() =>
   import("./chat/ProposalPreviewModal.tsx").then(m => ({ default: m.ProposalPreviewModal }))
 );
+
+const emptySessionUsage = {
+  requests: 0,
+  inputTokens: 0,
+  outputTokens: 0,
+  estimatedCostUsd: 0,
+  pricedRequests: 0,
+  unpricedRequests: 0,
+};
 
 interface Props {
   draftRequest?: { instruction: string };
@@ -144,6 +154,11 @@ export function Chat({
     if (draftKey) writeDraft(draftKey, instruction);
   }, [draftKey, instruction]);
   const [msgs, setMsgs] = useState<Msg[]>([]);
+  const [sessionUsage, setSessionUsage] = useState(() => ({ ...emptySessionUsage, project: { root } }));
+  const usageProject = sessionUsage.project;
+  if (usageProject.root !== root) {
+    setSessionUsage({ ...emptySessionUsage, project: { root } });
+  }
   const [busy, setBusy] = useState(false);
   const [previewId, setPreviewId] = useState<string>();
   const previewOpener = useRef<HTMLElement | null>(null);
@@ -297,6 +312,23 @@ export function Chat({
     restoreImages?: AttachedImage[],
     candidateMode: "single" | "hybrid" | "multiple" = "single"
   ) {
+    if (res.usage) {
+      const cost = estimateUsageCostUsd(res.usage);
+      const { inputTokens = 0, outputTokens = 0 } = res.usage;
+      setSessionUsage(current => {
+        // A response may arrive after switching projects, including a switch away and back.
+        if (current.project !== usageProject) return current;
+        return {
+          project: current.project,
+          requests: current.requests + 1,
+          inputTokens: current.inputTokens + (Number.isFinite(inputTokens) && inputTokens >= 0 ? inputTokens : 0),
+          outputTokens: current.outputTokens + (Number.isFinite(outputTokens) && outputTokens >= 0 ? outputTokens : 0),
+          estimatedCostUsd: current.estimatedCostUsd + (cost ?? 0),
+          pricedRequests: current.pricedRequests + (cost !== null ? 1 : 0),
+          unpricedRequests: current.unpricedRequests + (cost === null ? 1 : 0),
+        };
+      });
+    }
     if (!res.ok) reportFailure(res);
     if (res.ok && res.proposalId && res.diff) {
       setProposal(res);
@@ -832,6 +864,26 @@ export function Chat({
           )}
         </div>
       </div>
+
+      {sessionUsage.requests > 0 && (
+        <div role="group" aria-label="セッション累計トークン使用量"
+          className="flex flex-wrap items-center gap-x-3 border-b border-neutral-800 px-3 py-0.5 text-xs tabular-nums text-neutral-400">
+          <span>累計</span>
+          <span>入力 {formatTokenCount(sessionUsage.inputTokens)} トークン</span>
+          <span>出力 {formatTokenCount(sessionUsage.outputTokens)} トークン</span>
+          {sessionUsage.pricedRequests > 0 && (
+            <span>
+              推定 {formatUsdCost(sessionUsage.estimatedCostUsd)}
+              {sessionUsage.unpricedRequests > 0 && "（一部未算出）"}
+            </span>
+          )}
+          <button type="button" title="セッション累計をリセット"
+            className="ml-auto min-h-6 cursor-pointer rounded px-1.5 hover:bg-neutral-800 hover:text-neutral-200 focus-visible:outline focus-visible:outline-neutral-300 active:bg-neutral-700"
+            onClick={() => setSessionUsage(current => ({ ...emptySessionUsage, project: current.project }))}>
+            リセット
+          </button>
+        </div>
+      )}
 
       {runtimeError && (
         <div role="status" className="flex flex-wrap items-center gap-1 border-b border-amber-900 bg-amber-950/50 px-3 py-2 text-xs text-warning">

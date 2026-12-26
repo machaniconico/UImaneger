@@ -38,6 +38,7 @@ import * as pathPolicy from "../lib/path-policy.ts";
 import * as state from "../lib/state.ts";
 import { openProject, stopProject } from "../lib/state.ts";
 import { env } from "../lib/env.ts";
+import { LlmProviderError } from "../lib/llm-provider.ts";
 import type { DomDescriptor } from "../lib/types.ts";
 
 const claudeMock = vi.hoisted(() => {
@@ -910,30 +911,39 @@ describe("edit proposal API", () => {
     it("rejects a single proposal exceeding storeMaxBytes with 413 and leaves no oversized entry", async () => {
       __limits.storeMaxBytes = 1024;
       const bigContent = variant(1) + "\n// " + "x".repeat(1500);
-      claudeMock.streamComplete.mockResolvedValueOnce(bigContent);
+      const counts = { durationMs: 12, inputTokens: 43, outputTokens: 21 };
+      const model = "claude-haiku-4-5";
+      const usage = { ...counts, provider: "anthropic", model };
+      claudeMock.streamComplete.mockImplementation(async (_, opts) => {
+        opts.onUsage(counts);
+        return bigContent;
+      });
       const { res, body } = await postJson<{ ok: boolean; error: string }>(
         "/api/edit",
         {
           descriptor: descriptorFor(filePath),
           instruction: "Big edit",
+          model,
         }
       );
       expect(res.status).toBe(413);
       expect(body.error).toMatch(/上限/);
+      expect(body).toMatchObject({ usage });
       expect(__stores.proposalStore.size).toBe(0);
 
       // /edit/candidate でも同様に 413 で拒否される
-      claudeMock.streamComplete.mockResolvedValueOnce(bigContent);
       const cand = await postJson<{ ok: boolean; error: string }>(
         "/api/edit/candidate",
         {
           file: filePath,
           line: 3,
           instruction: "Big edit",
+          model,
         }
       );
       expect(cand.res.status).toBe(413);
       expect(cand.body.error).toMatch(/上限/);
+      expect(cand.body).toMatchObject({ usage });
       expect(__stores.proposalStore.size).toBe(0);
     });
 
@@ -1319,21 +1329,27 @@ describe("edit proposal API", () => {
   it("does not store completed generations after an A-B-A project switch", async () => {
     const bothGenerationsStarted = deferred();
     const releaseGenerations = deferred();
+    const counts = { durationMs: 12, inputTokens: 43, outputTokens: 21 };
+    const model = "claude-haiku-4-5";
+    const usage = { ...counts, provider: "anthropic", model };
     let started = 0;
-    claudeMock.complete.mockImplementation(async () => {
+    claudeMock.complete.mockImplementation(async (_, opts) => {
       started++;
       if (started === 2) bothGenerationsStarted.resolve();
       await releaseGenerations.promise;
+      opts.onUsage(counts);
       return editedContent;
     });
 
     const jsonGeneration = postJson<{ error: string }>("/api/edit", {
       descriptor: descriptorFor(filePath),
       instruction: "Change the button label.",
+      model,
     });
     const streamGeneration = postSse("/api/edit/stream", {
       descriptor: descriptorFor(filePath),
       instruction: "Change the button label.",
+      model,
     });
     await bothGenerationsStarted.promise;
 
@@ -1355,10 +1371,12 @@ describe("edit proposal API", () => {
     expect(jsonResult.body.error).toBe(
       "プロジェクトが切り替わったため中断しました"
     );
+    expect(jsonResult.body).toMatchObject({ usage });
     expect(streamResult.events.at(-1)).toMatchObject({
       type: "result",
       ok: false,
       error: "プロジェクトが切り替わったため中断しました",
+      usage,
     });
     expect(__stores.proposalStore.size).toBe(0);
     rmSync(nextRoot, { recursive: true, force: true });
@@ -3650,13 +3668,15 @@ describe("expectedRoot guard and git commit serialization", () => {
 
 describe("edit quality metadata", () => {
   it("returns and stores validation and usage with resolution evidence", async () => {
-    const usage = { durationMs: 12, inputTokens: 43, outputTokens: 21 };
+    const counts = { durationMs: 12, inputTokens: 43, outputTokens: 21 };
+    const model = "claude-haiku-4-5";
+    const usage = { ...counts, provider: "anthropic", model };
     claudeMock.complete.mockImplementationOnce(async (_, opts) => {
-      opts.onUsage(usage);
+      opts.onUsage(counts);
       return editedContent + "\n// ... existing code";
     });
     const { body } = await postJson<ProposalBody>("/api/edit", {
-      descriptor: descriptorFor(filePath), instruction: "Edit",
+      descriptor: descriptorFor(filePath), instruction: "Edit", model,
     });
     const validation = { blocking: false, issues: [{ code: "OMISSION_COMMENT" }] };
     expect(body).toMatchObject({ ok: true, usage, validation,
@@ -3666,21 +3686,82 @@ describe("edit quality metadata", () => {
     expect(readFileSync(filePath, "utf8")).toBe(originalContent);
   });
 
+  it("merges usage from a failed patch and its full-file retry", async () => {
+    const padding = "// padding\n".repeat(200);
+    writeFileSync(filePath, padding + originalContent);
+    const model = "claude-haiku-4-5";
+    claudeMock.complete.mockImplementationOnce(async (_, opts) => {
+      opts.onUsage({ durationMs: 12, outputTokens: 21 });
+      return "Invalid patch";
+    }).mockImplementationOnce(async (_, opts) => {
+      opts.onUsage({ durationMs: 20, inputTokens: 43, outputTokens: 10, finishReason: "stop" });
+      return padding + editedContent;
+    });
+    const { body } = await postJson<ProposalBody>("/api/edit", {
+      targetFiles: ["src/App.tsx"], instruction: "Edit", model,
+    });
+    expect(body).toMatchObject({ ok: true, usage: {
+      provider: "anthropic", model, durationMs: 32, inputTokens: 43, outputTokens: 31, finishReason: "stop",
+    } });
+  });
+
+  it.each(["/api/edit", "/api/edit/stream", "/api/edit/candidate"])(
+    "preserves patch usage when the full-file retry is rate limited on %s",
+    async path => {
+      writeFileSync(filePath, "// padding\n".repeat(200) + originalContent);
+      const counts = { durationMs: 12, inputTokens: 43, outputTokens: 21 };
+      const model = "claude-haiku-4-5";
+      const failure = new LlmProviderError("anthropic", "RATE_LIMITED");
+      claudeMock.complete.mockImplementationOnce(async (_, opts) => {
+        opts.onUsage(counts);
+        return "Invalid patch";
+      }).mockRejectedValueOnce(failure);
+
+      const request = {
+        ...(path === "/api/edit/candidate" ? { file: filePath } : { targetFiles: ["src/App.tsx"] }),
+        instruction: "Edit",
+        model,
+      };
+      const expected = {
+        ok: false,
+        code: "LLM_RATE_LIMITED",
+        editCode: "RATE_LIMITED",
+        error: failure.message,
+        usage: { ...counts, provider: "anthropic", model },
+      };
+      if (path === "/api/edit/stream") {
+        const { res, events } = await postSse(path, request);
+        expect(res.status).toBe(200);
+        expect(events.at(-1)).toEqual({ type: "result", ...expected });
+      } else {
+        const { res, body } = await postJson(path, request);
+        expect(res.status).toBe(502);
+        expect(body).toEqual(expected);
+      }
+      expect(claudeMock.complete).toHaveBeenCalledTimes(2);
+    }
+  );
+
   it("merges validation for changed files and leaves both originals untouched", async () => {
     const css = join(root, "src/app.css");
     writeFileSync(css, "a {}");
-    claudeMock.complete.mockResolvedValueOnce([
-      '<<<UIM_FILE path="src/App.tsx">>>', editedContent, "// ...", "<<<END_UIM_FILE>>>",
-      '<<<UIM_FILE path="src/app.css">>>', "a {", "<<<END_UIM_FILE>>>",
-    ].join("\n"));
+    const counts = { durationMs: 20, inputTokens: 80, outputTokens: 30 };
+    const model = "claude-haiku-4-5";
+    claudeMock.complete.mockImplementationOnce(async (_, opts) => {
+      opts.onUsage(counts);
+      return [
+        '<<<UIM_FILE path="src/App.tsx">>>', editedContent, "// ...", "<<<END_UIM_FILE>>>",
+        '<<<UIM_FILE path="src/app.css">>>', "a {", "<<<END_UIM_FILE>>>",
+      ].join("\n");
+    });
     const { body } = await postJson<ProposalBody>("/api/edit", {
-      targetFiles: ["src/App.tsx", "src/app.css"], instruction: "Edit both",
+      targetFiles: ["src/App.tsx", "src/app.css"], instruction: "Edit both", model,
     });
     const validation = { ok: false, blocking: true, issues: [
       { code: "OMISSION_COMMENT", file: "src/App.tsx" },
       { code: "SYNTAX_ERROR", file: "src/app.css" },
     ] };
-    expect(body).toMatchObject({ validation });
+    expect(body).toMatchObject({ validation, usage: { ...counts, provider: "anthropic", model } });
     expect(__stores.proposalStore.get(body.proposalId)).toMatchObject({ validation });
     expect(readFileSync(filePath, "utf8")).toBe(originalContent);
     expect(readFileSync(css, "utf8")).toBe("a {}");

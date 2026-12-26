@@ -37,6 +37,15 @@ import { portableRelative } from "./project-paths.ts";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 
+const usageByError = new WeakMap<object, GenerationUsage>();
+
+export function takeAttachedUsage(error: unknown): GenerationUsage | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const usage = usageByError.get(error);
+  usageByError.delete(error);
+  return usage;
+}
+
 function restoreTrailingNewline(original: string, edited: string): string {
   if (!edited || !original.endsWith("\n") || edited.endsWith("\n")) {
     return edited;
@@ -198,11 +207,15 @@ export async function buildProposalForFile(
     }
   ), options, info => {
     const prior = usage;
-    usage = { ...info };
+    usage = { ...info, provider: options.provider, model: options.model };
     if (!prior) return;
     usage.durationMs += prior.durationMs;
-    if (prior.inputTokens !== undefined) usage.inputTokens = prior.inputTokens + (info.inputTokens ?? 0);
-    if (prior.outputTokens !== undefined) usage.outputTokens = prior.outputTokens + (info.outputTokens ?? 0);
+    if (typeof prior.inputTokens === "number") {
+      usage.inputTokens = prior.inputTokens + (typeof info.inputTokens === "number" ? info.inputTokens : 0);
+    }
+    if (typeof prior.outputTokens === "number") {
+      usage.outputTokens = prior.outputTokens + (typeof info.outputTokens === "number" ? info.outputTokens : 0);
+    }
   });
   let edited: string | undefined;
   try {
@@ -215,8 +228,13 @@ export async function buildProposalForFile(
         edited = undefined;
     }
     if (edited === undefined) {
-      if (options.projectEpoch !== undefined && !isCurrentProject(root, options.projectEpoch))
-        return { file, relFile, line, confidence, ...editFailure("PROJECT_CHANGED", PROJECT_SWITCHED_ERROR) };
+      if (options.projectEpoch !== undefined && !isCurrentProject(root, options.projectEpoch)) {
+        return {
+          file, relFile, line, confidence,
+          ...editFailure("PROJECT_CHANGED", PROJECT_SWITCHED_ERROR),
+          ...(usage ? { usage } : {}),
+        };
+      }
       sentContext.patchMode = false;
       options.signal?.throwIfAborted();
       const raw = await generate(false);
@@ -238,6 +256,7 @@ export async function buildProposalForFile(
           "ファイルが大きすぎて完全な編集を生成できませんでした。ファイルを分割するか対象箇所を絞ってください。",
       };
     }
+    if (usage && typeof e === "object" && e !== null) usageByError.set(e, usage);
     throw e;
   }
 
@@ -268,6 +287,7 @@ export async function buildProposalForFile(
       line,
       confidence,
       ...editFailure("PROJECT_CHANGED", PROJECT_SWITCHED_ERROR),
+      ...(usage ? { usage } : {}),
     };
   }
   const target = { file, realFile, relFile, originalBytes, original, proposed: edited, hadBom: decoded.hadBom };
@@ -361,7 +381,9 @@ export async function buildMultiFileProposal(
   );
   let raw: string;
   try {
-    raw = await generateEdit(prompt, options, info => { usage = info; });
+    raw = await generateEdit(prompt, options, info => {
+      usage = { ...info, provider: options.provider, model: options.model };
+    });
   } catch (e) {
     if (e instanceof TruncatedError) {
       return fail(
@@ -465,7 +487,7 @@ export function storeFileProposal(
   if (nonEvictableBytesForProposal() + proposalBytes(entry) > __limits.storeMaxBytes) {
     return {
       ok: false, status: 413, file: first.file, relFile: first.relFile, confidence, line,
-      ...(multi ? { usage } : {}),
+      ...(usage ? { usage } : {}),
       error: multi
         ? "生成された提案のサイズがストア上限を超えているため保存できませんでした。対象ファイルを減らすか変更範囲を絞ってください。"
         : "生成された提案のサイズがストア上限を超えているため保存できませんでした。対象ファイルを小さくするか変更範囲を絞ってください。",

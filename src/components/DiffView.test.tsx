@@ -26,6 +26,28 @@ describe("DiffView", () => {
     vi.clearAllMocks();
   });
 
+  it("shows a model-specific estimate with grouped tokens and rounded seconds", () => {
+    render(<DiffView readOnly diff={SAMPLE_DIFF}
+      usage={{ model: "claude-haiku-4-5", inputTokens: 12_345, outputTokens: 200, durationMs: 1234 }} />);
+    expect(screen.getByText("入力 12,345 トークン")).toBeTruthy();
+    expect(screen.getByText("出力 200 トークン")).toBeTruthy();
+    expect(screen.getByText("所要時間 1.23 秒")).toBeTruthy();
+    expect(screen.getByText("推定 $0.013").title).toBe("claude-haiku-4-5 の参考見積もり");
+  });
+
+  it("shows a less-than estimate for tiny costs", () => {
+    render(<DiffView readOnly diff={SAMPLE_DIFF}
+      usage={{ model: "gpt-4o-mini", inputTokens: 1, durationMs: 15 }} />);
+    expect(screen.getByText("推定 <$0.0001")).toBeTruthy();
+  });
+
+  it("keeps token usage visible for an unknown model without displaying a cost", () => {
+    render(<DiffView readOnly diff={SAMPLE_DIFF}
+      usage={{ model: "custom-model", inputTokens: 123, durationMs: 1200 }} />);
+    expect(screen.getByText("入力 123 トークン")).toBeTruthy();
+    expect(screen.queryByText(/推定/)).toBeNull();
+  });
+
   it("追加行(+)と削除行(-)が区別して描画される", () => {
     const { container } = render(
       <DiffView diff={SAMPLE_DIFF} onApply={() => {}} onReject={() => {}} />
