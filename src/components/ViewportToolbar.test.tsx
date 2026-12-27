@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { api, type EmulatorList } from "../lib/api.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -187,5 +188,66 @@ describe("端末シミュレーター", () => {
     rerender({ comparison: { mode: "multi", ready: true, reason: "", value: 50, onMode: vi.fn(), onValue: vi.fn() } });
     expect(screen.queryByText("端末枠")).toBeNull();
     expect(screen.queryByLabelText("プレビュー倍率")).toBeNull();
+  });
+});
+
+describe("ネイティブ接続", () => {
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+  const udid = "12345678-1234-1234-1234-123456789abc";
+  const inventory: EmulatorList = {
+    android: { adbAvailable: true, emulatorAvailable: true, avds: ["Pixel_9"], devices: [
+      { serial: "emulator-5554", isEmulator: true, state: "device" },
+      { serial: "USB123", isEmulator: false, state: "device" },
+    ] },
+    ios: { available: true, devices: [{ udid, name: "iPhone", state: "Shutdown", runtime: "iOS", isAvailable: true }] },
+  };
+
+  async function open(kind: string, data = inventory) {
+    const user = userEvent.setup();
+    const list = vi.spyOn(api, "listEmulators").mockResolvedValue(data);
+    const onConnectStream = vi.fn();
+    setup({ onConnectStream });
+    await user.click(screen.getByText("ネイティブ接続"));
+    expect(list).not.toHaveBeenCalled();
+    await user.selectOptions(screen.getByLabelText("ネイティブアダプタ種別"), kind);
+    return { user, list, onConnectStream };
+  }
+
+  it("AVD を起動し、実機を停止対象から除外して端末を選択する", async () => {
+    const start = vi.spyOn(api, "startAndroidEmulator").mockResolvedValue({ ok: true });
+    const stop = vi.spyOn(api, "stopAndroidEmulator").mockResolvedValue({ ok: true });
+    const { user, list, onConnectStream } = await open("android");
+    await user.click(await screen.findByText("起動"));
+    expect(start).toHaveBeenCalledWith("Pixel_9");
+    await user.click(screen.getByText("停止"));
+    expect(stop).toHaveBeenCalledWith("emulator-5554");
+    await user.click(screen.getByText("再検出"));
+    expect(list).toHaveBeenCalledTimes(4);
+    await user.click(screen.getByText(/USB123/));
+    expect(screen.getByLabelText("デバイスシリアル")).toHaveProperty("value", "USB123");
+    await user.click(screen.getByText("接続"));
+    expect(onConnectStream).toHaveBeenCalledWith({ kind: "android", serial: "USB123" });
+  });
+
+  it("iOS Simulator の起動・停止・UDID 選択に対応する", async () => {
+    const boot = vi.spyOn(api, "bootIosSimulator").mockResolvedValue({ ok: true });
+    const shutdown = vi.spyOn(api, "shutdownIosSimulator").mockResolvedValue({ ok: true });
+    const { user, list, onConnectStream } = await open("ios");
+    list.mockResolvedValue({ ...inventory, ios: { available: true, devices: [{ ...inventory.ios.devices[0], state: "Booted" }] } });
+    await user.click(await screen.findByText("起動"));
+    expect(boot).toHaveBeenCalledWith(udid);
+    await user.click(await screen.findByText("停止"));
+    expect(shutdown).toHaveBeenCalledWith(udid);
+    screen.getByRole("button", { name: /iPhone/, pressed: false }).focus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByLabelText("UDID")).toHaveProperty("value", udid);
+    await user.click(screen.getByText("接続"));
+    expect(onConnectStream).toHaveBeenCalledWith({ kind: "ios", udid });
+  });
+
+  it("非対応環境の理由を表示する", async () => {
+    await open("ios", { ...inventory, ios: { available: false, devices: [], reason: "macOS + Xcode が必要です。" } });
+    expect(await screen.findByText(/Xcode/)).toBeTruthy();
+    expect(screen.queryByText("起動")).toBeNull();
   });
 });

@@ -23,7 +23,7 @@ export interface StreamFrame {
   capturedAt: number;
 }
 
-export type StreamAdapterKind = "cdp" | "flutter" | "android";
+export type StreamAdapterKind = "cdp" | "flutter" | "android" | "ios";
 
 export interface CdpEmulationOptions {
   width: number;
@@ -41,9 +41,15 @@ export type StreamInputAction =
   | { type: "key"; key: "back" | "home" | "recents" | "enter" }
   | { type: "text"; text: string };
 
+export interface StreamCapabilities {
+  emulation?: boolean;
+  input?: boolean;
+  keys?: readonly Extract<StreamInputAction, { type: "key" }>["key"][];
+}
+
 export interface StreamStatus {
   emulation?: CdpEmulationOptions | null;
-  capabilities?: { emulation?: boolean; input?: boolean };
+  capabilities?: StreamCapabilities;
   connected: boolean;
   kind?: StreamAdapterKind;
   label?: string;

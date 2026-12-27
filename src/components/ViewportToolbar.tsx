@@ -12,7 +12,7 @@ import type { CompareMode } from "../lib/comparison.ts";
 import type { TargetPlatform } from "../lib/types.ts";
 import { normalizePreviewPath } from "../lib/preview-path.ts";
 
-import type { StreamStatus } from "../lib/api.ts";
+import { api, getErrorMessage, type EmulatorList, type StreamConnectParams, type StreamStatus } from "../lib/api.ts";
 
 export type StreamTargetInfo = StreamStatus;
 
@@ -33,11 +33,7 @@ interface Props {
   onChange: (next: ViewportState) => void;
   platform?: TargetPlatform;
   streamStatus?: StreamTargetInfo;
-  onConnectStream?: (params: {
-    kind: "cdp" | "flutter" | "android";
-    endpoint?: string;
-    serial?: string;
-  }) => Promise<void>;
+  onConnectStream?: (params: StreamConnectParams) => Promise<void>;
   onDisconnectStream?: () => Promise<void>;
   /** プレビューの現在のパス */
   path?: string;
@@ -85,8 +81,9 @@ export function ViewportToolbar({
   const stacked = comparison?.mode === "wipe" || comparison?.mode === "opacity";
   const badge = platform ? PLATFORM_BADGE[platform] : null;
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [kind, setKind] = useState<"cdp" | "flutter" | "android">("cdp");
+  const [kind, setKind] = useState<StreamConnectParams["kind"]>("cdp");
   const [endpoint, setEndpoint] = useState("http://127.0.0.1:9222");
+  const [udid, setUdid] = useState("");
   const [serial, setSerial] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState("");
@@ -124,6 +121,7 @@ export function ViewportToolbar({
       await onConnectStream(
         kind === "android"
           ? { kind, serial: serial.trim() || undefined }
+          : kind === "ios" ? { kind, udid: udid.trim() || undefined }
           : { kind, endpoint: endpoint.trim() }
       );
       setDrawerOpen(false);
@@ -249,6 +247,7 @@ export function ViewportToolbar({
             ) : (
               <button
                 type="button"
+                aria-expanded={drawerOpen}
                 onClick={() => setDrawerOpen((v) => !v)}
                 className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-xs text-neutral-300 hover:bg-raised hover:text-white"
               >
@@ -342,26 +341,31 @@ export function ViewportToolbar({
             aria-label="ネイティブアダプタ種別"
             value={kind}
             onChange={(e) => {
-              const next = e.target.value as "cdp" | "flutter" | "android";
+              const next = e.target.value as StreamConnectParams["kind"];
+              setConnectError("");
               setKind(next);
               if (next === "cdp") setEndpoint("http://127.0.0.1:9222");
               if (next === "flutter") setEndpoint("http://127.0.0.1:54321/");
             }}
-            className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-[11px] text-neutral-200"
+            className={control}
           >
             <option value="cdp">Electron / Browser (CDP)</option>
             <option value="flutter">Flutter VM Service</option>
             <option value="android">Android (ADB)</option>
+            <option value="ios">iOS Simulator (macOS)</option>
           </select>
 
-          {kind === "android" ? (
-            <input
-              type="text"
-              value={serial}
-              onChange={(e) => setSerial(e.target.value)}
-              placeholder="デバイスシリアル (空欄で自動)"
-              className="min-w-[180px] flex-1 rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-[11px] text-neutral-200"
-            />
+          {kind === "android" || kind === "ios" ? (
+            <label className="flex min-w-0 flex-1 basis-60 items-center gap-2 text-xs">
+              {kind === "ios" ? "UDID" : "デバイスシリアル"}
+              <input
+                type="text"
+                value={kind === "ios" ? udid : serial}
+                onChange={e => (kind === "ios" ? setUdid : setSerial)(e.target.value)}
+                placeholder="空欄で自動選択"
+                className="min-w-0 flex-1 rounded-md border border-neutral-500 bg-neutral-900 px-2 text-neutral-100"
+              />
+            </label>
           ) : (
             <input
               type="text"
@@ -379,12 +383,16 @@ export function ViewportToolbar({
           <button
             type="submit"
             disabled={connecting}
-            className="rounded-md bg-accent-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-accent-500 disabled:opacity-50"
+            className="rounded-md bg-accent-300 px-2.5 py-0.5 text-xs font-medium text-neutral-950 hover:bg-white disabled:opacity-50"
           >
             {connecting ? "接続中..." : "接続"}
           </button>
           {connectError && (
-            <span className="w-full text-[11px] text-red-400">{connectError}</span>
+            <span role="alert" className="w-full text-xs text-red-300">{connectError}</span>
+          )}
+          {(kind === "android" || kind === "ios") && (
+            <EmulatorPicker key={kind} kind={kind} connecting={connecting}
+              selected={kind === "ios" ? udid : serial} select={kind === "ios" ? setUdid : setSerial} />
           )}
         </form>
       )}
@@ -446,5 +454,100 @@ function CompareControls({ mode, reason, selecting, ready, value, onMode, onValu
       )}
       <span id="comparison-hint" aria-live="polite" className="text-neutral-400">{hint}</span>
     </div>
+  );
+}
+
+function EmulatorPicker({ kind, selected, select, connecting }: {
+  kind: "android" | "ios";
+  selected: string;
+  select: (id: string) => void;
+  connecting: boolean;
+}) {
+  const [list, setList] = useState<EmulatorList>();
+  const [revision, setRevision] = useState(0);
+  const [pending, setPending] = useState("端末を検出中…");
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    setPending("端末を検出中…");
+    setError("");
+    api.listEmulators().then(result => {
+      if (active) setList(result);
+    }).catch(e => {
+      if (active) setError(getErrorMessage(e));
+    }).finally(() => {
+      if (active) setPending("");
+    });
+    return () => { active = false; };
+  }, [revision]);
+
+  function action(label: string, target: string, run: () => Promise<unknown>) {
+    return (
+      <button type="button" className={`${control} shrink-0`} aria-label={`${target} を${label}`}
+        onClick={async () => {
+          setError("");
+          setMessage("");
+          setPending(`${target} を${label}中…`);
+          try {
+            await run();
+            setMessage(`${target} に${label}を要求しました。状態が変わらない場合は再検出してください。`);
+            setRevision(n => n + 1);
+          } catch (e) {
+            setPending("");
+            setError(getErrorMessage(e));
+          }
+        }}>
+        {label}
+      </button>
+    );
+  }
+
+  const android = kind === "android" ? list?.android : undefined;
+  const ios = kind === "ios" ? list?.ios : undefined;
+  const reason = android?.reason || ios?.reason;
+  return (
+    <fieldset disabled={!!pending || connecting} aria-busy={!!pending}
+      className="w-full min-w-0 space-y-2 text-xs [&_button:disabled]:cursor-wait [&_button:focus-visible]:ring-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <span>{kind === "android" ? "Android 端末と仮想デバイス (AVD)" : "iOS シミュレータ"}</span>
+        <button type="button" className={control} onClick={() => { setMessage(""); setRevision(n => n + 1); }}>再検出</button>
+        <span role="status" className="break-all">{pending || message}</span>
+      </div>
+      {error && <p role="alert" className="text-red-300">{error}</p>}
+      {reason && <p>{reason}</p>}
+      <ul className="max-h-[25vh] space-y-2 overflow-auto p-1 [&_li]:flex [&_li]:items-center [&_li]:gap-2">
+        {android?.devices.map(({ serial, model, state, isEmulator }) => (
+          <li key={serial}>
+            <button type="button" className={`${control} min-w-0 break-all text-left`}
+              aria-pressed={selected === serial} onClick={() => select(serial)}>
+              {model} {serial} ({state})
+            </button>
+            {isEmulator && action("停止", serial, () => api.stopAndroidEmulator(serial))}
+          </li>
+        ))}
+        {android?.avds.map(avd => (
+          <li key={`avd:${avd}`}>
+            <span className="break-all">AVD · {avd}</span>
+            {action("起動", avd, () => api.startAndroidEmulator(avd))}
+          </li>
+        ))}
+        {ios?.devices.map(({ udid, name, state, runtime, isAvailable }) => (
+          <li key={udid}>
+            <button type="button" className={`${control} min-w-0 break-all text-left`}
+              aria-pressed={selected === udid} onClick={() => select(udid)}>
+              {name} · {runtime.split(".").pop()} ({state}) · {udid}
+            </button>
+            {isAvailable && (state === "Booted"
+              ? action("停止", name, () => api.shutdownIosSimulator(udid))
+              : action("起動", name, () => api.bootIosSimulator(udid)))}
+          </li>
+        ))}
+      </ul>
+      {android && !android.devices.length && !android.avds.length && !reason &&
+        <p>端末を接続するか、Android Studio で AVD を作成してください。</p>}
+      {ios?.available && !ios.devices.length && <p>Xcode でシミュレータを作成してください。</p>}
+    </fieldset>
   );
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, getErrorMessage, type CdpEmulationOptions, type StreamStatus } from "../lib/api.ts";
+import { api, getErrorMessage, type CdpEmulationOptions, type StreamStatus, type StreamInputAction } from "../lib/api.ts";
 import type { DomDescriptor } from "../lib/types.ts";
 import { VIEWPORT_PRESETS, resolveViewportDimensions } from "../lib/viewport.ts";
 
@@ -20,6 +20,7 @@ interface FrameData {
   capturedAt: number;
 }
 
+const keyLabels = { back: "戻る", home: "ホーム", recents: "アプリ切替", enter: "決定" };
 const devices = VIEWPORT_PRESETS.filter(p => p.deviceClass);
 const control = "min-h-9 rounded-md border border-neutral-500 bg-neutral-900 px-2 text-neutral-100 pointer-coarse:min-h-11";
 
@@ -91,6 +92,7 @@ export function StreamPreview({ label, selectMode, onSelect, onDisconnect, strea
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [busy, setBusy] = useState(false);
   const [frameError, setFrameError] = useState("");
+  const [text, setText] = useState("");
   const [interact, setInteract] = useState(false);
   const capabilities = streamStatus?.connected ? streamStatus.capabilities : undefined;
   const canInteract = capabilities?.input && !selectMode;
@@ -149,13 +151,17 @@ export function StreamPreview({ label, selectMode, onSelect, onDisconnect, strea
     });
   }
 
-  function activate(x: number, y: number) {
+  function send(action: StreamInputAction) {
     void run(async () => {
-      if (operating) {
-        await api.streamInput({ type: "tap", x, y });
-        await refresh();
-        return;
-      }
+      await api.streamInput(action);
+      if (action.type === "text") setText("");
+      await refresh();
+    });
+  }
+
+  function activate(x: number, y: number) {
+    if (operating) return send({ type: "tap", x, y });
+    void run(async () => {
       const { descriptor } = await api.streamHitTest(x, y);
       if (descriptor) onSelect(descriptor);
       else setError(`(${x}, ${y}) に選択可能な UI 要素が見つかりませんでした`);
@@ -202,7 +208,7 @@ export function StreamPreview({ label, selectMode, onSelect, onDisconnect, strea
         </div>
       </div>
 
-      {(capabilities?.emulation || canInteract) && (
+      {(capabilities?.emulation || canInteract || !!capabilities?.keys?.length) && (
         <fieldset disabled={busy} aria-busy={busy}
           className="flex max-h-[45%] min-w-0 shrink-0 flex-wrap items-center gap-2 overflow-auto border-b border-neutral-700 bg-neutral-900 px-3 py-2 text-xs disabled:opacity-70">
           {capabilities?.emulation && (
@@ -218,6 +224,25 @@ export function StreamPreview({ label, selectMode, onSelect, onDisconnect, strea
                 </button>
               ))}
             </div>
+          )}
+          {!!capabilities?.keys?.length && (
+            <form aria-label="端末操作" className="flex min-w-0 flex-wrap items-center gap-2 [&_button:hover]:bg-neutral-700"
+              onSubmit={e => {
+                e.preventDefault();
+                if (text) send({ type: "text", text });
+              }}>
+              {capabilities.keys.map(key => (
+                <button key={key} className={control} type="button" onClick={() => send({ type: "key", key })}>
+                  {keyLabels[key]}
+                </button>
+              ))}
+              <label className="flex min-w-0 items-center gap-2">
+                テキスト
+                <input className={`${control} min-w-0 w-40`} value={text} maxLength={200}
+                  placeholder="半角・最大200文字" onChange={e => setText(e.target.value)} />
+              </label>
+              <button className={`${control} disabled:opacity-50`} type="submit" disabled={!text}>送信</button>
+            </form>
           )}
         </fieldset>
       )}

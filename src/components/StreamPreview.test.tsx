@@ -200,3 +200,26 @@ describe("StreamPreview", () => {
     expect(screen.getByRole("alert").textContent).toContain("適用できません");
   });
 });
+
+it("sends Android hardware keys and text from the keyboard, refreshing on success and retaining failed input", async () => {
+  const { user, input, frame, update } = setup({
+    connected: true, kind: "android", capabilities: { input: true, keys: ["back", "home", "recents", "enter"] },
+  });
+  await user.click(screen.getByLabelText("自動更新"));
+  for (const [name, key] of [["戻る", "back"], ["ホーム", "home"], ["アプリ切替", "recents"], ["決定", "enter"]]) {
+    screen.getByRole("button", { name }).focus();
+    await user.keyboard("{Enter}");
+    expect(input).toHaveBeenLastCalledWith({ type: "key", key });
+  }
+  const text = screen.getByRole("textbox", { name: "テキスト" });
+  input.mockRejectedValueOnce(new Error("送信できません"));
+  await user.type(text, "Hello world{Enter}");
+  expect(screen.getByRole("alert").textContent).toContain("送信できません");
+  expect(text).toHaveProperty("value", "Hello world");
+  await user.click(screen.getByRole("button", { name: "送信" }));
+  expect(input).toHaveBeenLastCalledWith({ type: "text", text: "Hello world" });
+  expect(text).toHaveProperty("value", "");
+  expect(frame).toHaveBeenCalledTimes(6);
+  update({ streamStatus: { connected: true, kind: "ios", capabilities: { input: false } } });
+  expect(screen.queryByText("ホーム")).toBeNull();
+});

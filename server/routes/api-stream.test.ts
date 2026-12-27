@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as ios from "../lib/adapters/ios-adapter.ts";
+import * as android from "../lib/adapters/android-adapter.ts";
 import { createApp } from "../app.ts";
 import { CdpPreviewAdapter } from "../lib/adapters/cdp-adapter.ts";
 import { connectStreamAdapter, disconnectStreamAdapter } from "../lib/stream-session.ts";
@@ -132,6 +134,48 @@ describe("stream emulation and input routes", () => {
       const error = (await res.json() as { error: string }).error;
       expect(error).toBeTruthy();
       expect(error).not.toContain("接続されていません");
+    }
+  });
+});
+
+describe("native preview routes", () => {
+  const app = createApp({ useLogger: false });
+  const post = (path: string, body: unknown) => app.request(`/api/preview/${path}`, {
+    headers: HEADERS, method: "POST", body: JSON.stringify(body),
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("connects iOS with read-only capabilities and rejects malformed targets", async () => {
+    const connect = vi.spyOn(ios.IosSimulatorAdapter.prototype, "connect").mockResolvedValue();
+    for (const body of [{ kind: "ios", udid: "-j" }, { kind: "ios", udid: 1 }, { kind: "android", serial: "-d" }]) {
+      expect((await post("stream/connect", body)).status).toBe(400);
+    }
+    expect(connect).not.toHaveBeenCalled();
+    const res = await post("stream/connect", { kind: "ios", udid: "booted" });
+    expect(await res.json()).toMatchObject({ ok: true, status: {
+      kind: "ios", connected: true, capabilities: { input: false, emulation: false },
+    } });
+  });
+
+  it("returns both inventories even if tools are unavailable", async () => {
+    const inventory = {
+      android: { adbAvailable: true, emulatorAvailable: false, devices: [], avds: [] },
+      ios: { available: false, devices: [], reason: "macOS" },
+    };
+    vi.spyOn(android, "listAndroidEmulators").mockResolvedValue(inventory.android);
+    vi.spyOn(ios, "listIosSimulators").mockResolvedValue(inventory.ios);
+    const res = await app.request("/api/preview/emulators", { headers: HEADERS });
+    expect(await res.json()).toEqual(inventory);
+  });
+
+  it.each([
+    ["android/start", "avd", "-list-avds"], ["android/stop", "serial", "USB123"],
+    ["ios/boot", "udid", "booted"], ["ios/shutdown", "udid", "-j"],
+  ])("validates %s before invoking SDK tools", async (path, field, invalid) => {
+    for (const body of [{}, { [field]: 123 }, { [field]: invalid }, { [field]: "ok", extra: true }]) {
+      const res = await post(`emulators/${path}`, body);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: expect.any(String) });
     }
   });
 });

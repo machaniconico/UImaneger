@@ -1,3 +1,6 @@
+import type { listAndroidEmulators } from "../../server/lib/adapters/android-adapter.ts";
+import type { listIosSimulators } from "../../server/lib/adapters/ios-adapter.ts";
+
 import type { CdpEmulationOptions, StreamInputAction, StreamStatus } from "../../server/lib/preview-adapter.ts";
 export type { CdpEmulationOptions, StreamInputAction, StreamStatus };
 import type {
@@ -14,8 +17,21 @@ import type {
   ImageAttachment,
   ProjectInfo,
   SubApp,
+  StreamAdapterKind,
 } from "./types.ts";
 import { SERVER_UNREACHABLE_MESSAGE, isNetworkError } from "./network.ts";
+
+export interface EmulatorList {
+  android: Awaited<ReturnType<typeof listAndroidEmulators>>;
+  ios: Awaited<ReturnType<typeof listIosSimulators>>;
+}
+
+export interface StreamConnectParams {
+  kind: StreamAdapterKind;
+  endpoint?: string;
+  serial?: string;
+  udid?: string;
+}
 
 /** ステータス取得のタイムアウト(超えたら接続不可として扱う) */
 export const STATUS_TIMEOUT_MS = 10_000;
@@ -603,15 +619,20 @@ export const api = {
   deleteCheckpoint: (id: string, expectedRoot?: string) =>
     post<{ ok: true }>(`/api/edit/checkpoints/${encodeURIComponent(id)}`, { expectedRoot }, {}, "DELETE"),
   editHistory: () => get<{ history: HistoryEntry[] }>("/api/edit/history"),
+  listEmulators: () => get<EmulatorList>("/api/preview/emulators"),
+  startAndroidEmulator: (avd: string) =>
+    post<{ ok: true }>("/api/preview/emulators/android/start", { avd }),
+  stopAndroidEmulator: (serial: string) =>
+    post<{ ok: true }>("/api/preview/emulators/android/stop", { serial }),
+  bootIosSimulator: (udid: string) =>
+    post<{ ok: true }>("/api/preview/emulators/ios/boot", { udid }),
+  shutdownIosSimulator: (udid: string) =>
+    post<{ ok: true }>("/api/preview/emulators/ios/shutdown", { udid }),
   streamStatus: () =>
     get<StreamStatus>(
       "/api/preview/stream/status"
     ),
-  streamConnect: (params: {
-    kind: "cdp" | "flutter" | "android";
-    endpoint?: string;
-    serial?: string;
-  }) =>
+  streamConnect: (params: StreamConnectParams) =>
     post<{
       ok: boolean;
       status?: StreamStatus;

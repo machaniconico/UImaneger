@@ -1,3 +1,4 @@
+export type { StreamAdapterKind, StreamCapabilities } from "../../server/lib/preview-adapter.ts";
 export type { QuickEditOperation } from "../../server/lib/edit/quick-edit.ts";
 
 export type TargetPlatform = "web" | "desktop" | "mobile";

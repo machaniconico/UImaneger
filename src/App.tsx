@@ -10,7 +10,7 @@ import { CommandPalette } from "./components/CommandPalette.tsx";
 import { DeferredFeature } from "./components/DeferredFeature.tsx";
 import { imageDataUrl, type AttachedImage } from "./lib/image-attach.ts";
 import type { DomDescriptor, InspectorRuntimeError, ProjectInfo } from "./lib/types.ts";
-import { api, getErrorMessage, type StatusResp } from "./lib/api.ts";
+import { api, getErrorMessage, type StatusResp, type StreamConnectParams } from "./lib/api.ts";
 import { pruneInstructionDrafts } from "./lib/draft.ts";
 import { SERVER_UNREACHABLE_MESSAGE, isNetworkError } from "./lib/network.ts";
 import {
@@ -440,11 +440,7 @@ export function App() {
     );
   }
 
-  async function handleConnectStream(params: {
-    kind: "cdp" | "flutter" | "android";
-    endpoint?: string;
-    serial?: string;
-  }) {
+  async function handleConnectStream(params: StreamConnectParams) {
     const res = await api.streamConnect(params);
     if (!res.ok || !res.status?.connected) {
       throw new Error(res.error || "ネイティブプレビューに接続できませんでした");

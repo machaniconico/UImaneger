@@ -1,4 +1,5 @@
-import { AndroidAdbAdapter } from "../lib/adapters/android-adapter.ts";
+import { IosSimulatorAdapter, listIosSimulators, bootIosSimulator, shutdownIosSimulator } from "../lib/adapters/ios-adapter.ts";
+import { AndroidAdbAdapter, listAndroidEmulators, startAndroidEmulator, stopAndroidEmulator } from "../lib/adapters/android-adapter.ts";
 import type { StreamInputAction } from "../lib/preview-adapter.ts";
 import { CdpPreviewAdapter, validateCdpEmulationOptions } from "../lib/adapters/cdp-adapter.ts";
 import { FlutterVmServiceAdapter } from "../lib/adapters/flutter-adapter.ts";
@@ -57,9 +58,31 @@ function validateInput(body: Record<string, unknown>): asserts body is Record<st
 }
 
 export function registerPreviewStreamRoutes(api: Hono<ApiAppEnv>): void {
-  // =========================================================================
-  // ストリーム型プレビュー API (CDP / Flutter VM Service / Android ADB)
-  // =========================================================================
+  api.get("/preview/emulators", async c => {
+    const [android, ios] = await Promise.all([listAndroidEmulators(), listIosSimulators()]);
+    return c.json({ android, ios });
+  });
+
+  for (const [path, field, run] of [
+    ["android/start", "avd", startAndroidEmulator],
+    ["android/stop", "serial", stopAndroidEmulator],
+    ["ios/boot", "udid", bootIosSimulator],
+    ["ios/shutdown", "udid", shutdownIosSimulator],
+  ] as const) {
+    api.post(`/preview/emulators/${path}`, async c => {
+      const body = await readJsonBody(c);
+      if (body instanceof Response) return body;
+      const target = body[field];
+      if (Object.keys(body).length !== 1 || typeof target !== "string" || !target) {
+        return c.json({ error: `${field} のみを空でない文字列で指定してください。` }, 400);
+      }
+      try {
+        return c.json(await run(target));
+      } catch (error) {
+        return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
+      }
+    });
+  }
 
   api.get("/preview/stream/status", (c) => {
     return c.json(getStreamStatus());
@@ -70,6 +93,7 @@ export function registerPreviewStreamRoutes(api: Hono<ApiAppEnv>): void {
       kind?: unknown;
       endpoint?: unknown;
       serial?: unknown;
+      udid?: unknown;
     }>(c);
     if (body instanceof Response) return body;
 
@@ -92,12 +116,19 @@ export function registerPreviewStreamRoutes(api: Hono<ApiAppEnv>): void {
         return c.json({ ok: true, status });
       }
       if (kind === "android") {
-        const serial = typeof body.serial === "string" ? body.serial.trim() : undefined;
+        const { serial } = body;
+        if (serial !== undefined && typeof serial !== "string") throw new Error("シリアルは文字列で指定してください。");
         const status = await connectStreamAdapter(new AndroidAdbAdapter({ serial }));
         return c.json({ ok: true, status });
       }
+      if (kind === "ios") {
+        const { udid } = body;
+        if (udid !== undefined && typeof udid !== "string") throw new Error("UDID は文字列で指定してください。");
+        const status = await connectStreamAdapter(new IosSimulatorAdapter({ udid }));
+        return c.json({ ok: true, status });
+      }
       return c.json(
-        { error: "未対応のアダプタ種別です。cdp / flutter / android のいずれかを指定してください。" },
+        { error: "未対応のアダプタ種別です。cdp / flutter / android / ios のいずれかを指定してください。" },
         400
       );
     } catch (e) {

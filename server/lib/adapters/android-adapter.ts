@@ -1,23 +1,14 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { defaultNativeExec, type NativeExecutor } from "./native-exec.ts";
+export type { NativeExecResult as AdbExecResult, NativeExecutor as AdbExecutor } from "./native-exec.ts";
 import { buildChildEnv } from "../child-env.ts";
 import {
   readPngDimensions,
+  type StreamInputAction,
   type StreamFrame,
   type StreamPreviewAdapter,
 } from "../preview-adapter.ts";
 import type { UiDescriptor } from "../types.ts";
-
-const pExecFile = promisify(execFile);
-
-export interface AdbExecResult {
-  stdout: Buffer;
-}
-
-export type AdbExecutor = (
-  binary: string,
-  args: string[]
-) => Promise<AdbExecResult>;
 
 export interface AndroidAdapterOptions {
   /** 対象デバイスシリアル (省略時は接続中の単一デバイス) */
@@ -25,7 +16,26 @@ export interface AndroidAdapterOptions {
   /** adb バイナリパス (省略時は adb → adb.exe を試行) */
   adbBinary?: string;
   /** テスト用 DI */
-  exec?: AdbExecutor;
+  exec?: NativeExecutor;
+}
+
+function isMissingExecutable(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR" ||
+    (code === undefined && /\b(?:ENOENT|ENOTDIR)\b/.test(error.message));
+}
+
+async function execWithExeFallback(exec: NativeExecutor, binary: string, args: string[]) {
+  try {
+    return { stdout: (await exec(binary, args)).stdout, binary };
+  } catch (error) {
+    if ((binary !== "adb" && binary !== "emulator") || !isMissingExecutable(error)) {
+      throw error;
+    }
+    const exe = `${binary}.exe`;
+    return { stdout: (await exec(exe, args)).stdout, binary: exe };
+  }
 }
 
 export interface UiAutomatorNode {
@@ -36,7 +46,7 @@ export interface UiAutomatorNode {
   bounds: { x1: number; y1: number; x2: number; y2: number };
 }
 
-const SERIAL_RE = /^[A-Za-z0-9.:_-]{1,128}$/;
+const SERIAL_RE = /^(?!-)[A-Za-z0-9.:_-]{1,128}$/;
 
 export function validateAdbSerial(serial?: string): string | undefined {
   if (!serial) return undefined;
@@ -140,35 +150,22 @@ export function uiAutomatorNodeToDescriptor(node: UiAutomatorNode): UiDescriptor
   };
 }
 
-async function defaultAdbExec(
-  binary: string,
-  args: string[]
-): Promise<AdbExecResult> {
-  const { stdout } = await pExecFile(binary, args, {
-    encoding: "buffer",
-    maxBuffer: 25 * 1024 * 1024,
-    timeout: 10_000,
-    env: buildChildEnv(),
-    windowsHide: true,
-  });
-  return { stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout) };
-}
-
 /**
  * Android エミュレータ / 実機に接続する ADB + UIAutomator アダプタ。
  * Jetpack Compose / Android XML / React Native / Flutter 問わず画面取得と要素特定ができる。
  */
 export class AndroidAdbAdapter implements StreamPreviewAdapter {
   readonly kind = "android" as const;
+  readonly capabilities = { input: true, keys: ["back", "home", "recents", "enter"] as const };
   readonly label: string;
   private readonly serial?: string;
   private binary: string;
-  private readonly exec: AdbExecutor;
+  private readonly exec: NativeExecutor;
 
   constructor(options: AndroidAdapterOptions = {}) {
     this.serial = validateAdbSerial(options.serial);
     this.binary = options.adbBinary ?? "adb";
-    this.exec = options.exec ?? defaultAdbExec;
+    this.exec = options.exec ?? defaultNativeExec;
     this.label = this.serial ? `Android (${this.serial})` : "Android (ADB)";
   }
 
@@ -179,34 +176,17 @@ export class AndroidAdbAdapter implements StreamPreviewAdapter {
   async connect(): Promise<void> {
     let out: Buffer;
     try {
-      ({ stdout: out } = await this.exec(this.binary, ["devices"]));
-    } catch (firstErr) {
-      // WSL 環境向けに adb.exe をフォールバック試行
-      if (this.binary === "adb") {
-        try {
-          ({ stdout: out } = await this.exec("adb.exe", ["devices"]));
-          this.binary = "adb.exe";
-        } catch {
-          throw new Error(
-            `adb コマンドが見つかりません (PATH に adb または adb.exe が必要です): ${String(
-              (firstErr as Error)?.message ?? firstErr
-            )}`
-          );
-        }
-      } else {
-        throw firstErr;
+      ({ stdout: out, binary: this.binary } = await execWithExeFallback(this.exec, this.binary, ["devices"]));
+    } catch (error) {
+      if (this.binary === "adb" && isMissingExecutable(error)) {
+        throw new Error("adb コマンドが見つかりません (PATH に adb または adb.exe が必要です)。", { cause: error });
       }
+      throw error;
     }
 
-    const lines = out
-      .toString("utf8")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith("List of devices"));
-    const online = lines
-      .map((l) => l.split(/\s+/))
-      .filter((parts) => parts[1] === "device")
-      .map((parts) => parts[0]);
+    const online = parseAdbDevicesLong(out.toString())
+      .filter(device => device.state === "device")
+      .map(device => device.serial);
 
     if (online.length === 0) {
       throw new Error(
@@ -249,7 +229,127 @@ export class AndroidAdbAdapter implements StreamPreviewAdapter {
     return hit ? uiAutomatorNodeToDescriptor(hit) : null;
   }
 
+  async sendInput(action: StreamInputAction): Promise<void> {
+    const args = androidInputArgs(action);
+    await this.exec(this.binary, this.adbArgs(["shell", "input", ...args]));
+  }
+
   async disconnect(): Promise<void> {
     // ADB はステートレスコマンド実行のため特段の切断処理は不要
   }
+}
+
+const keyCodes = { back: "4", home: "3", recents: "187", enter: "66" };
+
+function coordinate(value: number): string {
+  if (!Number.isFinite(value) || value < 0) throw new Error("座標は 0 以上の有限数値で指定してください。");
+  return String(Math.round(value));
+}
+
+export function androidInputArgs(action: StreamInputAction): string[] {
+  switch (action.type) {
+    case "tap":
+      return ["tap", coordinate(action.x), coordinate(action.y)];
+    case "swipe": {
+      const { x1, y1, x2, y2, durationMs = 300 } = action;
+      if (!Number.isFinite(durationMs) || durationMs < 50 || durationMs > 5000) {
+        throw new Error("スワイプ時間は 50〜5000 ミリ秒で指定してください。");
+      }
+      return ["swipe", ...[x1, y1, x2, y2, durationMs].map(coordinate)];
+    }
+    case "key":
+      if (typeof action.key !== "string" || !Object.hasOwn(keyCodes, action.key)) {
+        throw new Error("未対応の Android キーです。");
+      }
+      return ["keyevent", keyCodes[action.key]];
+    case "text":
+      // adb shell は端末側で引数を再解釈するため、安全な ASCII 文字だけを通す。
+      if (typeof action.text !== "string" || !/^[A-Za-z0-9 %+,./:=@^_-]{1,200}$/.test(action.text) || /%s/.test(action.text)) {
+        throw new Error("Android への入力は半角英数字・空白・一部の記号で 1〜200 文字にしてください。シェル特殊文字、改行、%s は使えません。");
+      }
+      return ["text", action.text.replaceAll(" ", "%s")];
+    default:
+      throw new Error("未対応の Android 操作です。");
+  }
+}
+
+const AVD_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const EMULATOR_SERIAL = /^emulator-\d+$/;
+
+export function validateAvdName(name: string): string {
+  if (typeof name !== "string" || !AVD_NAME.test(name)) {
+    throw new Error("AVD 名は半角英数字で始まる英数字・ピリオド・ハイフン・下線で 128 文字以内にしてください。");
+  }
+  return name;
+}
+
+export function parseAdbDevicesLong(output: string) {
+  const devices = [];
+  for (const line of output.split(/\r?\n/)) {
+    const [serial, state, ...fields] = line.trim().split(/\s+/);
+    if (!state || line.trim().startsWith("List of devices") || !SERIAL_RE.test(serial)) continue;
+    const model = fields.find(field => field.startsWith("model:"))?.slice(6);
+    devices.push({ serial, state, ...(model && { model }), isEmulator: EMULATOR_SERIAL.test(serial) });
+  }
+  return devices;
+}
+
+export async function listAndroidEmulators({ exec = defaultNativeExec }: { exec?: NativeExecutor } = {}) {
+  const [adb, emulator] = await Promise.allSettled([
+    execWithExeFallback(exec, "adb", ["devices", "-l"]),
+    execWithExeFallback(exec, "emulator", ["-list-avds"]),
+  ]);
+  const adbAvailable = adb.status === "fulfilled";
+  const emulatorAvailable = emulator.status === "fulfilled";
+  const missing = [!adbAvailable && "adb", !emulatorAvailable && "emulator"].filter(Boolean);
+  return {
+    adbAvailable, emulatorAvailable,
+    devices: adbAvailable ? parseAdbDevicesLong(adb.value.stdout.toString()) : [],
+    avds: emulatorAvailable ? emulator.value.stdout.toString().split(/\r?\n/).filter(name => AVD_NAME.test(name)) : [],
+    ...(missing.length > 0 && { reason: `${missing.join(" / ")} を実行できません。Android SDK のインストールと PATH を確認してください。` }),
+  };
+}
+
+type EmulatorSpawn = (file: string, args: string[], options: SpawnOptions) => Pick<ChildProcess, "once" | "unref">;
+
+export async function startAndroidEmulator(avd: string, options: { spawn?: EmulatorSpawn } = {}) {
+  validateAvdName(avd);
+  const spawnEmulator: EmulatorSpawn = options.spawn ?? spawn;
+  const spawnOptions: SpawnOptions = {
+    detached: true, stdio: "ignore", env: buildChildEnv(), windowsHide: true,
+  };
+  const launch = async (binary: string) => {
+    const child = spawnEmulator(binary, ["-avd", avd], spawnOptions);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, 150);
+      child.once("error", error => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.once("exit", code => {
+        clearTimeout(timer);
+        if (code === 0) resolve();
+        else reject(new Error(`Android エミュレータが起動直後に終了しました (コード ${code})。`));
+      });
+    });
+    return child;
+  };
+  try {
+    const child = await launch("emulator").catch(error => {
+      if (!isMissingExecutable(error)) throw error;
+      return launch("emulator.exe");
+    });
+    child.unref();
+  } catch (error) {
+    throw new Error(`Android エミュレータを起動できません: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+  return { ok: true, avd };
+}
+
+export async function stopAndroidEmulator(serial: string, { exec = defaultNativeExec }: { exec?: NativeExecutor } = {}) {
+  if (!validateAdbSerial(serial) || !EMULATOR_SERIAL.test(serial)) {
+    throw new Error("停止できるのは emulator-数字 形式の Android エミュレータのみです。");
+  }
+  await execWithExeFallback(exec, "adb", ["-s", serial, "emu", "kill"]);
+  return { ok: true, serial };
 }

@@ -1,3 +1,4 @@
+export type { StreamAdapterKind, StreamCapabilities } from "./preview-adapter.ts";
 import type { ComputedStyleSnapshot, ElementAncestor } from "../../src/lib/types.ts";
 
 export type TargetPlatform = "web" | "desktop" | "mobile";
