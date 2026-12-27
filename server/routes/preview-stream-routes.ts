@@ -1,5 +1,6 @@
 import { AndroidAdbAdapter } from "../lib/adapters/android-adapter.ts";
-import { CdpPreviewAdapter } from "../lib/adapters/cdp-adapter.ts";
+import type { StreamInputAction } from "../lib/preview-adapter.ts";
+import { CdpPreviewAdapter, validateCdpEmulationOptions } from "../lib/adapters/cdp-adapter.ts";
 import { FlutterVmServiceAdapter } from "../lib/adapters/flutter-adapter.ts";
 import {
   captureStreamFrame,
@@ -7,9 +8,53 @@ import {
   disconnectStreamAdapter,
   getStreamStatus,
   hitTestStream,
+  sendStreamInput,
+  setStreamEmulation,
 } from "../lib/stream-session.ts";
 import { readJsonBody, type ApiAppEnv } from "./api-shared.ts";
 import type { Hono } from "hono";
+
+function validateInput(body: Record<string, unknown>): asserts body is Record<string, unknown> & StreamInputAction {
+  function checkFields(...fields: string[]) {
+    if (Object.keys(body).some(key => key !== "type" && !fields.includes(key))) {
+      throw new Error("画面操作に不要な項目が含まれています。");
+    }
+  }
+  function checkCoordinates(...values: unknown[]) {
+    if (values.some(v => typeof v !== "number" || !Number.isFinite(v) || v < 0)) {
+      throw new Error("座標は 0 以上の有限数値で指定してください。");
+    }
+  }
+  switch (body.type) {
+    case "tap":
+      checkFields("x", "y");
+      checkCoordinates(body.x, body.y);
+      break;
+    case "swipe": {
+      checkFields("x1", "y1", "x2", "y2", "durationMs");
+      checkCoordinates(body.x1, body.y1, body.x2, body.y2);
+      const ms = body.durationMs;
+      if (ms !== undefined && (typeof ms !== "number" || !Number.isFinite(ms) || ms < 50 || ms > 5000)) {
+        throw new Error("スワイプ時間は 50〜5000 ミリ秒で指定してください。");
+      }
+      break;
+    }
+    case "key":
+      checkFields("key");
+      if (typeof body.key !== "string" || !["back", "home", "recents", "enter"].includes(body.key)) {
+        throw new Error("キーは back、home、recents、enter のいずれかを指定してください。");
+      }
+      break;
+    case "text":
+      checkFields("text");
+      if (typeof body.text !== "string" || !body.text.length || body.text.length > 500) {
+        throw new Error("入力テキストは 1〜500 文字で指定してください。");
+      }
+      break;
+    default:
+      throw new Error("画面操作の種類が不正です。");
+  }
+}
 
 export function registerPreviewStreamRoutes(api: Hono<ApiAppEnv>): void {
   // =========================================================================
@@ -77,6 +122,31 @@ export function registerPreviewStreamRoutes(api: Hono<ApiAppEnv>): void {
         { error: e instanceof Error ? e.message : String(e) },
         400
       );
+    }
+  });
+
+  api.post("/preview/stream/emulate", async (c) => {
+    const body = await readJsonBody(c);
+    if (body instanceof Response) return body;
+    try {
+      const options = body.reset === true && Object.keys(body).length === 1 ? null : body;
+      if (options) validateCdpEmulationOptions(options);
+      const status = await setStreamEmulation(options);
+      return c.json({ ok: true, status });
+    } catch (e) {
+      return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
+    }
+  });
+
+  api.post("/preview/stream/input", async (c) => {
+    const body = await readJsonBody(c);
+    if (body instanceof Response) return body;
+    try {
+      validateInput(body);
+      await sendStreamInput(body);
+      return c.json({ ok: true });
+    } catch (e) {
+      return c.json({ error: e instanceof Error ? e.message : String(e) }, 400);
     }
   });
 

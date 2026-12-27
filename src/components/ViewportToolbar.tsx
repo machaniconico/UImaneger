@@ -12,11 +12,9 @@ import type { CompareMode } from "../lib/comparison.ts";
 import type { TargetPlatform } from "../lib/types.ts";
 import { normalizePreviewPath } from "../lib/preview-path.ts";
 
-export interface StreamTargetInfo {
-  connected: boolean;
-  kind?: "cdp" | "flutter" | "android";
-  label?: string;
-}
+import type { StreamStatus } from "../lib/api.ts";
+
+export type StreamTargetInfo = StreamStatus;
 
 interface ComparisonControls {
   mode: CompareMode;

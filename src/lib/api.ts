@@ -1,3 +1,5 @@
+import type { CdpEmulationOptions, StreamInputAction, StreamStatus } from "../../server/lib/preview-adapter.ts";
+export type { CdpEmulationOptions, StreamInputAction, StreamStatus };
 import type {
   LlmProviderId, LlmSettingsView, LlmSettingsPatch, VerifyInput, VerifyResult,
   Candidate,
@@ -602,7 +604,7 @@ export const api = {
     post<{ ok: true }>(`/api/edit/checkpoints/${encodeURIComponent(id)}`, { expectedRoot }, {}, "DELETE"),
   editHistory: () => get<{ history: HistoryEntry[] }>("/api/edit/history"),
   streamStatus: () =>
-    get<{ connected: boolean; kind?: "cdp" | "flutter" | "android"; label?: string }>(
+    get<StreamStatus>(
       "/api/preview/stream/status"
     ),
   streamConnect: (params: {
@@ -612,9 +614,13 @@ export const api = {
   }) =>
     post<{
       ok: boolean;
-      status?: { connected: boolean; kind?: "cdp" | "flutter" | "android"; label?: string };
+      status?: StreamStatus;
       error?: string;
     }>("/api/preview/stream/connect", params),
+  streamEmulate: (options: CdpEmulationOptions | { reset: true }) =>
+    post<{ ok: true; status: StreamStatus }>("/api/preview/stream/emulate", options),
+  streamInput: (action: StreamInputAction) =>
+    post<{ ok: true }>("/api/preview/stream/input", action),
   streamDisconnect: () =>
     post<{ ok: boolean }>("/api/preview/stream/disconnect", {}),
   streamFrame: () =>

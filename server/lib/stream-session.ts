@@ -1,4 +1,6 @@
 import type {
+  CdpEmulationOptions,
+  StreamInputAction,
   StreamFrame,
   StreamPreviewAdapter,
   StreamStatus,
@@ -23,6 +25,8 @@ export function getStreamStatus(): StreamStatus {
     connected: true,
     kind: activeAdapter.kind,
     label: activeAdapter.label,
+    emulation: activeAdapter.getEmulation?.() ?? null,
+    capabilities: activeAdapter.capabilities,
   };
 }
 
@@ -50,21 +54,34 @@ export function disconnectStreamAdapter(): Promise<void> {
   });
 }
 
-export async function captureStreamFrame(): Promise<StreamFrame> {
-  const adapter = activeAdapter;
-  if (!adapter) {
-    throw new Error("ストリームプレビューが接続されていません。");
-  }
-  return adapter.captureFrame();
+function connectedAdapter(): StreamPreviewAdapter {
+  if (!activeAdapter) throw new Error("ストリームプレビューが接続されていません。");
+  return activeAdapter;
 }
 
-export async function hitTestStream(
-  x: number,
-  y: number
-): Promise<UiDescriptor | null> {
-  const adapter = activeAdapter;
-  if (!adapter) {
-    throw new Error("ストリームプレビューが接続されていません。");
-  }
-  return adapter.hitTest(x, y);
+export function setStreamEmulation(options: CdpEmulationOptions | null): Promise<StreamStatus> {
+  return withStreamLock(async () => {
+    const adapter = connectedAdapter();
+    if (adapter.kind !== "cdp" || !adapter.setEmulation) {
+      throw new Error("モバイルエミュレーションは CDP 接続でのみ利用できます。");
+    }
+    await adapter.setEmulation(options);
+    return getStreamStatus();
+  });
+}
+
+export function sendStreamInput(action: StreamInputAction): Promise<void> {
+  return withStreamLock(async () => {
+    const adapter = connectedAdapter();
+    if (!adapter.sendInput) throw new Error("この接続先は画面操作に対応していません。");
+    await adapter.sendInput(action);
+  });
+}
+
+export function captureStreamFrame(): Promise<StreamFrame> {
+  return withStreamLock(() => connectedAdapter().captureFrame());
+}
+
+export function hitTestStream(x: number, y: number): Promise<UiDescriptor | null> {
+  return withStreamLock(() => connectedAdapter().hitTest(x, y));
 }

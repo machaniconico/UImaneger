@@ -25,7 +25,25 @@ export interface StreamFrame {
 
 export type StreamAdapterKind = "cdp" | "flutter" | "android";
 
+export interface CdpEmulationOptions {
+  width: number;
+  height: number;
+  deviceScaleFactor: number;
+  mobile: boolean;
+  hasTouch?: boolean;
+  userAgent?: string;
+  colorScheme?: "light" | "dark";
+}
+
+export type StreamInputAction =
+  | { type: "tap"; x: number; y: number }
+  | { type: "swipe"; x1: number; y1: number; x2: number; y2: number; durationMs?: number }
+  | { type: "key"; key: "back" | "home" | "recents" | "enter" }
+  | { type: "text"; text: string };
+
 export interface StreamStatus {
+  emulation?: CdpEmulationOptions | null;
+  capabilities?: { emulation?: boolean; input?: boolean };
   connected: boolean;
   kind?: StreamAdapterKind;
   label?: string;
@@ -46,6 +64,10 @@ export interface PreviewAdapter {
 export interface StreamPreviewAdapter {
   readonly kind: StreamAdapterKind;
   readonly label: string;
+  readonly capabilities?: StreamStatus["capabilities"];
+  setEmulation?(options: CdpEmulationOptions | null): Promise<void>;
+  getEmulation?(): CdpEmulationOptions | null;
+  sendInput?(action: StreamInputAction): Promise<void>;
   connect(): Promise<void>;
   captureFrame(): Promise<StreamFrame>;
   hitTest(x: number, y: number): Promise<UiDescriptor | null>;

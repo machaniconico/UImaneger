@@ -703,6 +703,8 @@ export function App() {
           <div className="min-h-0 flex-1">
             <DeferredFeature>
               <StreamPreview
+                streamStatus={streamStatus}
+                onStatusChange={setStreamStatus}
                 label={streamStatus.label ?? streamStatus.kind ?? "native"}
                 selectMode={selectMode}
                 onSelect={(d) => onSelect(d, null)}
