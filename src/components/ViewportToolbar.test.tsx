@@ -134,3 +134,58 @@ describe("比較表示", () => {
     expect(screen.queryByLabelText("比較表示")).toBeNull();
   });
 });
+
+describe("端末シミュレーター", () => {
+  afterEach(cleanup);
+
+  it.each(["wipe", "opacity"] as const)("%s では端末操作を隠し、左右並列に戻すと設定を表示する", mode => {
+    const value = { ...DEFAULT_VIEWPORT, preset: "iphone-16", deviceFrame: true, showKeyboard: true, touchCursor: true, zoom: 75 } as const;
+    const comparison = { mode, ready: true, reason: "", value: 50, onMode: vi.fn(), onValue: vi.fn() };
+    const { rerender } = setup({ value, comparison });
+    const toggles = ["端末枠", "キーボード", "タッチ"];
+
+    for (const name of toggles) expect(screen.queryByRole("button", { name })).toBeNull();
+    expect(screen.queryByLabelText("プレビュー倍率")).toBeNull();
+    expect(screen.getByTitle("縦横を回転")).toBeTruthy();
+
+    rerender({ comparison: { ...comparison, mode: "side-by-side" } });
+    for (const name of toggles) expect(screen.getByRole("button", { name, pressed: true })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "キーボード" }).id).toBe("uim-viewport-keyboard");
+    expect(screen.getByLabelText("プレビュー倍率")).toHaveProperty("value", "75");
+  });
+
+  it("端末を分類し、キーボードで表示を切り替える", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const value = { ...DEFAULT_VIEWPORT, preset: "iphone-16" } as const;
+    const { rerender } = setup({ onChange });
+    const preset = screen.getByLabelText("ビューポートサイズ");
+    expect([...preset.querySelectorAll("optgroup")].map(g => g.label))
+      .toEqual(["自動", "スマホ端末", "タブレット・PC"]);
+    expect(screen.queryByLabelText("プレビュー倍率")).toBeNull();
+    await user.selectOptions(preset, value.preset);
+    expect(onChange).toHaveBeenCalledWith(value);
+    rerender({ value });
+    expect(screen.getByText("393×852px")).toBeTruthy();
+    for (const [name, key, pressed] of [
+      ["端末枠", "deviceFrame", true], ["キーボード", "showKeyboard", false], ["タッチ", "touchCursor", false],
+    ] as const) {
+      const toggle = screen.getByRole("button", { name, pressed });
+      toggle.focus();
+      await user.keyboard(" ");
+      expect(onChange).toHaveBeenLastCalledWith({ ...value, [key]: !pressed });
+    }
+    await user.selectOptions(screen.getByLabelText("プレビュー倍率"), "75");
+    expect(onChange).toHaveBeenLastCalledWith({ ...value, zoom: 75 });
+  });
+
+  it("PCではモバイル操作を隠し、複数幅では倍率と端末枠も隠す", () => {
+    const { rerender } = setup({ value: { ...DEFAULT_VIEWPORT, preset: "desktop" } });
+    expect(screen.queryByText("キーボード")).toBeNull();
+    expect(screen.queryByText("タッチ")).toBeNull();
+    expect(screen.getByRole("button", { name: "端末枠", pressed: false })).toBeTruthy();
+    rerender({ comparison: { mode: "multi", ready: true, reason: "", value: 50, onMode: vi.fn(), onValue: vi.fn() } });
+    expect(screen.queryByText("端末枠")).toBeNull();
+    expect(screen.queryByLabelText("プレビュー倍率")).toBeNull();
+  });
+});

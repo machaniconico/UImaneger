@@ -204,3 +204,16 @@ describe("BeforePreview", () => {
     expect(frame.style.height).toBe("844px");
   });
 });
+
+it("タッチカーソルのCSSをプレビューに送り、解除時に戻す", () => {
+  const viewport = { preset: "pixel-9", orientation: "portrait", touchCursor: true } as const;
+  const props = { info: runningInfo, selectMode: false, onSelect: vi.fn() };
+  const { rerender, unmount } = render(<BeforePreview {...props} viewport={viewport} />);
+  const iframe = screen.getByTitle("編集前プレビュー") as HTMLIFrameElement;
+  const post = vi.spyOn(iframe.contentWindow!, "postMessage");
+  fireEvent.load(iframe);
+  expect(post).toHaveBeenCalledWith({ type: "uim:previewCss", css: expect.stringContaining("cursor: url") }, "http://localhost:5174");
+  rerender(<BeforePreview {...props} viewport={{ ...viewport, touchCursor: false }} />);
+  expect(post).toHaveBeenCalledWith({ type: "uim:previewCss", css: "" }, "http://localhost:5174");
+  unmount();
+});

@@ -10,9 +10,11 @@ import {
 import type { DomDescriptor, InspectorRuntimeError, ProjectInfo } from "../lib/types.ts";
 import {
   DEFAULT_VIEWPORT,
+  isMobileOrTabletPreset,
   resolveViewportDimensions,
   type ViewportState,
 } from "../lib/viewport.ts";
+import { DeviceSimulatorFrame } from "./DeviceSimulatorFrame.tsx";
 import { PreviewOverlay } from "./PreviewOverlay.tsx";
 import { createPortal } from "react-dom";
 import { ComparisonContext, MultiPreview } from "./PreviewComparison.tsx";
@@ -20,6 +22,10 @@ import type { FrameStatus } from "../lib/comparison.ts";
 import { usePreviewBridge } from "./usePreviewBridge.ts";
 import { INITIAL_NAVIGATION, useFramePath, type PreviewNavigation } from "./useFramePath.ts";
 import type { PreviewPeer, ScrollPosition } from "../lib/preview-sync.ts";
+
+// Pointer events inside the cross-origin preview never bubble to the frame.
+const touchIcon = encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28"><circle cx="14" cy="14" r="13" fill="#334155" fill-opacity=".4" stroke="white"/><circle cx="14" cy="14" r="13.5" fill="none" stroke="black" stroke-opacity=".5"/></svg>');
+const touchCSS = `html, body, body * { cursor: url("data:image/svg+xml,${touchIcon}") 14 14, crosshair !important; }`;
 
 export const LOAD_TIMEOUT_MS = 15000;
 
@@ -36,6 +42,7 @@ export interface PreviewProps {
   /** iframe 内で Esc により選択モードが取り消された */
   onCancel?: () => void;
   viewport?: ViewportState;
+  onDismissKeyboard?: () => void;
   /** 選択モード開始時にこのペインへフォーカスを移すか */
   focusOnSelect?: boolean;
   /** このペインにフォーカスを置いて選択モードを始める */
@@ -61,6 +68,7 @@ export function PreviewPane({
   onSelect,
   onCancel,
   viewport = DEFAULT_VIEWPORT,
+  onDismissKeyboard,
   focusOnSelect = pane === "before",
   onRequestSelect,
   navigation = INITIAL_NAVIGATION,
@@ -127,6 +135,15 @@ export function PreviewPane({
   });
   useImperativeHandle(peerRef, () => ({ navigate, scrollTo, selectPath, highlight }),
     [navigate, scrollTo, selectPath, highlight]);
+
+  const touch = !!dims && !stacked && isMobileOrTabletPreset(viewport.preset) && viewport.touchCursor;
+  useEffect(() => {
+    if (!touch || !url || !loadId) return;
+    const target = iframeRef.current?.contentWindow;
+    const apply = (css: string) => target?.postMessage({ type: "uim:previewCss", css }, new URL(url).origin);
+    apply(touchCSS);
+    return () => apply("");
+  }, [touch, url, loadId, iframeRef]);
 
   const loaded = phase === "checking" || phase === "ready" || phase === "timeout";
   useEffect(() => {
@@ -306,18 +323,15 @@ export function PreviewPane({
           {candidate}
         </div>
         {url ? (
-          <div
-            data-testid={dims ? `${pane}-device-frame` : undefined}
-            style={dims ?? undefined}
-            className={dims ? "relative mx-auto overflow-hidden bg-white ring-2 ring-neutral-700" : "relative h-full"}
-          >
+          <DeviceSimulatorFrame pane={pane} dims={dims} viewport={viewport} stacked={stacked}
+            onDismissKeyboard={selectMode ? undefined : onDismissKeyboard}>
             {before ? frame : (
               <MultiPreview key={frameKey} active={multi} src={multi ? new URL(currentPath, url).href : src}
                 overlay={overlay} onRuntimeError={onRuntimeError}>
                 {frame}
               </MultiPreview>
             )}
-          </div>
+          </DeviceSimulatorFrame>
         ) : (
           <div className="flex h-full items-center justify-center bg-neutral-950 p-6">
             {errorMessage ? null : (

@@ -1,0 +1,34 @@
+import { expect } from "@playwright/test";
+import { test, originalHeading } from "./fixtures";
+
+test("端末の縮小・回転・キーボードと比較表示を切り替える", async ({ app, page }, testInfo) => {
+  await page.goto(app.url);
+  await page.getByRole("textbox", { name: "ローカルパスまたはGitリポジトリURL" }).fill(app.sample);
+  await page.getByRole("button", { name: "開く", exact: true }).click();
+  const preview = page.getByTitle("変更後プレビュー");
+  const content = preview.contentFrame();
+  await expect(content.getByRole("heading", { name: originalHeading })).toBeVisible();
+  await page.getByLabel("ビューポートサイズ").selectOption("iphone-16");
+  await page.getByLabel("プレビュー倍率").selectOption("50");
+  await page.getByRole("button", { name: "タッチ", exact: true }).click();
+  await expect(content.locator("body")).toHaveCSS("cursor", /data:image\/svg/);
+  await page.getByRole("button", { name: "キーボード", exact: true }).click();
+  const screen = page.getByTestId("after-device-frame");
+  const dismiss = screen.getByRole("button", { name: "キーボードを閉じる" });
+  await expect(preview).toHaveCSS("width", "393px");
+  await expect(screen.getByTestId("mobile-soft-keyboard")).toHaveCSS("height", "260px");
+  await expect(screen.getByTestId("mobile-status-bar")).toHaveCSS("pointer-events", "none");
+  await page.screenshot({ path: testInfo.outputPath("portrait.png") });
+  await page.getByTitle("縦横を回転").click();
+  await expect(preview).toHaveCSS("width", "852px");
+  await expect(screen.getByTestId("mobile-soft-keyboard")).toHaveCSS("height", "160px");
+  expect((await dismiss.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expect(screen.getByTestId("mobile-soft-keyboard")).toHaveCSS("padding-left", "59px");
+  await page.screenshot({ path: testInfo.outputPath("landscape.png") });
+  await dismiss.click();
+  await expect(page.getByTestId("mobile-soft-keyboard")).toHaveCount(0);
+  await page.getByLabel("比較表示", { exact: true }).selectOption("wipe");
+  await expect(page.getByTestId("device-bezel")).toHaveCount(0);
+  await expect(content.locator("body")).not.toHaveCSS("cursor", /data:image\/svg/);
+  expect(await preview.boundingBox()).toEqual(await page.getByTitle("編集前プレビュー").boundingBox());
+});

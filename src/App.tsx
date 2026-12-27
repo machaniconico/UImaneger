@@ -732,6 +732,7 @@ export function App() {
               onSelect={(d) => onSelect(d, "before")}
               onCancel={() => handleSetSelectMode(false)}
               viewport={viewport}
+              onDismissKeyboard={() => setViewport(prev => ({ ...prev, showKeyboard: false }))}
               focusOnSelect={selectFocusPane === "before"}
               onRequestSelect={() => startSelect("before")}
               navigation={activeRoute.navigation}
@@ -754,6 +755,7 @@ export function App() {
               info={info}
               reloadKey={reloadKey}
               viewport={viewport}
+              onDismissKeyboard={() => setViewport(prev => ({ ...prev, showKeyboard: false }))}
               selectMode={selectMode}
               onSelect={(d) => onSelect(d, "after")}
               onCancel={() => handleSetSelectMode(false)}

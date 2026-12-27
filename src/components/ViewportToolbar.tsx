@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import {
   VIEWPORT_PRESETS,
+  isDeviceFrameEnabled,
+  isMobileOrTabletPreset,
+  resolveViewportZoom,
   resolveViewportDimensions,
   type ViewportPresetId,
   type ViewportState,
@@ -54,6 +57,14 @@ const PLATFORM_BADGE: Record<TargetPlatform, { label: string; className: string 
   mobile: { label: "Mobile", className: "border-emerald-800/70 bg-emerald-950/70 text-emerald-300" },
 };
 
+const presetGroups = [
+  { label: "自動", presets: VIEWPORT_PRESETS.filter(p => p.id === "responsive") },
+  { label: "スマホ端末", presets: VIEWPORT_PRESETS.filter(p => p.deviceClass === "phone" || p.id.startsWith("mobile-")) },
+  { label: "タブレット・PC", presets: VIEWPORT_PRESETS.filter(p => p.deviceClass === "tablet" || p.id === "tablet" || p.id === "desktop") },
+];
+
+const control = "min-h-11 min-w-11 cursor-pointer rounded-md border border-neutral-500 bg-neutral-900 px-2 py-0.5 text-xs text-neutral-200 hover:bg-raised active:bg-neutral-700 aria-pressed:border-accent-300 aria-pressed:bg-accent-950 aria-pressed:text-white focus-visible:ring-accent-300 motion-reduce:transition-none lg:min-h-7";
+
 /** プレビューの画面サイズ・向き・ネイティブ接続を管理するツールバー */
 export function ViewportToolbar({
   value,
@@ -71,6 +82,9 @@ export function ViewportToolbar({
   onOpenPixelDiff,
 }: Props) {
   const dims = resolveViewportDimensions(value);
+  const mobile = isMobileOrTabletPreset(value.preset);
+  const framed = isDeviceFrameEnabled(value);
+  const stacked = comparison?.mode === "wipe" || comparison?.mode === "opacity";
   const badge = platform ? PLATFORM_BADGE[platform] : null;
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [kind, setKind] = useState<"cdp" | "flutter" | "android">("cdp");
@@ -150,12 +164,12 @@ export function ViewportToolbar({
                 preset: e.target.value as ViewportPresetId,
               })
             }
-            className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-[11px] text-neutral-200 focus:border-accent-500 focus:outline-none"
+            className={`max-w-full cursor-pointer rounded-md border border-neutral-500 bg-neutral-900 px-2 py-0.5 text-[11px] text-neutral-200 focus-visible:ring-accent-300 ${dims ? "" : "w-40"}`}
           >
-            {VIEWPORT_PRESETS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
+            {presetGroups.map(({ label, presets }) => (
+              <optgroup key={label} label={label}>
+                {presets.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
+              </optgroup>
             ))}
           </select>
           {dims && comparison?.mode !== "multi" && (
@@ -170,13 +184,40 @@ export function ViewportToolbar({
                   })
                 }
                 title="縦横を回転"
-                className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-xs text-neutral-300 hover:bg-raised hover:text-white"
+                className={`${control} inline-flex items-center justify-center gap-1`}
               >
-                {value.orientation === "portrait" ? "縦" : "横"} ↻
+                {value.orientation === "portrait" ? "縦" : "横"}
+                <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+                  <path d="M13 6a5.5 5.5 0 1 0 .3 3M13 1v5H8" />
+                </svg>
               </button>
               <span className="text-xs text-neutral-400">
                 {dims.width}×{dims.height}px
               </span>
+              {!stacked && (
+                <>
+                  <button type="button" className={control} aria-pressed={framed}
+                    onClick={() => onChange({ ...value, deviceFrame: !framed })}>
+                    端末枠
+                  </button>
+                  {mobile && (
+                    <>
+                      <button id="uim-viewport-keyboard" type="button" className={control} aria-pressed={!!value.showKeyboard}
+                        onClick={() => onChange({ ...value, showKeyboard: !value.showKeyboard })}>
+                        キーボード
+                      </button>
+                      <button type="button" className={control} aria-pressed={!!value.touchCursor}
+                        onClick={() => onChange({ ...value, touchCursor: !value.touchCursor })}>
+                        タッチ
+                      </button>
+                    </>
+                  )}
+                  <select className={control} aria-label="プレビュー倍率" value={resolveViewportZoom(value)}
+                    onChange={e => onChange({ ...value, zoom: Number(e.target.value) as ViewportState["zoom"] })}>
+                    {[100, 75, 50].map(zoom => <option key={zoom} value={zoom}>{zoom}%</option>)}
+                  </select>
+                </>
+              )}
             </>
           )}
         </div>

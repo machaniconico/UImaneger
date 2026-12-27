@@ -27,3 +27,22 @@ it("破損・未知の値・保存拒否でも操作できる", () => {
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw Error(); });
   expect(() => saveViewPrefs("/a", defaults)).not.toThrow();
 });
+
+it.each([50, 75, 100] as const)("端末枠の明示的なオフと倍率 %i を復元する", zoom => {
+  const viewport = {
+    preset: "pixel-9", orientation: "landscape", deviceFrame: false,
+    touchCursor: true, showKeyboard: false, zoom,
+  } as const;
+  saveViewPrefs("/a", { ...readViewPrefs(), viewport });
+  expect(readViewPrefs("/a").viewport).toStrictEqual(viewport);
+});
+
+it("不正な端末設定だけを読み書きから除外する", () => {
+  const valid = { preset: "iphone-16", orientation: "portrait", touchCursor: false };
+  const viewport = { ...valid, deviceFrame: "false", zoom: "75", showKeyboard: 1 };
+  const key = "uim:view:v1:/a";
+  localStorage.setItem(key, JSON.stringify({ viewport }));
+  expect(readViewPrefs("/a").viewport).toStrictEqual(valid);
+  saveViewPrefs("/a", { ...readViewPrefs(), viewport: JSON.parse(JSON.stringify(viewport)) });
+  expect(JSON.parse(localStorage.getItem(key)!).viewport).toStrictEqual(valid);
+});
